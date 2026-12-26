@@ -1,0 +1,239 @@
+{
+  "generatedAt": "2026-12-24T05:52:51.654Z",
+  "evidenceTier": "browser_webgl_simulation",
+  "physicalLowSpecHardwareClaimed": false,
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "squadTransition": [
+    {
+      "step": "c07-squad-1",
+      "file": "c07-squad-1.webp",
+      "bytes": 102144,
+      "requestedMembers": 1,
+      "activeSquadSlots": 0,
+      "activeMeshes": 22,
+      "disposedSquadMeshes": 0,
+      "pivotMeshCount": 22,
+      "staticFallback": false,
+      "rosterStripLength": 0,
+      "glError": 0,
+      "meanLum": 141.3,
+      "memory": {
+        "geometries": 183,
+        "textures": 114,
+        "programs": 69,
+        "calls": 1,
+        "triangles": 1,
+        "jsHeapMB": 85.92
+      }
+    },
+    {
+      "step": "c07-squad-5",
+      "file": "c07-squad-5.webp",
+      "bytes": 135090,
+      "requestedMembers": 5,
+      "activeSquadSlots": 4,
+      "activeMeshes": 100,
+      "disposedSquadMeshes": 0,
+      "pivotMeshCount": 100,
+      "staticFallback": false,
+      "rosterStripLength": 88,
+      "glError": 0,
+      "meanLum": 156.6,
+      "memory": {
+        "geometries": 183,
+        "textures": 118,
+        "programs": 69,
+        "calls": 1,
+        "triangles": 1,
+        "jsHeapMB": 90.48
+      }
+    },
+    {
+      "step": "c07-squad-2",
+      "file": "c07-squad-2.webp",
+      "bytes": 128420,
+      "requestedMembers": 2,
+      "activeSquadSlots": 1,
+      "activeMeshes": 41,
+      "disposedSquadMeshes": 78,
+      "pivotMeshCount": 41,
+      "staticFallback": false,
+      "rosterStripLength": 35,
+      "glError": 0,
+      "meanLum": 163.3,
+      "memory": {
+        "geometries": 183,
+        "textures": 115,
+        "programs": 69,
+        "calls": 1,
+        "triangles": 1,
+        "jsHeapMB": 91.79
+      }
+    },
+    {
+      "step": "c07-squad-1-leave",
+      "file": "c07-squad-1-leave.webp",
+      "bytes": 121776,
+      "requestedMembers": 1,
+      "activeSquadSlots": 0,
+      "activeMeshes": 22,
+      "disposedSquadMeshes": 97,
+      "pivotMeshCount": 22,
+      "staticFallback": false,
+      "rosterStripLength": 0,
+      "glError": 0,
+      "meanLum": 165.3,
+      "memory": {
+        "geometries": 183,
+        "textures": 114,
+        "programs": 69,
+        "calls": 1,
+        "triangles": 1,
+        "jsHeapMB": 92.76
+      }
+    }
+  ],
+  "squadCleanupVerified": true,
+  "lowSpecRapidMapSwitch": {
+    "qualitySetting": "low",
+    "before": {
+      "quality": "low",
+      "lobbyStats": {
+        "initialized": true,
+        "backdropMapId": "neon_harbor",
+        "staticFallback": false,
+        "backdropSwitches": 1,
+        "squadMemberCount": 1,
+        "activeSquadSlots": 0,
+        "disposedSquadMeshes": 97,
+        "activeMeshes": 22,
+        "activeMaterials": 21,
+        "activeGeometries": 22
+      },
+      "memory": {
+        "geometries": 183,
+        "textures": 103,
+        "programs": 61,
+        "calls": 1,
+        "triangles": 1,
+        "jsHeapMB": 93.56
+      },
+      "glError": 0
+    },
+    "switchCount": 10,
+    "allGlZero": true,
+    "staticFallbackActive": true,
+    "switches": [
+      {
+        "switchIndex": 1,
+        "mapId": "dust",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 183,
+        "textures": 103,
+        "programs": 61,
+        "jsHeapMB": 93.56
+      },
+      {
+        "switchIndex": 2,
+        "mapId": "skyline",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 247,
+        "textures": 103,
+        "programs": 60,
+        "jsHeapMB": 120.14
+      },
+      {
+        "switchIndex": 3,
+        "mapId": "neon_harbor",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 120,
+        "textures": 103,
+        "programs": 60,
+        "jsHeapMB": 117.93
+      },
+      {
+        "switchIndex": 4,
+        "mapId": "polar_outpost",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 106,
+        "textures": 103,
+        "programs": 60,
+        "jsHeapMB": 135.99
+      },
+      {
+        "switchIndex": 5,
+        "mapId": "abandoned_mall",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 112,
+        "textures": 103,
+        "programs": 60,
+        "jsHeapMB": 141.33
+      },
+      {
+        "switchIndex": 6,
+        "mapId": "subway_station",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 97,
+        "textures": 103,
+        "programs": 59,
+        "jsHeapMB": 164.65
+      },
+      {
+        "switchIndex": 7,
+        "mapId": "island_resort",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 95,
+        "textures": 103,
+        "programs": 58,
+        "jsHeapMB": 163.73
+      },
+      {
+        "switchIndex": 8,
+        "mapId": "foundry_factory",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 89,
+        "textures": 103,
+        "programs": 60,
+        "jsHeapMB": 190.59
+      },
+      {
+        "switchIndex": 9,
+        "mapId": "abyssal_base",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 123,
+        "textures": 103,
+        "programs": 60,
+        "jsHeapMB": 200
+      },
+      {
+        "switchIndex": 10,
+        "mapId": "lost_station",
+        "staticFallback": true,
+        "activeSquadSlots": 0,
+        "glError": 0,
+        "geometries": 106,
+        "textures": 104,
+        "programs": 62,
+        "jsHeapMB": 213.46
+      }
+    ]
+  }
+}

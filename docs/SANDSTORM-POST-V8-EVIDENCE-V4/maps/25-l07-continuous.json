@@ -1,0 +1,76 @@
+{
+  "generatedAt": "2026-12-24T12:09:08.704Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "mapId": "foundry_factory",
+  "videoFile": "l07-foundry-continuous.webm",
+  "videoBytes": 860208,
+  "totalFrames": 176,
+  "durationSec": 6.216,
+  "codec": "video/webm;codecs=vp9",
+  "maxGlError": 0,
+  "nanBlackBlockCount": 0,
+  "lumRange": [
+    30,
+    143.5
+  ],
+  "timecodes": [
+    {
+      "id": "pipe-wn",
+      "desc": "West-North pipe crossing (-14,-10) approach + upward sweep",
+      "startSec": 0,
+      "endSec": 1.014,
+      "frames": 28,
+      "maxGlError": 0,
+      "nanBlackBlockSuspect": false
+    },
+    {
+      "id": "pipe-en",
+      "desc": "Rapid pan across north hall to East-North pipe crossing (+14,-10)",
+      "startSec": 1.014,
+      "endSec": 2.077,
+      "frames": 30,
+      "maxGlError": 0,
+      "nanBlackBlockSuspect": false
+    },
+    {
+      "id": "pipe-es",
+      "desc": "Move south under East-South pipe crossing (+14,+10) with rapid turn",
+      "startSec": 2.077,
+      "endSec": 3.115,
+      "frames": 30,
+      "maxGlError": 0,
+      "nanBlackBlockSuspect": false
+    },
+    {
+      "id": "pipe-ws",
+      "desc": "Sweep west under West-South pipe crossing (-14,+10)",
+      "startSec": 3.115,
+      "endSec": 4.162,
+      "frames": 30,
+      "maxGlError": 0,
+      "nanBlackBlockSuspect": false
+    },
+    {
+      "id": "catwalk-2f",
+      "desc": "2F North catwalk rapid sweep across furnaces & overhead pipes",
+      "startSec": 4.162,
+      "endSec": 5.292,
+      "frames": 32,
+      "maxGlError": 0,
+      "nanBlackBlockSuspect": false
+    },
+    {
+      "id": "furnace-sweep",
+      "desc": "Central furnace bay wide rapid sweep",
+      "startSec": 5.292,
+      "endSec": 6.193,
+      "frames": 26,
+      "maxGlError": 0,
+      "nanBlackBlockSuspect": false
+    }
+  ],
+  "allGlZero": true,
+  "zeroNanBlackBlocks": true,
+  "pageErrors": 0,
+  "consoleErrors": 0
+}

@@ -18,7 +18,7 @@ const NET_EXTRAP_MAX = 0.06;     // 短时丢包外推上限（秒）
 const NET_REWIND_MAX = 0.25;     // 延迟补偿硬上限 250ms（实际按 RTT/2 + 100ms 动态钳位）
 const NET_HIST_TICKS = 96;       // 房主保留 96 tick（750ms）全姿态历史
 const NET_HIST_STRIDE = 8;       // [t, x, y, z, yaw, pitch, duckAmt, slideAmt]
-const NET_SLOTS = ['primary', 'secondary', 'knife', 'nade', 'c4', 'zeus'];
+const NET_SLOTS = ['primary', 'secondary', 'knife', 'nade', 'c4', 'zeus', 'throwingKnife'];
 const NET_BINARY_META_MAX = 65000;
 // 自己身上的这些声音由本机模拟产生，房主转发回来的同名声音要跳过
 const NET_SELF_LOCAL = /^(step_|jump$|land$|slidemove$|magout$|magin$|armor_break$)/;
@@ -45,8 +45,13 @@ const NET_ALLOWED_FX = new Set([
   'iwannaDeath',
   'flashPop',
   'smoke',
+  'smokeDisturb',
+  'smokeDisrupt',
   'fire',
   'steamPuff',
+  'waterImpact',
+  'waterStep',
+  'sandFootDust',
   'zeusArc',
 ]);
 
@@ -106,7 +111,9 @@ const _binDec = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
 // magic (0x01 unicast/P2P/all, 0x02 host->DO non-P2P+spectators) + 2B targetPid + 0x53 'S' + 2B metaLen + 1B actorCount + metaJson + N * 40B pose
 function encodeBinaryPoseFrame(targetPid, packet, magic = 0x01) {
   if (!_binEnc || !packet || packet.t !== 's' || !Array.isArray(packet.A)) return null;
-  const metaJson = JSON.stringify({ sq: packet.sq, ht: packet.ht, m: packet.m, M: packet.M });
+  const metaObj = { sq: packet.sq, ht: packet.ht, m: packet.m, M: packet.M };
+  if (packet.mg != null) metaObj.mg = packet.mg;
+  const metaJson = JSON.stringify(metaObj);
   const metaBytes = _binEnc.encode(metaJson);
   if (metaBytes.byteLength > NET_BINARY_META_MAX) return null;
   const count = Math.min(255, packet.A.length);
@@ -189,7 +196,18 @@ function decodeBinaryPoseFrame(buf) {
     ];
     off += 40;
   }
-  return { from: fromPid, msg: { t: 's', sq: meta.sq, ht: meta.ht, m: meta.m, A, M: meta.M } };
+  return {
+    from: fromPid,
+    msg: {
+      t: 's',
+      ...(meta.mg != null ? { mg: meta.mg } : {}),
+      sq: meta.sq,
+      ht: meta.ht,
+      m: meta.m,
+      A,
+      M: meta.M,
+    },
+  };
 }
 
 // Binary guest input codec (0x03):
@@ -318,7 +336,7 @@ function decodeBinaryInputFrame(buf) {
 const NET_FATAL_ERR_CODES = new Set([
   'room_closed', 'user_banned', 'kicked', 'room_full', 'spec_full',
   'not_room_host', 'host_exists', 'duplicate_user', 'invalid_hello',
-  'wrong_password', 'room_locked',
+  'wrong_password', 'room_locked', 'kit_version',
 ]);
 const NET_FATAL_CLOSE_CODES = new Set([4001, 4002, 1008]);
 
@@ -344,6 +362,7 @@ function _friendlyArenaCloseMsg(code, reason, fallback) {
   if (key === 'room_closed') return '房间已关闭或过期';
   if (key === 'handshake_timeout') return '房间握手超时，请重试';
   if (key === 'invalid_hello') return '握手协议校验失败，请刷新页面后重试';
+  if (key === 'kit_version') return '同装对决套装版本不兼容，请更新客户端';
   if (r && !/^[a-z0-9_]+$/i.test(r)) return r;
   return fallback || '与云端房间的连接已断开';
 }
@@ -371,6 +390,7 @@ class NetConn {
     this.turnToken = '';
     this.reconnectToken = '';
     this.password = '';
+    this.kitVersion = null;
     try {
       if (this.roomCode) this.reconnectToken = sessionStorage.getItem('sandstorm_rc_' + this.roomCode) || '';
     } catch (e) { /* ignore */ }
@@ -416,6 +436,7 @@ class NetConn {
     this.role = role;
     this.name = name;
     this.password = (opts && typeof opts.password === 'string') ? opts.password.trim().slice(0, 16) : '';
+    this.kitVersion = (opts && Number.isSafeInteger(opts.kitVersion)) ? opts.kitVersion : null;
     this._intentionalClose = false;
     this._wsDead = false;
     this._reconnAttempt = 0;
@@ -473,7 +494,26 @@ class NetConn {
 
       ws.onopen = () => {
         opened = true;
-        const hello = { t: 'hello', role, name };
+        const pickupPref = (typeof Settings !== 'undefined' && Settings.data && Settings.data.pickupEquipMode)
+          ? Settings.data.pickupEquipMode
+          : 'always_equip';
+        const baseKitVer = (typeof SameLoadout !== 'undefined' && Number.isSafeInteger(SameLoadout.version)) ? SameLoadout.version : 1;
+        const v9KitVer = (typeof window !== 'undefined' && window.ModesV9 && Number.isSafeInteger(window.ModesV9.KIT_VERSION_V9)) ? window.ModesV9.KIT_VERSION_V9 : 2;
+        const maxKitVer = (typeof SameLoadout !== 'undefined' && Number.isSafeInteger(SameLoadout.maxVersion))
+          ? SameLoadout.maxVersion
+          : Math.max(baseKitVer, v9KitVer);
+        const supportedKitVersions = (typeof SameLoadout !== 'undefined' && Array.isArray(SameLoadout.supportedVersions))
+          ? SameLoadout.supportedVersions.slice()
+          : (maxKitVer > baseKitVer ? [baseKitVer, maxKitVer] : [baseKitVer]);
+        const advertisedKitVer = Number.isSafeInteger(this.kitVersion) ? this.kitVersion : maxKitVer;
+        const hello = {
+          t: 'hello',
+          role,
+          name,
+          kitVersion: advertisedKitVer,
+          kitVersions: supportedKitVersions,
+          pickupEquipMode: pickupPref,
+        };
         if (this.reconnectToken && role === 'guest') hello.reconnectToken = this.reconnectToken;
         if (this.password) hello.password = this.password;
         _arenaLog('info', 'ws open -> hello sent', {
@@ -559,6 +599,20 @@ class NetConn {
         try { m = JSON.parse(s.slice(i + 1)); } catch (err) { return; }
         if (!welcomed) {
           if (from === 0 && m && m.t === 'welcome' && m.id != null) {
+            const baseKitVer = (typeof SameLoadout !== 'undefined' && Number.isSafeInteger(SameLoadout.version)) ? SameLoadout.version : 1;
+            const v9KitVer = (typeof window !== 'undefined' && window.ModesV9 && Number.isSafeInteger(window.ModesV9.KIT_VERSION_V9)) ? window.ModesV9.KIT_VERSION_V9 : 2;
+            const maxKitVer = (typeof SameLoadout !== 'undefined' && Number.isSafeInteger(SameLoadout.maxVersion))
+              ? SameLoadout.maxVersion
+              : Math.max(baseKitVer, v9KitVer);
+            const supportedKitVersions = (typeof SameLoadout !== 'undefined' && Array.isArray(SameLoadout.supportedVersions))
+              ? SameLoadout.supportedVersions
+              : (maxKitVer > baseKitVer ? [baseKitVer, maxKitVer] : [baseKitVer]);
+            const wantKitVer = (m.extendedKits || m.infiniteNades) ? v9KitVer : baseKitVer;
+            if (m.sameLoadout && (m.kitVersion !== wantKitVer || !supportedKitVersions.includes(m.kitVersion))) {
+              fail('同装对决套装版本不兼容，请更新客户端', 'kit_version', 1008);
+              ws.close(1000, 'kit_version');
+              return;
+            }
             welcomed = true;
             settled = true;
             clearTimers();
@@ -1205,6 +1259,46 @@ class NetConn {
 
   // ---------------- 统一发送接口（自动选路：P2P 优先，WS 兜底） ----------------
   // 加入者 → 房主（可靠）
+  sendPref(patch) {
+    if (this.isSpectator || !patch || typeof patch !== 'object') return false;
+    const msg = Object.assign({ t: 'pref' }, patch);
+    this.conn.send(msg);
+    return true;
+  }
+
+  // C06 (#16): 同步客户端当前半场/阵营临时装配（军牌、MVP音乐盒、手套）给房主，绝不修改持久 Settings.data
+  syncLocalLoadout(actor, force) {
+    if (this.isSpectator || !this.conn || typeof this.conn.send !== 'function') return false;
+    const P = actor || (this.g && this.g.player);
+    if (!P) return false;
+    const team = P.team === 'T' ? 'T' : 'CT';
+    const dogtagStyle = (typeof P.dogtagStyle === 'string' && P.dogtagStyle)
+      ? P.dogtagStyle
+      : ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedDogtagStyle)
+        ? window.AchievementsV9.getEquippedDogtagStyle()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.dogtagStyle) || 'tactical_steel'));
+    const mvpMusicKit = (typeof P.mvpMusicKit === 'string' && P.mvpMusicKit)
+      ? P.mvpMusicKit
+      : ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedMvpMusicKit)
+        ? window.AchievementsV9.getEquippedMvpMusicKit()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.mvpMusicKit) || 'default_sandstorm'));
+    const gloveId = (typeof P.gloveId === 'string' && P.gloveId)
+      ? P.gloveId
+      : ((typeof Settings !== 'undefined' && Settings.data && typeof Settings.data.gloves === 'string') ? Settings.data.gloves : '');
+    const key = `${this.matchGen || 0}|${team}|${dogtagStyle}|${mvpMusicKit}|${gloveId}`;
+    if (!force && this._lastLoadoutSyncKey === key) return false;
+    this._lastLoadoutSyncKey = key;
+    this.conn.send({
+      t: 'loadout_sync',
+      ...(this.matchGen ? { mg: this.matchGen } : {}),
+      team,
+      dogtagStyle,
+      mvpMusicKit,
+      ...(gloveId ? { gloveId } : {}),
+    });
+    return true;
+  }
+
   send(obj) {
     const json = JSON.stringify(obj);
     const p = this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value;
@@ -1270,6 +1364,24 @@ class NetConn {
       try { p.rel.send(json); return; } catch (e) { /* fallback */ }
     }
     this.wsSendRaw(to, json);
+  }
+
+  // 房主 → 指定单人（用于 M05 捉迷藏按观察者权限脱敏后的独立 0x01 二进制位姿快照）
+  sendPoseUnicast(pid, packet, preferP2p) {
+    const numPid = Number(pid);
+    if (!Number.isInteger(numPid) || numPid <= 0 || !packet) return;
+    if (preferP2p && this.isPeerP2P(numPid)) {
+      const p = this.peers.get(numPid);
+      if (p && !p.closed && p.fast && p.fast.readyState === 'open' && p.fast.bufferedAmount < 65536) {
+        const bin = encodeBinaryPoseFrame(this.id || 0, packet, 0x01);
+        try { p.fast.send(bin || JSON.stringify(packet)); return; } catch (e) { /* fallback to WS */ }
+      }
+    }
+    if (this.ok) {
+      const binU = encodeBinaryPoseFrame(numPid, packet, 0x01);
+      if (binU) this.ws.send(binU);
+      else this.wsSendRaw(numPid, JSON.stringify(packet));
+    }
   }
 
   // 房主向远端玩家+观战列表智能广播：
@@ -1380,30 +1492,43 @@ class NetConn {
 // ======================================================================
 //  房主端：权威模拟 + 动静分离压缩快照 + 独立可靠事件流 + RTT 自适应全姿态延迟补偿
 // ======================================================================
-const NET_RADIO_IDS = new Set(['follow', 'hold', 'goA', 'goB', 'backup', 'drop']);
+const NET_RADIO_IDS = new Set(['follow', 'hold', 'retake', 'goA', 'goB', 'backup', 'drop', 'drop_gun']);
 
 class NetHost {
-  constructor(conn) {
+  constructor(conn, opts) {
     this.conn = conn; this.host = true; this.client = false;
-    this.g = null; this.evq = []; this.n = 0; this.snapSeq = 0;
-    this.p2pSnapSeq = 0; this.wsSnapSeq = 0; this._lastPhase = '';
+    this.matchGen = (opts && Number.isSafeInteger(opts.matchGen) && opts.matchGen > 0) ? opts.matchGen : 0;
+    this.g = null; this.evq = []; this.n = 0;
+    this.p2pSnapSeq = (conn && Number.isSafeInteger(conn._p2pSnapSeq) && conn._p2pSnapSeq > 0) ? conn._p2pSnapSeq : 0;
+    this.wsSnapSeq = (conn && Number.isSafeInteger(conn._wsSnapSeq) && conn._wsSnapSeq > 0) ? conn._wsSnapSeq : 0;
+    this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
+    this._lastPhase = '';
     this._lastScoreCT = -1; this._lastScoreT = -1;
     this._lastStateHash = ''; this._stateForceTick = 0;
+    this._lastStateHashByPid = new Map();
+    this._envEvSeq = 0;
     this._lastMByPid = new Map();
     this.rtt = 0; this.jitterMs = 0; this.lossPct = 0;
+    this._lastRxAt = 0;
   }
   attach(g) {
     this.g = g;
-    this.snapSeq = 0;
-    this.p2pSnapSeq = 0;
-    this.wsSnapSeq = 0;
+    if (this.conn) {
+      if (Number.isSafeInteger(this.conn._p2pSnapSeq) && this.conn._p2pSnapSeq > this.p2pSnapSeq) this.p2pSnapSeq = this.conn._p2pSnapSeq;
+      if (Number.isSafeInteger(this.conn._wsSnapSeq) && this.conn._wsSnapSeq > this.wsSnapSeq) this.wsSnapSeq = this.conn._wsSnapSeq;
+    }
+    this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
     this._lastPhase = '';
     this._lastScoreCT = -1;
     this._lastScoreT = -1;
     this._lastStateHash = '';
     this._stateForceTick = 0;
+    if (this._lastStateHashByPid) this._lastStateHashByPid.clear();
+    else this._lastStateHashByPid = new Map();
+    this._envEvSeq = 0;
     this._lastMByPid.clear();
     this.lossPct = 0;
+    this._lastRxAt = 0;
     if (g && g.player) {
       g.player.pid = this.conn ? (Number(this.conn.id) || 0) : 0;
       g.player.ping = 0;
@@ -1411,11 +1536,159 @@ class NetHost {
       g.player.transport = this.transport;
     }
   }
-  detach() { this.g = null; }
+  detach() {
+    this.g = null;
+    if (this._replayChunkReassembler && typeof this._replayChunkReassembler.reset === 'function') {
+      this._replayChunkReassembler.reset();
+    }
+    if (this._seenAchV9Keys) this._seenAchV9Keys.clear();
+    this._reactiveResetRound = -1;
+    this._reactiveRound = -1;
+  }
   remotes() { return this.g ? this.g.actors.filter((a) => a.remote) : []; }
   byPid(pid) { return this.g && this.g.actors.find((a) => a.remote && a.pid === pid); }
   hasSpectators() { return typeof Lobby !== 'undefined' && Array.isArray(Lobby.spectators) && Lobby.spectators.length > 0; }
-  forceStateSync() { this._lastStateHash = ''; this._stateForceTick = 0; }
+  specPids() {
+    if (typeof Lobby === 'undefined' || !Array.isArray(Lobby.spectators)) return [];
+    const out = [];
+    for (const s of Lobby.spectators) {
+      const pid = Number(s && s.pid);
+      if (Number.isInteger(pid) && pid > 0 && !out.includes(pid)) out.push(pid);
+    }
+    return out;
+  }
+  _isPropHunt() {
+    return !!(this.g && this.g.mode && this.g.mode.id === 'prophunt');
+  }
+  _propHuntViewerRoleFor(viewerActor, isSpec) {
+    if (isSpec || !viewerActor) return 'spec';
+    if (viewerActor.isProp || viewerActor.team === 'T') return 'hider';
+    return 'hunter';
+  }
+  _canViewerSeeActorInPropHunt(viewerActor, isSpec, targetActor) {
+    if (!this._isPropHunt() || !targetActor) return true;
+    const targetIsHider = !!(targetActor.isProp || targetActor.team === 'T');
+    if (!targetIsHider) return true;
+    const md = this.g && this.g.mode;
+    const viewer = isSpec ? { isSpectator: true, role: 'spec' } : viewerActor;
+    if (md && typeof md.isHiderVisibleTo === 'function') {
+      return !!md.isHiderVisibleTo(viewer, targetActor, this.g && this.g.world);
+    }
+    if (md && (md.phase === 'post' || md.phase === 'over')) return true;
+    if (!targetActor.alive) return true;
+    if (isSpec || !viewerActor) return false;
+    if (viewerActor === targetActor || viewerActor.isProp || viewerActor.team === 'T') return true;
+    if (md && md.phase === 'hide') return false;
+    const world = this.g && this.g.world;
+    if (!world || typeof world.clear !== 'function' || !viewerActor.pos || !targetActor.pos) return false;
+    const eye = typeof viewerActor.eyePos === 'function'
+      ? viewerActor.eyePos()
+      : { x: viewerActor.pos.x, y: viewerActor.pos.y + 1.55, z: viewerActor.pos.z };
+    const propH = (targetActor.propDims && Number.isFinite(targetActor.propDims.h)) ? Math.max(0.35, targetActor.propDims.h) : 0.9;
+    return Boolean(
+      world.clear(eye.x, eye.y, eye.z, targetActor.pos.x, targetActor.pos.y + propH * 0.5, targetActor.pos.z) ||
+      world.clear(eye.x, eye.y, eye.z, targetActor.pos.x, targetActor.pos.y + propH * 0.85, targetActor.pos.z)
+    );
+  }
+  _canViewerHearPropHuntEvent(viewerActor, isSpec, targetActor, posArr, maxDist) {
+    if (!this._isPropHunt()) return true;
+    const md = this.g && this.g.mode;
+    if (md && (md.phase === 'post' || md.phase === 'over')) return true;
+    if (targetActor && !targetActor.alive) return true;
+    const viewerRole = this._propHuntViewerRoleFor(viewerActor, isSpec);
+    if (viewerRole === 'hider') return true;
+    // 观战席绝对禁止接收任何伪装躲藏者的提示与空间定位音
+    if (viewerRole === 'spec' || isSpec || !viewerActor) return false;
+    // 躲藏准备阶段：猎手绝对禁止接收任何伪装躲藏者的提示与定位音
+    if (md && md.phase === 'hide') return false;
+    const pos = Array.isArray(posArr) && posArr.length >= 3
+      ? { x: Number(posArr[0]), y: Number(posArr[1]), z: Number(posArr[2]) }
+      : (targetActor && targetActor.pos ? targetActor.pos : null);
+    if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
+    if (!viewerActor.pos) return false;
+    const limit = (Number.isFinite(Number(maxDist)) && Number(maxDist) > 0) ? Number(maxDist) : 34;
+    const dist = Math.hypot(viewerActor.pos.x - pos.x, viewerActor.pos.y - pos.y, viewerActor.pos.z - pos.z);
+    if (dist > limit) return false;
+    if (targetActor) {
+      return this._canViewerSeeActorInPropHunt(viewerActor, false, targetActor);
+    }
+    const world = this.g && this.g.world;
+    if (!world || typeof world.clear !== 'function') return false;
+    const eye = typeof viewerActor.eyePos === 'function'
+      ? viewerActor.eyePos()
+      : { x: viewerActor.pos.x, y: viewerActor.pos.y + 1.55, z: viewerActor.pos.z };
+    return Boolean(
+      world.clear(eye.x, eye.y, eye.z, pos.x, pos.y + 0.5, pos.z) ||
+      world.clear(eye.x, eye.y, eye.z, pos.x, pos.y + 0.85, pos.z)
+    );
+  }
+  _filterEventsForPropHuntViewer(events, viewerActor, isSpec) {
+    if (!Array.isArray(events) || !events.length) return [];
+    const viewerRole = this._propHuntViewerRoleFor(viewerActor, isSpec);
+    if (viewerRole === 'hider') return events;
+    const actors = (this.g && this.g.actors) || [];
+    const byActorId = (id) => (id != null ? actors.find((x) => x && x.id === id) || null : null);
+    const out = [];
+    for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
+      if (ev.t === 'prophunt_disguise') {
+        const target = byActorId(ev.id);
+        if (!target || !this._canViewerSeeActorInPropHunt(viewerActor, isSpec, target)) continue;
+        out.push(ev);
+        continue;
+      }
+      if (ev.t === 'prophunt_hint') {
+        const srcId = ev.srcId != null ? ev.srcId : ev.id;
+        const target = byActorId(srcId);
+        const maxDist = ev.maxDist != null ? ev.maxDist : 34;
+        if (!this._canViewerHearPropHuntEvent(viewerActor, isSpec, target, ev.p, maxDist)) continue;
+        const { id: _redactedId, srcId: _redactedSrcId, ...rest } = ev;
+        out.push(rest);
+        continue;
+      }
+      if (ev.t === 'snd') {
+        const srcId = ev.srcId != null ? ev.srcId : (ev.s != null ? ev.s : ev.a);
+        const src = byActorId(srcId);
+        const isPropHint = !!(ev.propHint || (ev.o && ev.o.propHint));
+        const isHiderSrc = isPropHint || !!(src && (src.isProp || src.team === 'T'));
+        // 防御性兜底：捉迷藏模式下未标来源的 ping 空间音同样按躲藏提示音严格过滤
+        const isUntaggedPropPing = !isHiderSrc && srcId == null && ev.n === 'ping';
+        if (isHiderSrc || isUntaggedPropPing) {
+          const maxDist = (ev.o && ev.o.maxDist != null) ? ev.o.maxDist : (ev.maxDist != null ? ev.maxDist : 34);
+          if (!this._canViewerHearPropHuntEvent(viewerActor, isSpec, src, ev.p, maxDist)) continue;
+          // 仅允许有效范围内未遮挡的猎手接收，且脱敏来源 actor id 防止泄露实体编号
+          const clean = Object.assign({}, ev);
+          delete clean.s;
+          delete clean.srcId;
+          delete clean.propHint;
+          if (clean.o && typeof clean.o === 'object' && ('propHint' in clean.o || 'srcId' in clean.o)) {
+            clean.o = Object.assign({}, clean.o);
+            delete clean.o.propHint;
+            delete clean.o.srcId;
+          }
+          out.push(clean);
+          continue;
+        }
+      }
+      out.push(ev);
+    }
+    return out;
+  }
+  _sendPoseToPeer(pid, packet, preferP2p) {
+    if (!this.conn || !pid || !packet) return;
+    if (typeof this.conn.sendPoseUnicast === 'function') {
+      this.conn.sendPoseUnicast(pid, packet, preferP2p);
+    } else if (typeof this.conn.sendToFast === 'function') {
+      this.conn.sendToFast(pid, packet);
+    } else if (typeof this.conn.sendTo === 'function') {
+      this.conn.sendTo(pid, packet, !preferP2p);
+    }
+  }
+  forceStateSync() {
+    this._lastStateHash = '';
+    this._stateForceTick = 0;
+    if (this._lastStateHashByPid) this._lastStateHashByPid.clear();
+  }
   p2pCounts() {
     return (this.conn && typeof this.conn.p2pCounts === 'function')
       ? this.conn.p2pCounts()
@@ -1427,17 +1700,78 @@ class NetHost {
     if (c.turn > 0) return 'turn';
     return 'ws';
   }
+  // 只读实时网络诊断状态（供 E07 问题反馈上报读取真实房主联机指标，零副作用）
+  getDebugState() {
+    const conn = this.conn || null;
+    const rem = this.remotes();
+    const specCnt = (typeof Lobby !== 'undefined' && Array.isArray(Lobby.spectators)) ? Lobby.spectators.length : 0;
+    const p2p = this.p2pCounts();
+    let avgRtt = null;
+    let rttSum = 0;
+    let rttCnt = 0;
+    for (let i = 0; i < rem.length; i++) {
+      if (rem[i] && Number.isFinite(rem[i].ping)) {
+        rttSum += rem[i].ping;
+        rttCnt++;
+      }
+    }
+    if (rttCnt > 0) avgRtt = Math.round(rttSum / rttCnt);
+    else if (Number.isFinite(this.rtt)) avgRtt = Math.round(this.rtt);
+    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const lastRxAgeMs = this._lastRxAt > 0 ? Math.max(0, Math.round(nowMs - this._lastRxAt)) : null;
+    return {
+      connected: !!(conn && conn.ok),
+      isHost: true,
+      isSpectator: false,
+      transport: this.transport,
+      rtt: avgRtt,
+      jitter: Number.isFinite(this.jitterMs) ? Math.round(this.jitterMs) : 0,
+      loss: Number.isFinite(this.lossPct) ? Math.round(this.lossPct * 10) / 10 : 0,
+      snapSeq: Number.isSafeInteger(this.snapSeq) ? this.snapSeq : 0,
+      peerCount: rem.length,
+      spectatorCount: specCnt,
+      p2pDirect: p2p.direct || 0,
+      p2pTurn: p2p.turn || 0,
+      lastRxAgeMs,
+    };
+  }
 
   emit(ev) {
     if (!this.g || !ev) return;
     ev.ht = r3(this.g.time);
+    const curRound = (this.g.mode && Number.isSafeInteger(this.g.mode.round) && this.g.mode.round >= 0) ? this.g.mode.round : 0;
+    if (ev.t === 'brk' || ev.t === 'clr') {
+      ev.round = curRound;
+      ev.rd = curRound;
+    }
+    if ((ev.t === 'drop' || ev.t === 'undrop') && ev.round == null) {
+      ev.round = curRound;
+      ev.rd = curRound;
+    }
+    if (ev.t === 'door' || ev.t === 'props' || ev.t === 'fire' || ev.t === 'ext' || ev.t === 'smoke_disrupt') {
+      const rd = Number.isSafeInteger(ev.round) ? ev.round : (Number.isSafeInteger(ev.rd) ? ev.rd : curRound);
+      ev.round = rd;
+      ev.rd = rd;
+      if (this.matchGen > 0 && ev.mg == null) ev.mg = this.matchGen;
+      if (ev.eid == null) {
+        this._envEvSeq = (this._envEvSeq || 0) + 1;
+        ev.eid = this._envEvSeq;
+      }
+    }
+    if (ev.t === 'clr' && Number.isSafeInteger(this.g._dropVer)) ev.dropVer = this.g._dropVer;
     this.evq.push(ev);
-    // 同步关键可破坏物 / 回合重置 / 生化状态帧经 WS 上报 DO，保证全员 P2P 或空房时 DO SQLite/welcome 权威一致
+    // 同步关键可破坏物（含裂纹 st=1 与碎裂 st=2） / 回合重置 / 生化状态帧经 WS 上报 DO，保证全员 P2P 或重连时 DO SQLite/welcome 权威一致
     if (!this.conn) return;
     if (ev.t === 'brk' && typeof ev.id === 'string' && ev.id) {
-      this.conn.sendTo('*', { t: 'breakable_break', id: ev.id }, true);
+      const rawSt = ev.st !== undefined ? ev.st : ev.stage;
+      const stage = Number.isInteger(rawSt) ? rawSt : undefined;
+      if (stage != null && stage < 2) {
+        this.conn.sendTo('*', { t: 'breakable_hit', id: ev.id, round: ev.round, st: stage, broken: false, p: ev.p, n: ev.n }, true);
+      } else {
+        this.conn.sendTo('*', { t: 'breakable_break', id: ev.id, round: ev.round, p: ev.p, n: ev.n, ...(stage != null ? { st: stage } : {}) }, true);
+      }
     } else if (ev.t === 'clr') {
-      this.conn.sendTo('*', { t: 'round_start' }, true);
+      this.conn.sendTo('*', { t: 'round_start', round: ev.round, ...(ev.dropVer != null ? { dropVer: ev.dropVer } : {}) }, true);
     } else if (ev.t === 'zombie_infect') {
       const a = this.g.actors.find((x) => x.id === ev.v);
       const pid = a ? (a.remote ? a.pid : (a.isPlayer ? this.conn.id : a.id)) : ev.v;
@@ -1461,16 +1795,189 @@ class NetHost {
       }
     }
   }
-  tell(a, msg) { if (a && a.remote) this.conn.sendTo(a.pid, msg); }
+  tell(a, msg) {
+    if (!a || !a.remote || !msg || typeof msg !== 'object') return;
+    const out = (this.matchGen > 0 && msg.mg == null)
+      ? Object.assign({}, msg, { mg: this.matchGen })
+      : msg;
+    this.conn.sendTo(a.pid, out);
+  }
 
   sendSyncTo(pid, forceWs) {
     const g = this.g;
     if (!g || !this.conn || !pid) return;
-    this.conn.sendTo(pid, { t: 'ro', list: this.roster() }, forceWs);
-    this.conn.sendTo(pid, { t: 'st', ht: g.time, S: g.actors.map((a) => this.encodeState(a)) }, forceWs);
+    const mg = this.matchGen ? { mg: this.matchGen } : null;
+    const targetActor = this.byPid(pid);
+    const isSpec = !targetActor;
+    const isPropHunt = this._isPropHunt();
+    this.conn.sendTo(pid, Object.assign({ t: 'ro', list: this.roster() }, mg), forceWs);
+    const stRows = isPropHunt
+      ? g.actors.map((a) => this.encodeState(a, { redactProp: !this._canViewerSeeActorInPropHunt(targetActor, isSpec, a) }))
+      : g.actors.map((a) => this.encodeState(a));
+    this.conn.sendTo(pid, Object.assign({ t: 'st', ht: g.time, S: stRows }, mg), forceWs);
+    if (typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility) {
+      this.conn.sendTo(pid, Object.assign({ t: 'util_sync', payload: window.RoundReplay.Utility.exportSyncPayload() }, mg), forceWs);
+    }
+    this.sendReplaySyncTo(pid, { mode: 'reconnect', forceWs });
+    if (g.matchSummary) {
+      const pubSummary = this._sanitizePublicMatchSummary(g.matchSummary);
+      this.conn.sendTo(pid, Object.assign({ t: 'match_summary', summary: pubSummary }, mg), forceWs);
+    }
     if (typeof g.worldSnapshot === 'function') {
-      const snap = g.worldSnapshot();
-      if (snap) this.conn.sendTo(pid, { t: 'worldInit', snap }, forceWs);
+      const snap = g.worldSnapshot(targetActor ? targetActor.team : null);
+      if (snap) {
+        if (isPropHunt && snap.modeSnap && (isSpec || (targetActor && targetActor.team !== 'T'))) {
+          const safeSnap = Object.assign({}, snap);
+          const safeMode = g.mode && typeof g.mode.getSnapshot === 'function'
+            ? g.mode.getSnapshot(isSpec ? 'spec' : 'hunter')
+            : Object.assign({}, snap.modeSnap, { hidersRedacted: true });
+          delete safeMode.hiders;
+          safeSnap.modeSnap = safeMode;
+          this.conn.sendTo(pid, Object.assign({ t: 'worldInit', snap: safeSnap }, mg), forceWs);
+        } else {
+          this.conn.sendTo(pid, Object.assign({ t: 'worldInit', snap }, mg), forceWs);
+        }
+      }
+    }
+  }
+
+  broadcastUtilityStats(payload) {
+    if (!this.conn || !payload) return;
+    const mg = this.matchGen ? { mg: this.matchGen } : null;
+    this.conn.sendTo('*', Object.assign({ t: 'util_sync', payload }, mg), true);
+  }
+
+  _sanitizePublicMatchSummary(summary) {
+    if (!summary || typeof summary !== 'object') return summary;
+    if (this.g && typeof this.g.getPublicMatchSummary === 'function') {
+      return this.g.getPublicMatchSummary(summary);
+    }
+    const clean = Object.assign({}, summary);
+    delete clean.xpGain;
+    delete clean.levelBefore;
+    delete clean.levelAfter;
+    delete clean.unlocks;
+    delete clean.isSpectator;
+    delete clean._personalComputed;
+    if (clean.teams && typeof clean.teams === 'object') {
+      const stripRow = (r) => {
+        if (!r || typeof r !== 'object') return r;
+        const c = Object.assign({}, r);
+        delete c.isPlayer;
+        return c;
+      };
+      clean.teams = {
+        CT: Array.isArray(clean.teams.CT) ? clean.teams.CT.map(stripRow) : [],
+        T: Array.isArray(clean.teams.T) ? clean.teams.T.map(stripRow) : [],
+      };
+    }
+    if (clean.mvp && typeof clean.mvp === 'object') {
+      const m = Object.assign({}, clean.mvp);
+      delete m.isPlayer;
+      clean.mvp = m;
+    }
+    return clean;
+  }
+
+  _allConnectedViewerPids() {
+    const pids = new Set();
+    for (const a of this.remotes()) {
+      if (a && a.pid) pids.add(a.pid);
+    }
+    if (typeof Lobby !== 'undefined' && Array.isArray(Lobby.spectators)) {
+      for (const sp of Lobby.spectators) {
+        if (sp && sp.id) pids.add(sp.id);
+      }
+    }
+    if (this.conn && this.conn.peers && typeof this.conn.peers.keys === 'function') {
+      for (const pid of this.conn.peers.keys()) {
+        if (pid) pids.add(pid);
+      }
+    }
+    return Array.from(pids);
+  }
+
+  sendReplaySyncTo(pid, opts) {
+    const g = this.g;
+    if (!g || !this.conn || !pid) return false;
+    if (typeof window === 'undefined' || !window.RoundReplay || typeof window.RoundReplay.exportHistorySyncForViewer !== 'function') {
+      return false;
+    }
+    const o = opts || {};
+    const targetActor = this.byPid(pid);
+    const isSpec = !targetActor;
+    const matchOver = o.matchOver !== undefined ? Boolean(o.matchOver) : Boolean(g.over || (window.RoundReplay.isMatchOver && window.RoundReplay.isMatchOver()));
+    const viewerOpts = {
+      viewerId: targetActor ? targetActor.id : '',
+      viewerTeam: targetActor ? targetActor.team : '',
+      isSpectator: isSpec,
+      matchOver,
+    };
+    const mg = this.matchGen ? { mg: this.matchGen } : null;
+    let payload = null;
+    if (o.roundKey || o.round != null) {
+      const roundRec = typeof window.RoundReplay.exportRoundSyncForViewer === 'function'
+        ? window.RoundReplay.exportRoundSyncForViewer(o.roundKey ? o.roundKey : { matchGen: o.matchGen || this.matchGen || 1, half: o.half || 1, round: o.round }, viewerOpts)
+        : null;
+      if (!roundRec) return false;
+      payload = {
+        matchId: g.matchId || '',
+        matchGen: this.matchGen || g.matchGen || 1,
+        mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust',
+        modeId: (g.mode && g.mode.id) || (g.opts && g.opts.mode) || 'comp',
+        matchOver,
+        rounds: [roundRec],
+      };
+    } else {
+      payload = window.RoundReplay.exportHistorySyncForViewer(viewerOpts);
+    }
+    if (!payload) return false;
+    const mode = o.mode || 'sync';
+    const singleMsg = Object.assign({ t: 'replay_sync', mode, payload }, mg);
+    const reqMaxBytes = Number(o.maxUtf8Bytes);
+    const maxUtf8Bytes = Math.max(256, Math.min(65535, Number.isFinite(reqMaxBytes) && reqMaxBytes > 0 ? Math.floor(reqMaxBytes) : 48000));
+    const wrapperPrefix = typeof o.wrapperPrefix === 'string' ? o.wrapperPrefix : '999|';
+    const wireStr = wrapperPrefix + JSON.stringify(singleMsg);
+    const wireBytes = typeof window.RoundReplay.utf8ByteLength === 'function'
+      ? window.RoundReplay.utf8ByteLength(wireStr)
+      : (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(wireStr).length : wireStr.length * 3);
+    if ((o.chunked === true || wireBytes > maxUtf8Bytes) && typeof window.RoundReplay.buildChunkedSyncFrames === 'function') {
+      const frames = window.RoundReplay.buildChunkedSyncFrames(payload, {
+        maxUtf8Bytes,
+        mode,
+        mg: this.matchGen || null,
+        wrapperPrefix,
+        ...(o.syncId ? { syncId: o.syncId } : {}),
+      });
+      if (!frames || !frames.length) return false;
+      const forceWs = o.forceWs !== false;
+      for (let i = 0; i < frames.length; i++) {
+        this.conn.sendTo(pid, frames[i], forceWs);
+      }
+      return true;
+    }
+    this.conn.sendTo(pid, singleMsg, o.forceWs !== false);
+    return true;
+  }
+
+  broadcastRoundReplayEnd(roundOpts) {
+    if (!this.conn) return;
+    const pids = this._allConnectedViewerPids();
+    for (let i = 0; i < pids.length; i++) {
+      this.sendReplaySyncTo(pids[i], Object.assign({ mode: 'round_end', forceWs: true }, roundOpts || {}));
+    }
+  }
+
+  broadcastMatchSummary(summary) {
+    if (!this.conn || !summary) return;
+    const mg = this.matchGen ? { mg: this.matchGen } : null;
+    // R06 (#14): 严禁在公共广播中包含房主的个人 XP/段位/解锁，仅广播全场公共数据
+    const publicSummary = this._sanitizePublicMatchSummary(summary);
+    this.conn.sendTo('*', Object.assign({ t: 'match_summary', summary: publicSummary }, mg), true);
+    // R01 (#12): 赛后向所有已连接客户端开放双方完整回合历史
+    const pids = this._allConnectedViewerPids();
+    for (let i = 0; i < pids.length; i++) {
+      this.sendReplaySyncTo(pids[i], { mode: 'match_over', matchOver: true, forceWs: true });
     }
   }
 
@@ -1489,6 +1996,7 @@ class NetHost {
   onMessage(pid, m) {
     const g = this.g;
     if (!g || !m || typeof m !== 'object') return;
+    this._lastRxAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     // pi / sync 必须在角色校验前放行，确保只读观战席也能测 RTT 并触发初始世界快照同步
     if (m.t === 'pi') {
       if (typeof m.c === 'number' && Number.isFinite(m.c)) {
@@ -1497,6 +2005,14 @@ class NetHost {
       return;
     }
     if (m.t === 'sync') {
+      if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
+      const syncActor = this.byPid(pid);
+      if (syncActor) {
+        // 新局或重连主动同步时清空输入序号水位，防止上一局在途高序号包毒化本局 _lastInSq 导致永久丢弃移动输入
+        syncActor._lastInSq = null;
+        if (Array.isArray(syncActor._inLossWin)) syncActor._inLossWin.length = 0;
+        if (Array.isArray(syncActor.inq)) syncActor.inq.length = 0;
+      }
       this.sendSyncTo(pid, !this.conn.isPeerP2P(pid));
       this.rosterDirty = true;
       this.forceStateSync();
@@ -1525,12 +2041,15 @@ class NetHost {
     if (!a || a.disconnected) return;
 
     if (m.t === 'in') {
+      if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
       if (
         !Array.isArray(m.c) || m.c.length < 2 ||
         !Array.isArray(m.p) || m.p.length < 3 ||
         !Array.isArray(m.v) || m.v.length < 3 ||
         !Number.isFinite(Number(m.c[0])) || !Number.isFinite(Number(m.c[1]))
       ) return;
+      // 尚未建立本局输入水位前，若 spawnSeq 与当前角色不符（如上一局在途二进制输入帧），直接丢弃，绝不污染 _lastInSq
+      if (a._lastInSq == null && m.ss != null && ((m.ss & 0xff) !== (a.spawnSeq & 0xff))) return;
       // UDP 乱序去重 + 3 包滚动边缘冗余恢复（连丢 2 个 UDP 包也不吞开枪/跳跃/切枪/换弹）+ 真实丢包率统计
       if (typeof m.sq === 'number' && Number.isFinite(m.sq)) {
         if (a._lastInSq != null && m.sq <= a._lastInSq) return;
@@ -1597,6 +2116,34 @@ class NetHost {
         g.mode.selectMelee(a, m.id);
         this.forceStateSync();
       }
+    } else if (m.t === 'door') {
+      if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
+      const doorId = typeof m.id === 'string' ? m.id.trim().slice(0, 48) : '';
+      if (!doorId || !a.alive || a.disconnected) return;
+      if (typeof g.handleDoorInteractRequest === 'function') {
+        g.handleDoorInteractRequest(a, doorId);
+      } else if (typeof g.toggleDoor === 'function' && typeof g.findNearbyDoorForActor === 'function') {
+        const usingBomb = !!(
+          a.planting || a.defusing ||
+          (typeof g.canDefuseAt === 'function' && g.canDefuseAt(a)) ||
+          (typeof g.plantSiteAt === 'function' && g.plantSiteAt(a))
+        );
+        const hasPickup = !!(typeof g.hasAnyPickupDropNear === 'function' && g.hasAnyPickupDropNear(a));
+        if (!usingBomb && !hasPickup) {
+          const near = g.findNearbyDoorForActor(a);
+          if (near && near.doorId === doorId) {
+            g.toggleDoor(doorId, a);
+          }
+        }
+      }
+    } else if (m.t === 'pref') {
+      if (typeof m.pickupEquipMode === 'string' && typeof g.updateRemotePickupPref === 'function') {
+        g.updateRemotePickupPref(pid, m.pickupEquipMode);
+        if (typeof Lobby !== 'undefined' && Array.isArray(Lobby.players)) {
+          const lp = Lobby.players.find((x) => x && x.pid === pid);
+          if (lp) lp.pickupEquipMode = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(m.pickupEquipMode) : m.pickupEquipMode;
+        }
+      }
     } else if (
       m.t === 'ping' &&
       Array.isArray(m.o) && m.o.length === 3 &&
@@ -1605,7 +2152,72 @@ class NetHost {
       m.d.every((n) => Number.isFinite(Number(n))) &&
       g.placePing
     ) {
-      g.placePing(a, vn(m.o.map(Number), new THREE.Vector3()), vn(m.d.map(Number), new THREE.Vector3()));
+      const prefDropId = Number.isSafeInteger(m.did) ? m.did : null;
+      g.placePing(a, vn(m.o.map(Number), new THREE.Vector3()), vn(m.d.map(Number), new THREE.Vector3()), prefDropId);
+    } else if (m.t === 'ph_act' && g.mode && g.mode.id === 'prophunt') {
+      if (m.act === 'disguise' && typeof m.propId === 'string') g.prophuntDisguise(a, m.propId);
+      else if (m.act === 'lock') g.prophuntToggleLock(a);
+      this.forceStateSync();
+    } else if (m.t === 'm_act' && g.mode) {
+      if (m.act === 'switch' && typeof g.mode.activateSwitch === 'function') g.mode.activateSwitch(a);
+      else if (m.act === 'loot' && typeof g.mode.tryPickupLoot === 'function') g.mode.tryPickupLoot(a, m.lootId);
+      else if (m.act === 'extract' && typeof g.mode.tryExtract === 'function') g.mode.tryExtract(a);
+      this.forceStateSync();
+    } else if (m.t === 'w_act') {
+      if (m.act === 'shield_toggle' && a.weapon && a.weapon.def && a.weapon.def.riotShield) {
+        a.shieldRaised = !a.shieldRaised;
+        this.forceStateSync();
+      } else if (m.act === 'flare_mode' && a.weapon && a.weapon.def && a.weapon.def.type === 'flare' && typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares && typeof WeaponsV9.flares.toggleFlareMode === 'function') {
+        WeaponsV9.flares.toggleFlareMode(a.weapon);
+        this.forceStateSync();
+      } else if (m.act === 'recover_knife' && typeof m.knifeId === 'string' && g._v9Knives && typeof g._v9Knives.tryRecoverKnife === 'function') {
+        const epBefore = typeof g._v9Knives.getEndpoint === 'function' ? g._v9Knives.getEndpoint(m.knifeId) : null;
+        const rec = g._v9Knives.tryRecoverKnife(m.knifeId, a);
+        if (rec && rec.ok !== false) {
+          const recPt = (rec.recoverPos || (epBefore && (epBefore.recoverPos || epBefore.pos)) || a.pos);
+          g.emit({ t: 'v9_knife_rec', id: m.knifeId, knifeId: m.knifeId, by: a.id, ...(recPt ? { recoverPos: nv(recPt) } : {}) });
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_knife_rec_' + m.knifeId,
+              type: 'v9_knife_rec',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
+              actorId: a.id,
+              team: a.team || 'CT',
+              knifeId: m.knifeId,
+              stuck: false,
+              pos: recPt,
+              recoverPos: recPt,
+              p: recPt,
+              weaponId: 'throwing_knife',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
+        }
+      }
+    } else if (m.t === 'loadout_sync') {
+      if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
+      let changed = false;
+      if (typeof m.dogtagStyle === 'string' && m.dogtagStyle.trim()) {
+        const ds = m.dogtagStyle.trim().slice(0, 48);
+        if (a.dogtagStyle !== ds) { a.dogtagStyle = ds; changed = true; }
+      }
+      if (typeof m.mvpMusicKit === 'string' && m.mvpMusicKit.trim()) {
+        const mk = m.mvpMusicKit.trim().slice(0, 48);
+        if (a.mvpMusicKit !== mk) { a.mvpMusicKit = mk; changed = true; }
+      }
+      if (typeof m.gloveId === 'string' && m.gloveId.trim()) {
+        const gl = m.gloveId.trim().slice(0, 48);
+        if (a.gloveId !== gl) { a.gloveId = gl; changed = true; }
+      }
+      // C06 (#16): 仅更新该远端角色本局临时装扮并向全房广播名册，严禁修改持久 Settings.data
+      if (changed) {
+        this.rosterDirty = true;
+        this.sendRoster();
+      }
     }
   }
 
@@ -1692,6 +2304,9 @@ class NetHost {
       return;
     }
     const remPids = rem.map((a) => a.pid);
+    const specPidList = this.specPids();
+    const isPropHunt = this._isPropHunt();
+    const curRound = (md && Number.isSafeInteger(md.round) && md.round >= 0) ? md.round : 0;
 
     // 1. 离散关键事件立刻走可靠通道（零延迟、零丢失，不绑死在不可靠快照里）
     let hasPerPlayerEv = false;
@@ -1703,21 +2318,91 @@ class NetHost {
       }
     }
     if (this.evq.length || hasPerPlayerEv) {
-      const evPacket = { t: 'ev', ht: r3(g.time), ev: this.evq };
-      if (hasPerPlayerEv) evPacket.pe = pe;
-      this.conn.broadcastGame(JSON.stringify(evPacket), false, remPids, null, { hasSpecs });
-      this.evq = [];
+      if (isPropHunt) {
+        const rawEvq = this.evq;
+        this.evq = [];
+        for (const a of rem) {
+          const filteredEv = this._filterEventsForPropHuntViewer(rawEvq, a, false);
+          const myPe = pe[a.pid];
+          if (!filteredEv.length && !myPe) continue;
+          const pkt = {
+            t: 'ev',
+            ...(this.matchGen ? { mg: this.matchGen } : {}),
+            rd: curRound,
+            ht: r3(g.time),
+            ev: filteredEv,
+          };
+          if (myPe) pkt.pe = { [a.pid]: myPe };
+          this.conn.sendTo(a.pid, pkt, !this.conn.isPeerP2P(a.pid));
+        }
+        if (hasSpecs) {
+          const specEv = this._filterEventsForPropHuntViewer(rawEvq, null, true);
+          if (specEv.length) {
+            const specPkt = {
+              t: 'ev',
+              ...(this.matchGen ? { mg: this.matchGen } : {}),
+              rd: curRound,
+              ht: r3(g.time),
+              ev: specEv,
+            };
+            if (specPidList.length) {
+              for (const spid of specPidList) this.conn.sendTo(spid, specPkt, true);
+            } else {
+              this.conn.broadcastGame(JSON.stringify(specPkt), false, [], null, { hasSpecs: true, wsOnly: true });
+            }
+          }
+        }
+      } else {
+        const evPacket = { t: 'ev', ...(this.matchGen ? { mg: this.matchGen } : {}), rd: curRound, ht: r3(g.time), ev: this.evq };
+        if (hasPerPlayerEv) evPacket.pe = pe;
+        this.conn.broadcastGame(JSON.stringify(evPacket), false, remPids, null, { hasSpecs });
+        this.evq = [];
+      }
     }
 
     // 2. 低频/变更状态包（武器/弹匣/金钱/KD/皮肤等）：仅变化时或每 0.5s 走可靠通道发一次
     if (this.n >= this._stateForceTick || this.n % 4 === 0) {
-      const stArr = g.actors.map((a) => this.encodeState(a));
-      // 时间戳只写入实际发出的包，避免每次检查都破坏状态去重。
-      const stJson = JSON.stringify(stArr);
-      if (stJson !== this._lastStateHash || this.n >= this._stateForceTick) {
-        this._lastStateHash = stJson;
-        this._stateForceTick = this.n + 64; // 最慢每 0.5s 保底同步一次
-        this.conn.broadcastGame(`{"t":"st","ht":${g.time},"S":${stJson}}`, false, remPids, null, { hasSpecs });
+      if (isPropHunt) {
+        if (!this._lastStateHashByPid) this._lastStateHashByPid = new Map();
+        const forceAll = this.n >= this._stateForceTick;
+        let anySent = false;
+        const sendPeerSt = (pid, viewerActor, isSpec, forceWs) => {
+          const stArr = g.actors.map((a) => this.encodeState(a, {
+            redactProp: !this._canViewerSeeActorInPropHunt(viewerActor, isSpec, a),
+          }));
+          const stJson = JSON.stringify(stArr);
+          const key = isSpec ? `spec:${pid}` : `p:${pid}`;
+          if (forceAll || stJson !== this._lastStateHashByPid.get(key)) {
+            this._lastStateHashByPid.set(key, stJson);
+            const pkt = { t: 'st', ...(this.matchGen ? { mg: this.matchGen } : {}), ht: g.time, S: stArr };
+            if (pid > 0) this.conn.sendTo(pid, pkt, forceWs);
+            else this.conn.broadcastGame(JSON.stringify(pkt), false, [], null, { hasSpecs: true, wsOnly: true });
+            anySent = true;
+          }
+        };
+        for (const a of rem) {
+          sendPeerSt(a.pid, a, false, !this.conn.isPeerP2P(a.pid));
+        }
+        if (hasSpecs) {
+          if (specPidList.length) {
+            for (const spid of specPidList) sendPeerSt(spid, null, true, true);
+          } else {
+            sendPeerSt(0, null, true, true);
+          }
+        }
+        if (forceAll || anySent) {
+          this._stateForceTick = this.n + 64;
+        }
+      } else {
+        const stArr = g.actors.map((a) => this.encodeState(a));
+        // 时间戳只写入实际发出的包，避免每次检查都破坏状态去重。
+        const stJson = JSON.stringify(stArr);
+        if (stJson !== this._lastStateHash || this.n >= this._stateForceTick) {
+          this._lastStateHash = stJson;
+          this._stateForceTick = this.n + 64; // 最慢每 0.5s 保底同步一次
+          const mgPart = this.matchGen ? `"mg":${this.matchGen},` : '';
+          this.conn.broadcastGame(`{"t":"st",${mgPart}"ht":${g.time},"S":${stJson}}`, false, remPids, null, { hasSpecs });
+        }
       }
     }
 
@@ -1771,8 +2456,14 @@ class NetHost {
     const baseModeMeta = {
       ph: md.phase,
       sc: [md.score.CT, md.score.T],
+      ls: md.lossStreak ? [md.lossStreak.CT || 0, md.lossStreak.T || 0] : [0, 0],
+      htd: md._halftimeDone ? 1 : 0,
+      hlf: md.half || 8,
       tl: !C4Clock.active(md) && md.timeLeft ? r2(md.timeLeft()) : null,
       rd: md.round || 0,
+      ...(md.sameLoadout ? { sl: md.sameLoadout.kitId, ...((md.sameLoadout.kitVersion === 2 || md.sameLoadout.extendedKits || md.sameLoadout.extended) ? { sle: 1 } : {}), ...(md.sameLoadout.infiniteNades ? { sln: 1 } : {}) } : {}),
+      ...(md.lockedSite ? { siteLock: md.lockedSite } : {}),
+      ...(!isPropHunt && md && typeof md.getSnapshot === 'function' ? { mv9: md.getSnapshot() } : {}),
       fr: g.frozen ? 1 : 0,
       ov: g.over ? 1 : 0,
       ia: g.infiniteAmmo ? 1 : 0,
@@ -1784,8 +2475,28 @@ class NetHost {
         st: B.site || '', tm: B.timer != null ? r2(B.timer) : null,
       } : null,
     };
-    const poseRows = g.actors.map((a) => this.encodePose(a));
+    const poseRows = isPropHunt ? null : g.actors.map((a) => this.encodePose(a));
     const hostTime = r3(g.time);
+    const buildPropHuntPacketFor = (viewerActor, isSpec, seq, channelM) => {
+      const viewerRole = this._propHuntViewerRoleFor(viewerActor, isSpec);
+      const maskLook = viewerRole !== 'hider';
+      const mv9 = md && typeof md.getSnapshot === 'function' ? md.getSnapshot(viewerRole) : null;
+      const modeMeta = mv9 ? Object.assign({}, baseModeMeta, { mv9 }) : baseModeMeta;
+      const filteredPoses = [];
+      for (const a of g.actors) {
+        if (!this._canViewerSeeActorInPropHunt(viewerActor, isSpec, a)) continue;
+        filteredPoses.push(this.encodePose(a, { maskHiderLook: maskLook }));
+      }
+      return {
+        t: 's',
+        ...(this.matchGen ? { mg: this.matchGen } : {}),
+        sq: seq,
+        ht: hostTime,
+        m: modeMeta,
+        A: filteredPoses,
+        M: channelM,
+      };
+    };
     const buildChannelM = (targetPids, seq) => {
       const fullRefresh = (seq % 4 === 1);
       const outM = {};
@@ -1820,20 +2531,57 @@ class NetHost {
 
     if (sendP2P) {
       const p2pSeq = ++this.p2pSnapSeq;
+      if (this.conn) this.conn._p2pSnapSeq = p2pSeq;
       this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
-      const p2pPacket = { t: 's', sq: p2pSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(p2pPids, p2pSeq) };
-      this.conn.broadcastGame(null, true, p2pPids, p2pPacket, { p2pOnly: true });
+      if (isPropHunt) {
+        const allM = buildChannelM(p2pPids, p2pSeq);
+        for (const pid of p2pPids) {
+          const viewerActor = this.byPid(pid);
+          const singleM = allM[pid] ? { [pid]: allM[pid] } : {};
+          const pkt = buildPropHuntPacketFor(viewerActor, false, p2pSeq, singleM);
+          this._sendPoseToPeer(pid, pkt, true);
+        }
+      } else {
+        const p2pPacket = { t: 's', ...(this.matchGen ? { mg: this.matchGen } : {}), sq: p2pSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(p2pPids, p2pSeq) };
+        this.conn.broadcastGame(null, true, p2pPids, p2pPacket, { p2pOnly: true });
+      }
     }
     if (sendWS) {
       const wsSeq = ++this.wsSnapSeq;
+      if (this.conn) this.conn._wsSnapSeq = wsSeq;
       this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
-      const wsPacket = { t: 's', sq: wsSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(wsPids, wsSeq) };
-      this.conn.broadcastGame(null, true, wsPids, wsPacket, { wsOnly: true, hasSpecs });
+      if (isPropHunt) {
+        const allM = buildChannelM(wsPids, wsSeq);
+        for (const pid of wsPids) {
+          const viewerActor = this.byPid(pid);
+          const singleM = allM[pid] ? { [pid]: allM[pid] } : {};
+          const pkt = buildPropHuntPacketFor(viewerActor, false, wsSeq, singleM);
+          this._sendPoseToPeer(pid, pkt, false);
+        }
+        if (hasSpecs) {
+          const specPkt = buildPropHuntPacketFor(null, true, wsSeq, {});
+          if (specPidList.length) {
+            for (const spid of specPidList) {
+              this._sendPoseToPeer(spid, specPkt, false);
+            }
+          } else {
+            this.conn.broadcastGame(null, true, [], specPkt, { wsOnly: true, hasSpecs: true });
+          }
+        }
+      } else {
+        const wsPacket = { t: 's', ...(this.matchGen ? { mg: this.matchGen } : {}), sq: wsSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(wsPids, wsSeq) };
+        this.conn.broadcastGame(null, true, wsPids, wsPacket, { wsOnly: true, hasSpecs });
+      }
     }
   }
 
   // 紧凑高频位姿编码（14 个数值，spawnSeq 统一 uint8 截断与二进制帧完全一致）
-  encodePose(a) {
+  encodePose(a, opts) {
+    const maskHiderLook = !!(opts && opts.maskHiderLook && (a.isProp || a.team === 'T'));
+    const lockedFacing = !maskHiderLook && !!(a.propFacingLocked || a.facingLocked);
+    const yawOut = (maskHiderLook && (a.propFacingLocked || a.facingLocked) && Number.isFinite(a.propLockedYaw))
+      ? a.propLockedYaw
+      : a.yaw;
     const fl = (a.team === 'T' ? 1 : 0) |
       (a.alive ? 2 : 0) |
       (a.ducked ? 4 : 0) |
@@ -1845,19 +2593,22 @@ class NetHost {
       (a.defusing ? 256 : 0) |
       (a.helmet ? 512 : 0) |
       (this.g.time - (a.spottedT || -9) < 0.6 ? 1024 : 0) |
-      ((a.scoped & 3) << 11);
+      ((a.scoped & 3) << 11) |
+      (a.shieldRaised ? 8192 : 0) |
+      (lockedFacing ? 16384 : 0);
     return [
       a.id, fl,
       r3(a.pos.x), r3(a.pos.y), r3(a.pos.z),
       r2(a.vel.x), r2(a.vel.y), r2(a.vel.z),
-      r3(a.yaw), r3(a.pitch),
+      r3(yawOut), r3(a.pitch),
       r2(a.duckAmt), r2(a.slideAmt),
       Math.max(0, Math.ceil(a.hp)), (a.spawnSeq || 0) & 0xff,
     ];
   }
 
   // 变更触发的低频状态编码（武器/弹匣/护甲/金钱/统计/皮肤/挂件/磨损/生化/大头同步）
-  encodeState(a) {
+  encodeState(a, opts) {
+    const redactProp = !!(opts && opts.redactProp);
     const I = a.inv, p = I.primary, s = I.secondary, w = a.weapon;
     const wid = w ? w.id : '';
     const zFlags = (a.isZombie ? 1 : 0) |
@@ -1881,6 +2632,9 @@ class NetHost {
         I.knife.id, I.nades.he, I.nades.flash, I.nades.smoke,
         I.c4 ? 1 : 0, I.defuser ? 1 : 0, I.nades.molotov || 0,
         I.nades.decoy || 0, I.zeus ? 1 : 0,
+        I.throwingKnife ? 1 : 0,
+        I.throwingKnife ? (I.throwingKnife.mag || 0) : 0,
+        I.throwingKnife ? (I.throwingKnife.reserve || 0) : 0,
       ],
       typeof Skins !== 'undefined' ? Skins.indexOf(a.skinOf(wid)) : 0,
       a.headshots || 0, Math.round(a.damageDealt || 0),
@@ -1898,7 +2652,17 @@ class NetHost {
         a.isBot ? '' : (a.remote ? ((this.conn && typeof this.conn.peerTransport === 'function') ? this.conn.peerTransport(a.pid) : 'ws') : (a.transport || this.transport || 'ws')),
       ],
       // [24] 固定的房主时间戳。冷却结束后不再携带旧枪的截止时间。
-      a.drawEnd > (this.g?.time ?? a.game?.time ?? 0) ? [a.drawEnd, Math.max(a.drawEnd, a.nextFire)] : null,
+      redactProp ? null : (a.drawEnd > (this.g?.time ?? a.game?.time ?? 0) ? [a.drawEnd, Math.max(a.drawEnd, a.nextFire)] : null),
+      // [25] Batch 5 W01–W08 & M05 扩展角色状态（盾牌/杠杆循环冷却/信号枪模式与冷却/飞刀余量/捉迷藏伪装）
+      {
+        ...(typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.serializeActorState === 'function' ? WeaponsV9.serializeActorState(a) : {}),
+        sh: a.shieldRaised ? 1 : 0,
+        ph: redactProp ? '' : (a.propId || a.propDisguiseId || ''),
+        lcl: (w && w.leverCycleLeft > 0) ? r3(w.leverCycleLeft) : 0,
+        ...((this.g && this.g._v9Flares && typeof this.g._v9Flares.getCooldownRemaining === 'function')
+          ? { fcd: r2(this.g._v9Flares.getCooldownRemaining(a.id, this.g.time || 0)) }
+          : {}),
+      },
     ];
   }
 
@@ -1912,6 +2676,9 @@ class NetHost {
       userId: a.userId || '',
       rankId: a.rankId || '',
       verified: a.verified ? 1 : 0,
+      dogtagStyle: a.dogtagStyle || 'tactical_steel',
+      mvpMusicKit: a.mvpMusicKit || 'default_sandstorm',
+      gloveId: a.gloveId || '',
     }));
   }
   sendRoster() {
@@ -1920,7 +2687,7 @@ class NetHost {
     const remPids = this.remotes().map((a) => a.pid);
     const hasSpecs = this.hasSpectators();
     if (!remPids.length && !hasSpecs) return;
-    this.conn.broadcastGame(JSON.stringify({ t: 'ro', list: this.roster() }), false, remPids, null, { hasSpecs });
+    this.conn.broadcastGame(JSON.stringify({ t: 'ro', ...(this.matchGen ? { mg: this.matchGen } : {}), list: this.roster() }), false, remPids, null, { hasSpecs });
   }
 
   // ---------------- 全姿态 RTT 限幅延迟补偿（同步 pos/yaw/pitch/duckAmt/slideAmt + syncHitbox） ----------------
@@ -2004,26 +2771,32 @@ class NetHost {
 const NET_RADIO_LABELS = {
   follow: '跟我走',
   hold: '守住此点',
+  retake: '集结回防',
   goA: '进攻 A 点',
   goB: '进攻 B 点',
   backup: '需要支援',
   drop: '请求发枪',
+  drop_gun: '请求发枪',
 };
 
 class NetClient {
   constructor(conn, opts) {
     this.conn = conn; this.host = false; this.client = true;
     this.isSpectator = !!(opts && opts.spec);
+    this.matchGen = (opts && Number.isSafeInteger(opts.matchGen) && opts.matchGen > 0) ? opts.matchGen : 0;
     this.g = null; this.snaps = []; this.evq = []; this.pending = []; this.latest = null;
     this.off = null; this.rtt = null; this.jitterMs = 0; this.lossPct = 0; this.pingT = 0;
     this.byId = new Map(); this.me = null; this.drops = new Map();
-    this.n = 0; this.inSeq = 0; this.lastSnapSq = 0; this.lastPh = null;
+    this.n = 0;
+    this.inSeq = (conn && Number.isSafeInteger(conn._inSeq) && conn._inSeq > 0) ? conn._inSeq : 0;
+    this.lastSnapSq = 0; this.lastPh = null;
     this.recoil = null;
     this._snapLossWin = [];
     this._lastMeMeta = null;
     this._lastTransport = conn ? (conn.transport || 'ws') : 'ws';
     this._fastPingLeft = 3;
     this._lastSentRtt = null;
+    this._lastRxAt = 0;
 
     // 自适应插值与抖动估计
     this._lastSnapLocal = 0;
@@ -2058,10 +2831,40 @@ class NetClient {
     this._predBurstUntil = 0;
     this._predPlantUntil = 0;
     this._predDefuseUntil = 0;
+    this._envRound = 0;
+    this._roundStartHostT = null;
+    this._seenEnvEvKeys = new Set();
+    this._doorRevByRound = new Map();
+    this._replayChunkReassembler = null;
+    this._replayChunkMatchGen = this.matchGen;
+    this._seenAchV9Keys = new Set();
+    this._reactiveResetRound = -1;
+    this._reactiveRound = -1;
+    this._reactiveMatchGen = this.matchGen;
+    this._lastReplayRoundKey = '';
+    this._initialLoadoutSynced = false;
+    this._lastLoadoutSyncKey = '';
   }
 
   attach(g) {
-    this.g = g; this.byId.clear(); this.drops.clear();
+    this._lastInventoryTime = -Infinity;
+    this.g = g; this._clearedRound = -1; this.byId.clear(); this.drops.clear();
+    this._envRound = (g && g.mode && Number.isSafeInteger(g.mode.round) && g.mode.round >= 0) ? g.mode.round : 0;
+    this._roundStartHostT = null;
+    this._seenEnvEvKeys = new Set();
+    this._doorRevByRound = new Map();
+    if (this._replayChunkReassembler && typeof this._replayChunkReassembler.reset === 'function') {
+      this._replayChunkReassembler.reset();
+    }
+    this._replayChunkMatchGen = this.matchGen;
+    if (this._seenAchV9Keys) this._seenAchV9Keys.clear();
+    else this._seenAchV9Keys = new Set();
+    this._reactiveResetRound = -1;
+    this._reactiveRound = -1;
+    this._reactiveMatchGen = this.matchGen;
+    this._lastReplayRoundKey = '';
+    this._initialLoadoutSynced = false;
+    this._lastLoadoutSyncKey = '';
     this._snapLossWin.length = 0;
     this.lossPct = 0;
     this.lastSnapSq = 0;
@@ -2069,8 +2872,24 @@ class NetClient {
     this._lastTransport = this.transport;
     this._fastPingLeft = 3;
     this._lastSentRtt = null;
+    this._lastRxAt = 0;
     this.pingT = 0;
     this.resetPrediction();
+    const getSpecFilter = () => {
+      if (!g.mode || typeof g.mode.getSpectatorFilter !== 'function') return null;
+      const viewer = this.isSpectator ? { isSpectator: true, role: 'spec' } : g.player;
+      return g.mode.getSpectatorFilter(viewer);
+    };
+    const origNextSpec = typeof g.nextSpectate === 'function' ? g.nextSpectate.bind(g) : null;
+    const origToggleFreeCam = typeof g.toggleSpecFreeCam === 'function' ? g.toggleSpecFreeCam.bind(g) : null;
+    g.toggleSpecFreeCam = () => {
+      const filter = getSpecFilter();
+      if (filter && filter.allowFreeCam === false) {
+        g.specFreeCam = false;
+        return false;
+      }
+      return origToggleFreeCam ? origToggleFreeCam() : false;
+    };
     if (this.isSpectator) {
       g.spectatorOnly = true;
       if (g.player) {
@@ -2088,28 +2907,79 @@ class NetClient {
       if (g.mode) g.mode.spectateAllowed = true;
       g.spectating = true;
       g.deathT = 10;
-      const origNextSpec = typeof g.nextSpectate === 'function' ? g.nextSpectate.bind(g) : null;
       g.nextSpectate = (dir) => {
         if (!this.isSpectator) return origNextSpec ? origNextSpec(dir) : undefined;
-        const list = g.actors.filter((a) => a.alive && a !== g.player);
+        const filter = getSpecFilter();
+        const list = g.actors.filter((a) => {
+          if (!a || !a.alive || a === g.player) return false;
+          if (filter && filter.hideHiders && (a.isProp || a.team === 'T')) return false;
+          return true;
+        });
         if (!list.length) { g.viewTarget = null; return; }
         let i = list.indexOf(g.viewTarget);
         i = i < 0 ? 0 : (i + dir + list.length) % list.length;
         g.viewTarget = list[i];
+      };
+    } else if (origNextSpec) {
+      g.nextSpectate = (dir) => {
+        const filter = getSpecFilter();
+        if (filter && filter.hideHiders) {
+          const list = g.actors.filter((a) => a && a.alive && a !== g.player && !a.isProp && a.team !== 'T');
+          if (!list.length) { g.viewTarget = null; return; }
+          let i = list.indexOf(g.viewTarget);
+          i = i < 0 ? 0 : (i + dir + list.length) % list.length;
+          g.viewTarget = list[i];
+          return;
+        }
+        return origNextSpec(dir);
       };
     }
     if (this.pending.length) {
       const q = this.pending.splice(0);
       for (const [f, msg] of q) this.onMessage(f, msg);
     }
-    this.conn.send({ t: 'sync' });
+    this.conn.send({ t: 'sync', ...(this.matchGen ? { mg: this.matchGen } : {}) });
     this.conn.sendFast({ t: 'pi', c: performance.now() });
     this.pingT = 0.5;
   }
-  detach() { this.g = null; }
+  detach() {
+    this.g = null;
+    if (this._replayChunkReassembler && typeof this._replayChunkReassembler.reset === 'function') {
+      this._replayChunkReassembler.reset();
+    }
+    if (this._seenAchV9Keys) this._seenAchV9Keys.clear();
+    this._reactiveResetRound = -1;
+    this._reactiveRound = -1;
+  }
   get myId() { return this.me ? this.me.id : -1; }
   get transport() { return this.conn ? (this.conn.transport || 'ws') : 'ws'; }
   now() { return performance.now() / 1000; }
+  // 只读实时网络诊断状态（供 E07 问题反馈上报读取真实客户端联机指标，零副作用）
+  getDebugState() {
+    const conn = this.conn || null;
+    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    let lastRxAgeMs = null;
+    if (this._lastRxAt > 0) {
+      lastRxAgeMs = Math.max(0, Math.round(nowMs - this._lastRxAt));
+    } else if (this._lastSnapLocal > 0) {
+      lastRxAgeMs = Math.max(0, Math.round((this.now() - this._lastSnapLocal) * 1000));
+    }
+    const peerCount = (conn && conn.peers && typeof conn.peers.size === 'number')
+      ? conn.peers.size
+      : (conn && conn.ok ? 1 : 0);
+    return {
+      connected: !!(conn && conn.ok),
+      isHost: false,
+      isSpectator: !!this.isSpectator,
+      transport: this.transport,
+      rtt: Number.isFinite(this.rtt) ? Math.round(this.rtt) : null,
+      jitter: Number.isFinite(this.jitterMs) ? Math.round(this.jitterMs) : 0,
+      loss: Number.isFinite(this.lossPct) ? Math.round(this.lossPct * 10) / 10 : 0,
+      snapSeq: Number.isSafeInteger(this.lastSnapSq) ? this.lastSnapSq : 0,
+      peerCount,
+      lastRxAgeMs,
+    };
+  }
 
   interpDelay() {
     return clamp(this._snapInterval * 1.45 + this._jitter * 2.2, NET_INTERP_MIN, NET_INTERP_MAX);
@@ -2171,8 +3041,150 @@ class NetClient {
     return typeof id === 'string' && id.length > 0 && typeof WEAPONS !== 'undefined' && Object.prototype.hasOwnProperty.call(WEAPONS, id);
   }
 
+  _getCurrentRound() {
+    const modeRd = (this.g && this.g.mode && Number.isSafeInteger(this.g.mode.round) && this.g.mode.round >= 0) ? this.g.mode.round : 0;
+    const clearedRd = Number.isSafeInteger(this._clearedRound) && this._clearedRound >= 0 ? this._clearedRound : 0;
+    const latestRd = (this.latest && this.latest.m && Number.isSafeInteger(this.latest.m.rd) && this.latest.m.rd >= 0) ? this.latest.m.rd : 0;
+    const envRd = Number.isSafeInteger(this._envRound) && this._envRound >= 0 ? this._envRound : 0;
+    return Math.max(envRd, modeRd, clearedRd, latestRd);
+  }
+
+  _advanceEnvRound(round, hostT) {
+    if (!Number.isSafeInteger(round) || round < 0) return false;
+    const cur = this._getCurrentRound();
+    if (round < cur) return false;
+    if (!this._seenEnvEvKeys) this._seenEnvEvKeys = new Set();
+    if (!this._doorRevByRound) this._doorRevByRound = new Map();
+    if (round > (this._envRound || 0)) {
+      this._envRound = round;
+      this._seenEnvEvKeys.clear();
+      this._doorRevByRound.clear();
+      this._roundStartHostT = (hostT != null && Number.isFinite(Number(hostT))) ? Number(hostT) : null;
+      this.g?.world?.beginDoorRound?.(round);
+      this.g?.world?.beginPropRound?.(round);
+      if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.beginRound === 'function') {
+        window.VolumetricUtil.beginRound(round);
+      }
+    }
+    return true;
+  }
+
+  _ensureReplayChunkReassembler() {
+    if (!this._replayChunkReassembler && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.createChunkReassembler === 'function') {
+      this._replayChunkReassembler = window.RoundReplay.createChunkReassembler();
+    }
+    return this._replayChunkReassembler || null;
+  }
+
+  _applyReplaySyncPayload(payload, msgMg) {
+    if (!payload || typeof payload !== 'object') return false;
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.importHistorySync === 'function') {
+      return window.RoundReplay.importHistorySync(Object.assign({}, payload, {
+        matchGen: payload.matchGen != null ? payload.matchGen : (msgMg != null ? msgMg : this.matchGen),
+      }));
+    }
+    return false;
+  }
+
+  _syncReactiveMatchGen() {
+    if (!this._seenAchV9Keys) this._seenAchV9Keys = new Set();
+    if (this._reactiveMatchGen !== this.matchGen) {
+      this._reactiveMatchGen = this.matchGen;
+      this._seenAchV9Keys.clear();
+      this._reactiveResetRound = -1;
+      this._reactiveRound = -1;
+    }
+  }
+
+  _isReplayOrSpectatorView() {
+    if (this.isSpectator || !this.g || this.g.spectatorOnly || this.g.isTestFire) return true;
+    if (this.g.isReplay || this.g.replayMode) return true;
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.getPlaybackState === 'function') {
+      const pb = window.RoundReplay.getPlaybackState();
+      if (pb && (pb.active || pb.playing || pb.open)) return true;
+    }
+    return false;
+  }
+
+  _isRoundAllowedForReactive(rawRound) {
+    const hasRd = rawRound != null && Number.isSafeInteger(Number(rawRound)) && Number(rawRound) >= 0;
+    const evRd = hasRd ? Number(rawRound) : null;
+    const curRound = this._getCurrentRound();
+    if (evRd != null) {
+      if (curRound > 0 && evRd < curRound) return false;
+      if (this._reactiveResetRound > 0 && evRd < this._reactiveResetRound) return false;
+    }
+    return true;
+  }
+
+  _handleReactiveStageMessage(m) {
+    if (!m || typeof m !== 'object') return false;
+    this._syncReactiveMatchGen();
+    if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return false;
+    if (this._isReplayOrSpectatorView()) return false;
+    const rawRd = m.round !== undefined ? m.round : m.rd;
+    if (!this._isRoundAllowedForReactive(rawRd)) return false;
+    const evRd = (rawRd != null && Number.isSafeInteger(Number(rawRd)) && Number(rawRd) >= 0) ? Number(rawRd) : null;
+    const curRound = this._getCurrentRound();
+    const effRd = evRd != null ? evRd : curRound;
+    if (m.eid != null) {
+      const rKey = `rs:${m.mg != null ? m.mg : this.matchGen}:${effRd}:${m.reset ? 'reset' : (m.stage != null ? m.stage : '')}:${String(m.eid)}`;
+      if (this._seenAchV9Keys.has(rKey)) return false;
+      this._seenAchV9Keys.add(rKey);
+      if (this._seenAchV9Keys.size > 512) {
+        const oldest = this._seenAchV9Keys.values().next().value;
+        if (oldest !== undefined) this._seenAchV9Keys.delete(oldest);
+      }
+    }
+    if (m.reset) {
+      this._reactiveResetRound = Math.max(this._reactiveResetRound || -1, effRd);
+      this._reactiveRound = Math.max(this._reactiveRound || -1, effRd);
+      if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
+      if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
+      return true;
+    }
+    if (m.stage != null && Number.isFinite(Number(m.stage))) {
+      if (m.a != null && this.myId != null && String(m.a) === String(this.myId)) {
+        this._reactiveRound = Math.max(this._reactiveRound || -1, effRd);
+        if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(Number(m.stage));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // F03/F05/F07 跨回合与 WS<->P2P 重复事件隔离（同时保留无回合号旧包兼容语义）
+  _acceptEnvEvent(ev, dedupKey) {
+    if (!ev || typeof ev !== 'object') return false;
+    if (this.matchGen > 0 && ev.mg != null && ev.mg !== this.matchGen) return false;
+    if (!this._seenEnvEvKeys) this._seenEnvEvKeys = new Set();
+    if (!this._doorRevByRound) this._doorRevByRound = new Map();
+    const rawRd = ev.round !== undefined ? ev.round : ev.rd;
+    const evRound = (rawRd != null && Number.isSafeInteger(Number(rawRd)) && Number(rawRd) >= 0) ? Number(rawRd) : null;
+    const curRound = this._getCurrentRound();
+    if (evRound != null) {
+      if (evRound < curRound) return false;
+      if (evRound > (this._envRound || 0)) this._advanceEnvRound(evRound, ev.ht);
+    } else if (ev.ht != null && Number.isFinite(Number(ev.ht)) && this._roundStartHostT != null && Number(ev.ht) < this._roundStartHostT) {
+      // 无回合号旧包若携带早于当前回合起始时间的 ht，仍视为陈旧跨回合包直接丢弃；否则按旧协议兼容放行并走去重
+      return false;
+    }
+    const rdTag = evRound != null ? String(evRound) : 'legacy';
+    const eidKey = ev.eid != null ? `eid:${rdTag}:${ev.t}:${ev.eid}` : null;
+    if (eidKey && this._seenEnvEvKeys.has(eidKey)) return false;
+    if (dedupKey && this._seenEnvEvKeys.has(dedupKey)) return false;
+    if (eidKey) this._seenEnvEvKeys.add(eidKey);
+    if (dedupKey) this._seenEnvEvKeys.add(dedupKey);
+    if (this._seenEnvEvKeys.size > 512) {
+      const oldest = this._seenEnvEvKeys.values().next().value;
+      if (oldest !== undefined) this._seenEnvEvKeys.delete(oldest);
+    }
+    return true;
+  }
+
   onMessage(from, m) {
     if (!m || typeof m !== 'object') return;
+    this._lastRxAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     if (!this.g) { if (this.pending.length < 240) this.pending.push([from, m]); return; }
     try {
       this._dispatchMessage(from, m);
@@ -2182,8 +3194,11 @@ class NetClient {
   }
 
   _dispatchMessage(from, m) {
+    // 按对局代次 (mg) 过滤上一局迟到的快照/状态/事件，避免高序号或 ov=1/旧回合污染新局；旧端未携带 mg 时保持兼容放行
+    if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
     if (m.t === 's') {
       if (!m.m || typeof m.m !== 'object' || !Array.isArray(m.A) || !Number.isFinite(Number(m.ht))) return;
+      if (m.m.rd < (this.g.mode?.round || 0)) return;
       // UDP 丢弃乱序旧快照 + 真实丢包率统计（64 帧滑动窗口）
       if (typeof m.sq === 'number' && Number.isFinite(m.sq)) {
         if (m.sq <= this.lastSnapSq) return;
@@ -2223,6 +3238,8 @@ class NetClient {
         this.off = lerp(this.off, o, alpha);
       }
 
+      // A new round can swap teams. Never pair its inventory with previous-round poses.
+      if (Number.isSafeInteger(m.m.rd) && m.m.rd > this.latest?.m?.rd) this.snaps.length = 0;
       this.latest = m;
       this.snaps.push(m);
       while (this.snaps.length > 48) this.snaps.shift();
@@ -2242,19 +3259,56 @@ class NetClient {
       if (Array.isArray(m.list)) this.roster(m.list);
     } else if (m.t === 'worldInit') {
       if (m.snap && typeof this.g.applyWorldSnapshot === 'function') {
-        this.g.applyWorldSnapshot(m.snap);
+        const applied = this.g.applyWorldSnapshot(m.snap);
+        const snapRound = m.snap.round !== undefined ? m.snap.round : (m.snap.roundSeq !== undefined ? m.snap.roundSeq : m.snap.roundId);
+        if (applied !== false && Number.isSafeInteger(snapRound) && snapRound >= 0) {
+          this._clearedRound = Math.max(this._clearedRound ?? -1, snapRound);
+          this._advanceEnvRound(snapRound, m.ht);
+          if (Array.isArray(m.snap.doors)) {
+            if (!this._doorRevByRound) this._doorRevByRound = new Map();
+            for (const d of m.snap.doors) {
+              if (d && typeof d.id === 'string' && Number.isFinite(Number(d.rev))) {
+                const prev = this._doorRevByRound.get(d.id);
+                if (prev == null || Number(d.rev) > prev) this._doorRevByRound.set(d.id, Number(d.rev));
+              }
+            }
+          }
+        }
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordEvent === 'function') {
+          FeedbackReporter.recordEvent('world_snapshot', {
+            applied: applied !== false,
+            round: snapRound != null ? snapRound : null,
+            dropVer: m.snap.dropVer != null ? m.snap.dropVer : null,
+            drops: Array.isArray(m.snap.drops) ? m.snap.drops.length : 0,
+          });
+        }
       }
-    } else if (m.t === 'breakable_break') {
-      if (typeof m.id === 'string' && m.id && this.g.world && typeof this.g.world.syncBrokenBreakables === 'function') {
-        this.g.world.syncBrokenBreakables([m.id], false);
-      }
+    } else if (m.t === 'breakable_break' || m.t === 'breakable_hit') {
+      this._breakEvent(m);
     } else if (m.t === 'breakable_sync') {
-      if (Array.isArray(m.broken) && this.g.world && typeof this.g.world.syncBrokenBreakables === 'function') {
-        this.g.world.syncBrokenBreakables(m.broken.filter((x) => typeof x === 'string' && x), true);
+      const stageList = Array.isArray(m.stages) ? m.stages : (Array.isArray(m.breakableStages) ? m.breakableStages : null);
+      if (stageList && stageList.length) {
+        this.g.world?.mergeBreakableStages?.(stageList, m.round, false);
+      }
+      if (Array.isArray(m.broken) && m.broken.length) {
+        this.g.world?.mergeBrokenBreakables?.(m.broken, m.round);
       }
     } else if (m.t === 'breakable_reset' || m.t === 'round_start') {
-      if (this.g.world && typeof this.g.world.resetBreakables === 'function') {
-        this.g.world.resetBreakables();
+      if (m.round == null) {
+        this.g.world?.resetBreakables?.();
+        this.g.world?.resetDoors?.();
+        this.g.world?.resetMicroProps?.();
+        if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.clearExtinguishHistory === 'function') {
+          window.VolumetricUtil.clearExtinguishHistory();
+        }
+        if (this._seenEnvEvKeys) this._seenEnvEvKeys.clear();
+        if (this._doorRevByRound) this._doorRevByRound.clear();
+      } else {
+        this.g.world?.beginBreakableRound?.(m.round);
+        if (m.t === 'round_start') {
+          this.g.beginDropRound?.(m.round);
+          this._advanceEnvRound(m.round, m.ht);
+        }
       }
     } else if (m.t === 'ctr') {
       if (Array.isArray(m.a) && m.a.length > 0 && typeof HUD !== 'undefined' && HUD.center) {
@@ -2279,6 +3333,174 @@ class NetClient {
           try { PerfDiag.recordNet(this.rtt, this.lossPct || 0); } catch (_) { /* ignore */ }
         }
       }
+    } else if (m.t === 'wping') {
+      const pos = this._safeVec3(m.p);
+      if (pos && typeof this.g.addWeaponPing === 'function') {
+        const team = m.tm ? 'T' : 'CT';
+        const ammoKnown = m.ammoKnown !== undefined ? !!m.ammoKnown : !!m.ak;
+        const hasSeparatedAmmo =
+          m.ammoMag !== undefined || m.am !== undefined || m.mag !== undefined ||
+          m.ammoRes !== undefined || m.ar !== undefined;
+        const rawMag = m.ammoMag !== undefined
+          ? m.ammoMag
+          : (m.am !== undefined
+            ? m.am
+            : (m.mag !== undefined ? m.mag : (!hasSeparatedAmmo ? m.mg : null)));
+        const rawRes = m.ammoRes !== undefined
+          ? m.ammoRes
+          : (m.ar !== undefined ? m.ar : m.rs);
+        this.g.addWeaponPing({
+          dropId: Number.isSafeInteger(m.did) ? m.did : null,
+          wid: typeof m.w === 'string' ? m.w : '',
+          weaponName: typeof m.wn === 'string' ? m.wn : '',
+          ammoKnown,
+          mag: ammoKnown && rawMag != null && Number.isFinite(Number(rawMag)) ? Number(rawMag) : null,
+          reserve: ammoKnown && rawRes != null && Number.isFinite(Number(rawRes)) ? Number(rawRes) : null,
+          distanceM: Number.isFinite(Number(m.dist)) ? Number(m.dist) : null,
+          pos,
+          team,
+          label: typeof m.l === 'string' ? m.l : '',
+          by: typeof m.by === 'string' ? m.by : '队友',
+          byPid: Number(m.byPid) || 0,
+        });
+      }
+    } else if (m.t === 'bot_radio_st') {
+      const viewTeam = (this.g.viewTarget || this.g.player)?.team;
+      const tm = m.tm === 'T' ? 'T' : 'CT';
+      if (!this.isSpectator && viewTeam && tm !== viewTeam) return;
+      const entry = {
+        id: m.id || 0,
+        cmd: m.cmd || '',
+        cmdLabel: (typeof QolTactics !== 'undefined' && QolTactics.BotRadio && QolTactics.BotRadio.CMD_LABELS[m.cmd]) || m.cmd || '',
+        status: m.st || 'ack',
+        statusLabel: (typeof QolTactics !== 'undefined' && QolTactics.BotRadio && QolTactics.BotRadio.STATUS_LABELS[m.st]) || m.st || '',
+        reason: m.rsn || '',
+        reasonLabel: (typeof QolTactics !== 'undefined' && QolTactics.BotRadio && QolTactics.BotRadio.FAIL_REASONS[m.rsn]) || m.rsn || '',
+        botId: m.bid || 0,
+        botName: m.bn || 'BOT',
+        team: tm,
+        requesterName: m.req || '',
+        detail: m.dtl || '',
+        text: m.txt || '',
+        t: this.g.time,
+      };
+      if (typeof HUD !== 'undefined') {
+        if (typeof HUD.radioStatus === 'function') HUD.radioStatus(entry);
+        else if (typeof HUD.radioToast === 'function') HUD.radioToast(entry.botName, entry.team, entry.text);
+      }
+    } else if (m.t === 'util_sync') {
+      if (m.payload && typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility && typeof window.RoundReplay.Utility.applySyncPayload === 'function') {
+        window.RoundReplay.Utility.applySyncPayload(m.payload);
+      }
+    } else if (m.t === 'replay_sync') {
+      this._applyReplaySyncPayload(m.payload || m, m.mg);
+    } else if (m.t === 'replay_sync_chunk') {
+      const reasm = this._ensureReplayChunkReassembler();
+      if (reasm) {
+        if (this._replayChunkMatchGen !== this.matchGen) {
+          reasm.reset();
+          this._replayChunkMatchGen = this.matchGen;
+        }
+        const res = reasm.push(m);
+        if (res && res.complete && res.payload) {
+          this._applyReplaySyncPayload(res.payload, m.mg);
+        }
+      }
+    } else if (m.t === 'ach_v9') {
+      // R03-R05 & C05 (#13): 客户端仅接收并持久化归属本人的权威成就/军牌/动态阶段，严格拒绝观战、回放、试射、旧轮与重复 eid 包
+      if (this._isReplayOrSpectatorView()) return;
+      if (m.actorId != null && this.myId != null && String(m.actorId) !== String(this.myId)) return;
+      this._syncReactiveMatchGen();
+      const rawRd = m.round !== undefined ? m.round : m.rd;
+      const hasRd = rawRd != null && Number.isSafeInteger(Number(rawRd)) && Number(rawRd) >= 0;
+      const evRd = hasRd ? Number(rawRd) : null;
+      if (m.eid != null) {
+        const achKey = `ach_v9:${m.mg != null ? m.mg : this.matchGen}:${evRd != null ? evRd : 'na'}:${String(m.eid)}`;
+        if (this._seenAchV9Keys.has(achKey)) return;
+        this._seenAchV9Keys.add(achKey);
+        if (this._seenAchV9Keys.size > 512) {
+          const oldest = this._seenAchV9Keys.values().next().value;
+          if (oldest !== undefined) this._seenAchV9Keys.delete(oldest);
+        }
+      }
+      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.applyRemoteAward === 'function') {
+        const achMatchId = m.matchId || this.g.matchId || ('m_' + (this.matchGen || 1));
+        const achRound = evRd != null ? evRd : ((this.g.mode && this.g.mode.round) || 0);
+        const res = window.AchievementsV9.applyRemoteAward({
+          eid: m.eid,
+          matchId: achMatchId,
+          round: achRound,
+          modeId: m.modeId || (this.g.mode && this.g.mode.id) || (this.g.opts && this.g.opts.mode) || 'comp',
+          awards: Array.isArray(m.awards) ? m.awards : [],
+          dogtagBadges: Array.isArray(m.dogtagBadges) ? m.dogtagBadges : [],
+          combinedDisplay: m.combinedDisplay || '',
+          game: this.g,
+          isSpectator: false,
+          isTestFire: !!this.g.isTestFire,
+        });
+        // V8 `ev` 管线（kill -> HUD.onKillConfirm / medal -> KillcamMVP.confirmDefuse）已以权威 eventId 与详情
+        // 触发 last_bullet 与 clutch_defuse 的 HUD 横幅；此处保留两者 R05 生涯入库，仅对非 V8 成就弹出 HUD。
+        const hudAchs = (res && res.applied && Array.isArray(res.achievements))
+          ? res.achievements.filter((a) => a && a.id !== 'last_bullet' && a.id !== 'clutch_defuse')
+          : [];
+        if (hudAchs.length && typeof HUD !== 'undefined' && typeof HUD.onAchievement === 'function') {
+          if (res.combinedDisplay) {
+            const first = hudAchs[0];
+            HUD.onAchievement({
+              matchId: achMatchId,
+              round: achRound,
+              eventId: m.eid ? (m.eid + ':' + first.id) : undefined,
+              type: first.id,
+              id: first.id,
+              title: res.combinedDisplay,
+              desc: first.desc,
+              subtitle: first.desc,
+              color: first.color,
+              tier: Math.max(...hudAchs.map((a) => a.tier || 2)),
+            });
+          } else {
+            for (const aMeta of hudAchs) {
+              HUD.onAchievement({
+                matchId: achMatchId,
+                round: achRound,
+                eventId: m.eid ? (m.eid + ':' + aMeta.id) : undefined,
+                type: aMeta.id,
+                id: aMeta.id,
+                title: aMeta.name,
+                desc: aMeta.desc,
+                subtitle: aMeta.desc,
+                color: aMeta.color,
+                tier: aMeta.tier,
+              });
+            }
+          }
+        }
+      }
+      if (m.reactiveStage != null && Number.isFinite(Number(m.reactiveStage)) && this._isRoundAllowedForReactive(rawRd)) {
+        const effRd = evRd != null ? evRd : this._getCurrentRound();
+        this._reactiveRound = Math.max(this._reactiveRound || -1, effRd);
+        if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.onRoundKill === 'function' && this.myId != null) {
+          CosmeticsV9.onRoundKill(this.myId, Math.max(1, Number(m.reactiveStage)));
+        }
+        if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') {
+          Skins.setReactiveStage(Number(m.reactiveStage));
+        }
+      }
+    } else if (m.t === 'reactive_stage') {
+      this._handleReactiveStageMessage(m);
+    } else if (m.t === 'match_summary') {
+      if (m.summary && typeof m.summary === 'object' && this.g) {
+        this._publicMatchSummary = m.summary;
+        if (typeof this.g.applyMatchSummary === 'function') {
+          this.g.applyMatchSummary(m.summary);
+        } else {
+          const clean = Object.assign({}, m.summary, { xpGain: 0, levelBefore: null, levelAfter: null, unlocks: [] });
+          this.g.matchSummary = clean;
+        }
+        if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.setMatchOver === 'function') {
+          window.RoundReplay.setMatchOver(true);
+        }
+      }
     } else if (m.t === 'coop_cp') {
       if (typeof Parkour !== 'undefined' && typeof Parkour.onCoopCheckpoint === 'function') {
         Parkour.onCoopCheckpoint({
@@ -2292,6 +3514,27 @@ class NetClient {
     }
   }
 
+  _breakEvent(ev) {
+    const world = this.g.world;
+    const br = world?.getBreakable(ev.id);
+    if (!br || !world.beginBreakableRound(ev.round)) return;
+    const rawStage = ev.st !== undefined ? ev.st : ev.stage;
+    const maxStage = br.maxStage || 2;
+    const targetStage = Number.isInteger(rawStage)
+      ? rawStage
+      : (ev.t === 'breakable_hit' && ev.broken !== true ? Math.min(1, maxStage) : maxStage);
+    if (targetStage < maxStage && typeof world.mergeBreakableStages === 'function') {
+      if ((br.stage || 0) >= targetStage) return;
+      const prevStage = br.stage || 0;
+      world.mergeBreakableStages([{ id: ev.id, stage: targetStage }], ev.round, false);
+      world.onBreakableStage?.(br, prevStage, targetStage, this._safeVec3(ev.p) || br.center, this._safeVec3(ev.n));
+      return;
+    }
+    if (br.broken) return;
+    world.mergeBrokenBreakables([ev.id], ev.round);
+    world.onBreakableShatter?.(br, this._safeVec3(ev.p) || br.center, this._safeVec3(ev.n));
+  }
+
   _ingestEvents(list) {
     if (!Array.isArray(list)) return;
     const myId = this.myId;
@@ -2301,7 +3544,11 @@ class NetClient {
         ev.a === myId || ev.v === myId || ev.k === myId || ev.s === myId ||
         (ev.t === 'zeus' && ev.id === myId) ||
         ev.t === 'clr' || ev.t === 'ping' || ev.t === 'fire' || ev.t === 'ext' || ev.t === 'radio' ||
-        ev.t === 'brk' || ev.t === 'zombie_infect' || ev.t === 'zombie_supply' || ev.t === 'zombie_hero' || ev.t === 'zombie_rage'
+        ev.t === 'brk' || ev.t === 'drop' || ev.t === 'undrop' ||
+        ev.t === 'smoke_disrupt' || ev.t === 'door' || ev.t === 'props' ||
+        ev.t === 'zombie_infect' || ev.t === 'zombie_supply' || ev.t === 'zombie_hero' || ev.t === 'zombie_rage' ||
+        ev.t === 'v9_bolt' || ev.t === 'v9_bolt_hit' || ev.t === 'v9_flare' || ev.t === 'v9_flare_land' ||
+        ev.t === 'v9_supply' || ev.t === 'v9_supply_claim' || ev.t === 'v9_knife' || ev.t === 'v9_knife_hit' || ev.t === 'v9_knife_rec' || ev.t === 'v9_mode_ev'
       ) {
         try { this.event(ev); } catch (err) { console.warn('[NetClient] malformed event ignored:', ev.t, err); }
       } else {
@@ -2321,6 +3568,30 @@ class NetClient {
         if (ev.n === 'deploy' && now < this._predDrawUntil) continue;
         if (ev.n === 'burst_toggle' && now < this._predBurstUntil) continue;
         Sound.play(ev.n, { vol: ev.v, rate: ev.r || 1 });
+        continue;
+      }
+      if (ev.t === 'pickup_ok') {
+        if (this.g && typeof this.g.handleRemotePickupConfirm === 'function') {
+          this.g.handleRemotePickupConfirm(ev);
+        }
+        if (this.g && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+          const md = this.g.mode;
+          window.RoundReplay.recordEvent({
+            eventId: ev.eventId != null ? ('pickup_' + ev.eventId) : undefined,
+            type: ev.swappedFrom ? 'swap' : 'pickup',
+            absTime: this.g.time || 0,
+            matchGen: this.matchGen || this.g.matchGen || 1,
+            round: (md && md.round) || 1,
+            half: (md && md._halftimeDone) ? 2 : 1,
+            actorId: P.id,
+            actorName: P.name,
+            team: P.team,
+            pos: P.pos,
+            weaponId: ev.wid || '',
+            weaponName: ev.name || ev.wid || '',
+            visibleToTeams: [P.team],
+          });
+        }
         continue;
       }
       if (ev.t === 'fire' && this._consumePredQueue(this._predFireEvTimes)) continue;
@@ -2362,6 +3633,11 @@ class NetClient {
       a.userId = typeof r.userId === 'string' ? r.userId : '';
       a.rankId = typeof r.rankId === 'string' ? r.rankId : '';
       a.verified = !!r.verified;
+      if (!isLocalPlayer || !this._initialLoadoutSynced) {
+        if (typeof r.dogtagStyle === 'string') a.dogtagStyle = r.dogtagStyle;
+        if (typeof r.mvpMusicKit === 'string') a.mvpMusicKit = r.mvpMusicKit;
+        if (typeof r.gloveId === 'string') a.gloveId = r.gloveId;
+      }
       // 首次名单落地时，把 DO welcome.zombieState 立即应用到对应角色（防首帧 st 尚未到达前模型错态）
       if (zs) {
         const keyPid = Number(r.pid) || Number(r.n);
@@ -2385,6 +3661,10 @@ class NetClient {
   applyStatePacket(rows, hostTime) {
     if (!this.g || !Array.isArray(rows)) return;
     const g = this.g, P = g.player, md = g.mode;
+    if (g.opts?.sameLoadout && Number.isFinite(hostTime)) {
+      if (hostTime < this._lastInventoryTime) return;
+      this._lastInventoryTime = hostTime;
+    }
     for (const st of rows) {
       if (!Array.isArray(st) || st.length < 10) continue;
       const a = this.byId.get(st[0]);
@@ -2454,6 +3734,31 @@ class NetClient {
       }
       if (isMe && a.money > moneyBefore && !md.infiniteMoney) HUD.moneyFlash();
       this.syncInvFromState(a, st, isMe, hostTime);
+      if (st.length > 25 && st[25] && typeof st[25] === 'object') {
+        const ext = st[25];
+        if (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.applyActorState === 'function') {
+          WeaponsV9.applyActorState(a, ext);
+        }
+        if (ext.hasTk && a.inv && !a.inv.throwingKnife && this._hasWeapon('throwing_knife')) {
+          const tk = new WeaponInst('throwing_knife');
+          if (Number.isFinite(Number(ext.tkMag))) tk.mag = Math.max(0, Number(ext.tkMag));
+          if (Number.isFinite(Number(ext.tkRes))) tk.reserve = Math.max(0, Number(ext.tkRes));
+          a.inv.throwingKnife = tk;
+        }
+        if (ext.tkActive && a.inv && a.inv.throwingKnife && (!isMe || this.now() >= this._predSlotUntil)) {
+          a.slot = 'throwingKnife';
+          a.weapon = a.inv.throwingKnife;
+        }
+        if (ext.sh != null) a.shieldRaised = !!ext.sh;
+        if (typeof ext.ph === 'string') { a.propId = ext.ph; a.propDisguiseId = ext.ph; }
+        if (a.weapon && Number.isFinite(Number(ext.lcl)) && Number(ext.lcl) >= 0) {
+          a.weapon.leverCycleLeft = Number(ext.lcl);
+        }
+        if (ext.fcd != null && g._v9Flares && typeof g._v9Flares.setCooldownReadyAt === 'function') {
+          const rem = Math.max(0, Number(ext.fcd) || 0);
+          g._v9Flares.setCooldownReadyAt(a.id, (g.time || 0) + rem);
+        }
+      }
     }
   }
 
@@ -2486,6 +3791,16 @@ class NetClient {
     I.nades.decoy = v.length > 13 ? (Number(v[13]) || 0) : 0;
     const hasZeus = v.length > 14 ? !!v[14] : false;
     I.zeus = hasZeus ? (I.zeus && I.zeus.id === 'zeus' ? I.zeus : new WeaponInst('zeus')) : null;
+    if (v.length > 15) {
+      if (v[15] && this._hasWeapon('throwing_knife')) {
+        const tk = (I.throwingKnife && I.throwingKnife.id === 'throwing_knife') ? I.throwingKnife : new WeaponInst('throwing_knife');
+        if (v.length > 16 && Number.isFinite(Number(v[16]))) tk.mag = Math.max(0, Number(v[16]));
+        if (v.length > 17 && Number.isFinite(Number(v[17]))) tk.reserve = Math.max(0, Number(v[17]));
+        I.throwingKnife = tk;
+      } else {
+        I.throwingKnife = null;
+      }
+    }
     I.c4 = !!v[10]; I.defuser = !!v[11];
 
     const slot = NET_SLOTS[st[8]] || 'knife';
@@ -2517,6 +3832,10 @@ class NetClient {
       else if (slot === 'secondary' && I.secondary && I.secondary.id === wid) w = I.secondary;
       else if (slot === 'knife' && I.knife.id === wid) w = I.knife;
       else if (slot === 'zeus' && I.zeus) w = I.zeus;
+      else if (slot === 'throwingKnife' || wid === 'throwing_knife') {
+        if (!I.throwingKnife && this._hasWeapon('throwing_knife')) I.throwingKnife = new WeaponInst('throwing_knife');
+        w = I.throwingKnife || new WeaponInst('throwing_knife');
+      }
       else w = new WeaponInst(wid);
       a.weapon = w;
     }
@@ -2553,6 +3872,26 @@ class NetClient {
   applySelf(m) {
     if (!this.g || !m || !m.m || typeof m.m !== 'object' || !Array.isArray(m.A)) return;
     const g = this.g, P = g.player, M = m.m;
+    if (M.rd < (g.mode?.round || 0)) return;
+    if (g.mode && g.opts?.sameLoadout && M.sl && Number.isSafeInteger(M.rd)) {
+      const current = g.mode.sameLoadout;
+      if (current?.round === M.rd && current.kitId !== M.sl) return;
+      if (!current || M.rd > current.round) {
+        if ((M.sle || M.sln) && typeof ModesV9 !== 'undefined' && ModesV9.EXTENDED_KITS && ModesV9.EXTENDED_KITS[M.sl]) {
+          g.mode.sameLoadout = { enabled: true, round: M.rd, kitId: M.sl, kitVersion: 2, kit: ModesV9.EXTENDED_KITS[M.sl], extended: true, extendedKits: !!M.sle, infiniteNades: !!M.sln, buyLocked: true };
+        } else {
+          const baseSt = SameLoadout.state(M.rd, M.sl);
+          g.mode.sameLoadout = (M.sle || M.sln)
+            ? Object.assign({}, baseSt, { kitVersion: 2, extended: !!M.sle, extendedKits: !!M.sle, infiniteNades: !!M.sln })
+            : baseSt;
+        }
+      }
+    }
+    if (g.mode && M.mv9) {
+      if (typeof g.mode.applySnapshot === 'function') g.mode.applySnapshot(M.mv9);
+      else g.mode._v9Snap = M.mv9;
+    }
+    if (g.mode && M.siteLock) g.mode.lockedSite = M.siteLock;
     const rawMe = (!this.isSpectator && (m.me || (m.M && typeof m.M === 'object' && m.M[this.conn.id]))) || null;
     if (rawMe && typeof rawMe === 'object') {
       if (!this._lastMeMeta) this._lastMeMeta = {};
@@ -2575,21 +3914,76 @@ class NetClient {
         md.score.CT = Number(M.sc[0]) || 0;
         md.score.T = Number(M.sc[1]) || 0;
       }
+      if (Array.isArray(M.ls) && M.ls.length >= 2) {
+        if (!md.lossStreak) md.lossStreak = { CT: 0, T: 0 };
+        md.lossStreak.CT = Math.max(0, Math.min(4, Number(M.ls[0]) || 0));
+        md.lossStreak.T = Math.max(0, Math.min(4, Number(M.ls[1]) || 0));
+      }
+      if (M.htd != null) md._halftimeDone = !!M.htd;
+      if (Number.isFinite(Number(M.hlf)) && Number(M.hlf) >= 1) md.half = Math.round(Number(M.hlf));
       md.tl = M.tl;
-      if (M.rd != null && Number.isFinite(Number(M.rd))) md.round = Number(M.rd);
+      const snapActorTeams = {};
+      for (let ai = 0; ai < m.A.length; ai++) {
+        const ar = m.A[ai];
+        if (Array.isArray(ar) && ar.length >= 2 && ar[0] != null) {
+          snapActorTeams[String(ar[0])] = (ar[1] & 1) ? 'T' : 'CT';
+        }
+      }
+      if (M.rd != null && Number.isFinite(Number(M.rd))) {
+        const nextRd = Number(M.rd);
+        g.beginDropRound?.(nextRd);
+        this._advanceEnvRound(nextRd, m.ht);
+        md.round = nextRd;
+        const RR = (typeof window !== 'undefined' && window.RoundReplay) ? window.RoundReplay : null;
+        if (RR && typeof RR.beginRound === 'function' && nextRd >= 1) {
+          const rrMg = this.matchGen || g.matchGen || 1;
+          const rrHalf = (Number.isFinite(Number(M.hlf)) && Number(M.hlf) >= 1)
+            ? (Math.round(Number(M.hlf)) === 2 ? 2 : 1)
+            : (md._halftimeDone ? 2 : 1);
+          const rrKey = `${rrMg}|${rrHalf}|${nextRd}`;
+          const rrState = typeof RR.getState === 'function' ? RR.getState() : null;
+          const needsInit = !rrState || rrState.activeRecordKey !== rrKey || this._lastReplayRoundKey !== rrKey;
+          if (needsInit) {
+            this._lastReplayRoundKey = rrKey;
+            RR.beginRound({
+              matchGen: rrMg,
+              round: nextRd,
+              half: rrHalf,
+              mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust',
+              startTime: g.time || 0,
+              actors: g.actors,
+              actorTeams: snapActorTeams,
+            });
+          } else if (typeof RR.syncActorTeams === 'function' && Object.keys(snapActorTeams).length > 0) {
+            RR.syncActorTeams(snapActorTeams, { matchGen: rrMg, half: rrHalf, round: nextRd });
+          }
+        }
+      }
+      g.world?.beginBreakableRound?.(M.rd);
       md.cb = !this.isSpectator && !!(me && me.cb);
       md.bt = !this.isSpectator && me ? (Number(me.bt) || 0) : 0;
       if (typeof md.syncBomb === 'function') md.syncBomb(M.b);
     }
 
     // 终局翻转为 over 时，非观战加入端立即持久化个人生涯统计到 sandstorm_career_v1 并启动赛后 3D MVP 特写
+    // R06 (#14): 无论 match_summary 先于还是晚于终局快照到达，都用本机权威个人公式重新绑定个人 XP/段位/解锁
     if (!wasOver && g.over) {
+      if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.setMatchOver === 'function') {
+        window.RoundReplay.setMatchOver(true);
+      }
+      if (this._publicMatchSummary && typeof g.applyMatchSummary === 'function') {
+        g.applyMatchSummary(this._publicMatchSummary);
+      } else if (!g.matchSummary && typeof g.buildMatchSummary === 'function') {
+        g.buildMatchSummary();
+      }
       if (!this.isSpectator && typeof g.recordCareerLocal === 'function') g.recordCareerLocal();
       if (typeof KillcamMVP !== 'undefined' && KillcamMVP.startMvpPodium) KillcamMVP.startMvpPodium(g);
     }
 
     if (M.ph === 'freeze' && this.lastPh !== 'freeze') {
       for (const a of g.actors) a.roundKills = 0;
+      if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
+      if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
       if (!this.isSpectator && P.alive && md && md.cb && Settings.data.autoOpenBuy !== false) HUD.openBuy(g);
     }
     this.lastPh = M.ph;
@@ -2609,7 +4003,28 @@ class NetClient {
     const team = (fl & 1) ? 'T' : 'CT';
     const alive = !!(fl & 2);
     const wasAlive = P.alive;
-    if (team !== P.team) { P.team = team; g.resetModel(P, true); g.vm.setTeam(P.team); }
+    if (team !== P.team) {
+      P.team = team;
+      g.resetModel(P, true);
+      g.vm.setTeam(P.team);
+      if (typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(P);
+      this._initialLoadoutSynced = true;
+      this.syncLocalLoadout(P);
+      if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.syncActorTeams === 'function') {
+        const rrHalf = (md && Number.isFinite(Number(md.half)) && md.half >= 1)
+          ? (md.half === 2 ? 2 : 1)
+          : ((md && md._halftimeDone) ? 2 : 1);
+        window.RoundReplay.syncActorTeams({ [P.id]: P.team }, {
+          matchGen: this.matchGen || g.matchGen || 1,
+          half: rrHalf,
+          round: (md && md.round) || 1,
+        });
+      }
+    } else if (!this._initialLoadoutSynced) {
+      this._initialLoadoutSynced = true;
+      if (typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(P);
+      this.syncLocalLoadout(P);
+    }
 
     if (!((P.maxHp || 100) > 255 && row[12] >= 255)) P.hp = row[12];
     P.helmet = !!(fl & 512);
@@ -2668,6 +4083,9 @@ class NetClient {
     if (now >= this._predScopeUntil || srvScoped === P.scoped) {
       P.scoped = srvScoped;
     }
+    P.shieldRaised = !!(fl & 8192);
+    P.facingLocked = !!(fl & 16384);
+    P.propFacingLocked = P.facingLocked;
 
     if (me) {
       this.recoil = me;
@@ -2710,6 +4128,8 @@ class NetClient {
         }
       } else if (targetSlot === 'zeus') {
         wNext = (P.inv && P.inv.zeus) || null;
+      } else if (targetSlot === 'throwingKnife') {
+        wNext = (P.inv && P.inv.throwingKnife) || null;
       } else if (targetSlot === 'knife' && P.slot === 'knife' && P.inv && P.inv.zeus) {
         targetSlot = 'zeus';
         wNext = P.inv.zeus;
@@ -2759,7 +4179,7 @@ class NetClient {
     if (P.team === 'CT' && C4Clock.active(g.mode)) {
       const inRange = c.use && g.canDefuseAt(P);
       if (inRange) {
-        if (!P.defusing) { P.defusing = true; this._predDefuseUntil = wallNow + grace; }
+        if (!P.defusing) { P.defuseT = 0; P.defusing = true; this._predDefuseUntil = wallNow + grace; }
       } else if (P.defusing) {
         P.defusing = false;
         this._predDefuseUntil = wallNow + grace;
@@ -2796,8 +4216,10 @@ class NetClient {
       this._predBurstUntil = wallNow + grace;
     }
 
-    // 3. 本地开镜预测（支持 AUG / SG 553 一档光学红点镜，以及狙击枪按住开镜倍率切换）
-    if (def.scope && !P.reloading) {
+    // 3. 本地开镜预测（支持 AUG / SG 553 一档光学红点镜，W01 可变倍率精确步枪，以及 M02 仅盲狙拦截）
+    const scopeAllowed = !(g.mode && typeof g.mode.canScope === 'function' && !g.mode.canScope(P));
+    if (!scopeAllowed && P.scoped) P.scoped = 0;
+    if (def.scope && scopeAllowed && !P.reloading) {
       const stages = (Array.isArray(def.zoom) && def.zoom.length) ? def.zoom.length : 2;
       const holdScope = Settings.data.scopeMode === 'hold';
       if (holdScope) {
@@ -2828,9 +4250,10 @@ class NetClient {
     const adsTarget = (def.scope && P.scoped > 0 && !P.reloading) ? 1 : 0;
     P.adsAmount = damp(P.adsAmount || 0, adsTarget, 16, dt);
 
-    // 4. 本地换弹预测（含空匣自动换弹与霰弹枪中断装填）
+    // 4. 本地换弹预测（含空匣自动换弹与霰弹枪中断装填，支持 W02 右键齐发中断）
     const trigger = w.burst ? c.attackPressed : (def.auto ? c.attack : c.attackPressed);
-    if (trigger && P.reloading && def.shellReload && w.mag > 0 && now >= this._pNextFire && !g.frozen && !g.noFire) {
+    const dbAltTrigger = !!(def.doubleBarrel && c.attack2Pressed);
+    if ((trigger || dbAltTrigger) && P.reloading && def.shellReload && w.mag > 0 && now >= this._pNextFire && !g.frozen && !g.noFire) {
       P.reloading = false;
     }
     const autoReloadPref = Settings.data.autoReload !== false;
@@ -2869,8 +4292,39 @@ class NetClient {
     }
 
     // 6. 本地开火预测（0ms 枪声 + 枪口焰 + 持枪后坐 + 纯视觉曳光/墙面弹痕）
-    const canFire = !P.reloading && this._pBurstQ === 0 && now >= this._pNextFire &&
+    const leverBlocked = !!(def.leverAction && (w.leverCycleLeft || 0) > 0);
+    if (def.riotShield && c.attack2Pressed) {
+      P.shieldRaised = !P.shieldRaised;
+      const tSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('shield_toggle')) ? 'shield_toggle' : 'deploy';
+      Sound.play(tSnd, { vol: 0.45 });
+    }
+    const canFire = !P.reloading && !leverBlocked && this._pBurstQ === 0 && now >= this._pNextFire &&
       P.sprintRecover <= 0 && !P.sprinting && !g.frozen && !g.noFire && !g.over;
+    // W02 (#34) 双管霰弹枪右键双管齐发预测（剩 2 发扣 2 发 18 丸 0.48s；剩 1 发优雅回退单管 9 丸 0.28s）
+    if (def.doubleBarrel && canFire && c.attack2Pressed && w.mag > 0) {
+      const dbl = (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.resolveDoubleBarrelFire === 'function')
+        ? WeaponsV9.resolveDoubleBarrelFire(w, true, !!g.infiniteAmmo)
+        : {
+          barrels: w.mag >= 2 ? 2 : 1,
+          shellsConsumed: w.mag >= 2 ? 2 : 1,
+          pellets: w.mag >= 2 ? 18 : 9,
+          cooldownSec: w.mag >= 2 ? 0.48 : 0.28,
+          soundKey: w.mag >= 2 ? 'shot_db_shotgun_double' : 'shot_db_shotgun',
+          kickMul: w.mag >= 2 ? 1.55 : 1.0,
+        };
+      const extraShell = Math.max(0, (dbl.shellsConsumed || 1) - 1);
+      if (extraShell > 0 && !g.infiniteAmmo) w.mag = Math.max(0, w.mag - extraShell);
+      const isDouble = (dbl.barrels || 1) >= 2;
+      this._predictFireOnce(now, false, {
+        doubleBarrel: isDouble,
+        barrels: dbl.barrels || 1,
+        pellets: dbl.pellets || (isDouble ? 18 : 9),
+        cooldownSec: dbl.cooldownSec || dbl.cycleSec || (isDouble ? 0.48 : 0.28),
+        soundKey: dbl.soundKey || (isDouble ? 'shot_db_shotgun_double' : 'shot_db_shotgun'),
+        kickMul: (dbl.kickMul != null && Number.isFinite(dbl.kickMul)) ? dbl.kickMul : (isDouble ? 1.55 : 1.0),
+      });
+      return;
+    }
     // R8 战术左轮专属预测：左键 0.18s 击锤蓄力重击；右键近距扇击（对齐 actor.js tryShoot）
     if (def.chargeFire) {
       if (canFire && w.mag > 0) {
@@ -2908,11 +4362,29 @@ class NetClient {
     }
     if (trigger && canFire) {
       if (w.mag > 0) {
+        // W07 (#23): 信号枪客户端预测与房主权威共用冷却及模式/无效落点守卫，拒发时 0 扣弹、0 发声、0 后坐、0 fireBullet
+        if (def.id === 'flare_gun' || def.flareGun) {
+          const chk = typeof g.canFireFlare === 'function' ? g.canFireFlare(P, now) : { ok: true };
+          if (!chk || chk.ok === false) {
+            return;
+          }
+        }
         if (w.burst) {
           this._predictFireOnce(now, true);
           this._pBurstQ = Math.min(2, w.mag);
           if (this._pBurstQ > 0) this._pBurstT = 0.055;
           else this._pNextFire = now + (def.id === 'glock' ? 0.34 : 0.28);
+        } else if (def.doubleBarrel) {
+          const sgl = (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.resolveDoubleBarrelFire === 'function')
+            ? WeaponsV9.resolveDoubleBarrelFire(w, false, !!g.infiniteAmmo)
+            : { barrels: 1, shellsConsumed: 1, pellets: 9, cooldownSec: 0.28, soundKey: 'shot_db_shotgun' };
+          this._predictFireOnce(now, false, {
+            doubleBarrel: false,
+            barrels: 1,
+            pellets: sgl.pellets || 9,
+            cooldownSec: sgl.cooldownSec || sgl.cycleSec || 0.28,
+            soundKey: sgl.soundKey || 'shot_db_shotgun',
+          });
         } else {
           this._predictFireOnce(now, false);
         }
@@ -2925,10 +4397,17 @@ class NetClient {
 
   _predictFireOnce(now, isBurst, fireOpts) {
     const g = this.g, P = g.player, w = P.weapon, def = w.def;
+    if (def.id === 'flare_gun' || def.flareGun) {
+      const chk = typeof g.canFireFlare === 'function' ? g.canFireFlare(P, now) : { ok: true };
+      if (!chk || chk.ok === false) return;
+    }
     const isFan = !!(fireOpts && fireOpts.fan);
     const wallNow = this.now();
-    w.mag = Math.max(0, w.mag - 1);
-    this._pNextFire = now + (isFan && def.fanCycle ? def.fanCycle : def.cycle);
+    if (!g.infiniteAmmo) w.mag = Math.max(0, w.mag - 1);
+    const cycleSec = (fireOpts && Number.isFinite(fireOpts.cooldownSec) && fireOpts.cooldownSec > 0)
+      ? fireOpts.cooldownSec
+      : (isFan && def.fanCycle ? def.fanCycle : def.cycle);
+    this._pNextFire = now + cycleSec;
     P.lastShot = now;
     this._predMagWid = def.id;
     this._predMagUntil = wallNow + this._graceSec();
@@ -2940,7 +4419,9 @@ class NetClient {
     const by = P.yaw - (pat[1] * scMul - P.aimPunchY) * DEG;
     const eye = P.eyePos(new THREE.Vector3());
     const baseDir = dirFromAngles(by, bp, new THREE.Vector3());
-    const pellets = def.pellets || 1;
+    const pellets = (fireOpts && Number.isFinite(fireOpts.pellets) && fireOpts.pellets > 0)
+      ? fireOpts.pellets
+      : (def.pellets || 1);
     if (pellets === 1) {
       g.fireBullet(P, eye, baseDir, def, { visualOnly: true });
     } else {
@@ -2960,10 +4441,12 @@ class NetClient {
 
     P.recoilIdx += 1;
     P.fireInacc = Math.min(P.fireInacc + def.inaccFire, def.inaccFire * 12);
-    P.punchP += def.viewKick[0] * scMul * rand(0.9, 1.15);
-    const kickYaw = rand(-1, 1) * def.viewKick[1] * scMul;
+    const kickMul = ((fireOpts && Number.isFinite(fireOpts.kickMul) && fireOpts.kickMul > 0) ? fireOpts.kickMul : 1) * (isFan ? 1.25 : 1);
+    const vkMul = scMul * kickMul;
+    P.punchP += def.viewKick[0] * vkMul * rand(0.9, 1.15);
+    const kickYaw = rand(-1, 1) * def.viewKick[1] * vkMul;
     P.punchY += kickYaw;
-    P.punchR = (P.punchR || 0) + (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * scMul * 0.45);
+    P.punchR = (P.punchR || 0) + (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * vkMul * 0.45);
     this._predRecoilUntil = wallNow + Math.max(0.28, this._graceSec());
     // 仅栓动狙击枪开火后自动退出开镜；连狙(SCAR-20)与 AUG/SG553/P90/Vector 光学镜保持开镜连射
     if (def.scope && def.type === 'sniper' && !def.autoSniper && P.scoped) {
@@ -2972,7 +4455,7 @@ class NetClient {
     }
     if (def.dualWield) P.dualHand = P.dualHand ? 0 : 1;
 
-    g.weaponFired(P, def);
+    g.weaponFired(P, def, fireOpts);
     P.events.push({ t: 'fire', id: def.id, empty: w.mag === 0, hand: P.dualHand || 0 });
     this._predShotTimes.push(wallNow);
     this._predFireEvTimes.push(wallNow);
@@ -3010,13 +4493,28 @@ class NetClient {
 
     if (Array.isArray(s0.A) && Array.isArray(s1.A)) {
       const rows0 = new Map(s0.A.filter((r) => Array.isArray(r) && r.length >= 14).map((r) => [r[0], r]));
+      const seenPoseIds = new Set();
       for (const r1 of s1.A) {
         if (!Array.isArray(r1) || r1.length < 14) continue;
+        seenPoseIds.add(r1[0]);
         const a = this.byId.get(r1[0]);
         if (!a || (!this.isSpectator && a === P)) continue;
         let r0 = rows0.get(r1[0]);
         if (!r0 || r0[13] !== r1[13]) r0 = r1;      // 中间重生过：不跨越插值
         this.applyMirror(a, r0, r1, k, extrapDt, dt);
+      }
+      // M05 捉迷藏：当躲藏者脱离猎手视线或对观战席不可见而被主机从快照中剔除时，立即隐藏其镜像表现与伪装标识
+      if (g.mode && g.mode.id === 'prophunt') {
+        for (const [aid, a] of this.byId) {
+          if (!a || (!this.isSpectator && a === P) || seenPoseIds.has(aid)) continue;
+          if (a.isProp || a.team === 'T') {
+            if (a.model && a.model.root) a.model.root.visible = false;
+            a.propId = '';
+            a.propDisguiseId = '';
+            a.facingLocked = false;
+            a.propFacingLocked = false;
+          }
+        }
       }
     }
 
@@ -3044,7 +4542,17 @@ class NetClient {
       }
     }
 
-    // 观战视角维护（房间观战席支持 LMB/RMB 自由切换 CT/T 全员并自动同步雷达阵营与 1P 后坐衰减）
+    // 观战视角维护（房间观战席支持 LMB/RMB 自由切换，捉迷藏模式强制执行反泄密目标过滤与禁自由镜头）
+    if (g.mode && g.mode.id === 'prophunt' && typeof g.mode.getSpectatorFilter === 'function') {
+      const specFilter = g.mode.getSpectatorFilter(this.isSpectator ? { isSpectator: true, role: 'spec' } : P);
+      if (specFilter && specFilter.allowFreeCam === false && g.specFreeCam) {
+        g.specFreeCam = false;
+      }
+      if (specFilter && specFilter.hideHiders && g.viewTarget && (g.viewTarget.isProp || g.viewTarget.team === 'T')) {
+        if (typeof g.nextSpectate === 'function') g.nextSpectate(1);
+        else g.viewTarget = null;
+      }
+    }
     if (this.isSpectator) {
       P.alive = false;
       g.spectating = true;
@@ -3143,6 +4651,9 @@ class NetClient {
     a.ducked = !!(fl1 & 4); a.sliding = !!(fl1 & 8); a.onGround = !!(fl1 & 16);
     a.sprinting = !!(fl1 & 32); a.reloading = !!(fl1 & 64); a.planting = !!(fl1 & 128);
     a.defusing = !!(fl1 & 256); a.scoped = (fl1 >> 11) & 3;
+    a.shieldRaised = !!(fl1 & 8192);
+    a.facingLocked = !!(fl1 & 16384);
+    a.propFacingLocked = a.facingLocked;
     a.duckAmt = lerp(r0[10], r1[10], k); a.slideAmt = lerp(r0[11], r1[11], k);
 
     const isSpec1P = !!(g.spectating && g.specFirstPerson && g.viewTarget === a && alive);
@@ -3187,6 +4698,55 @@ class NetClient {
         if (!a || !def) break;
         const origin = this._safeVec3(ev.o);
         if (!origin) break;
+        // R01 (#12): 客户端同步记录合法可见/可听枪火事件到本机时间轴（未点亮敌方绝不暴露精确点位）
+        if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+          const md = g.mode;
+          const aTeam = a.team === 'T' ? 'T' : 'CT';
+          const enemyTeam = aTeam === 'CT' ? 'T' : 'CT';
+          const visTeams = [aTeam];
+          if (!this.isSpectator && P && P.team === enemyTeam && typeof g.visible === 'function') {
+            try {
+              const pEye = P.eyePos ? P.eyePos(new THREE.Vector3()) : P.pos;
+              if (g.visible(pEye, origin)) visTeams.push(enemyTeam);
+            } catch (_) { /* ignore */ }
+          }
+          const heardTeams = [aTeam];
+          let audibleSectorByTeam = null;
+          if (!def.suppressed && !this.isSpectator && P && P.team === enemyTeam && P.pos) {
+            const dist = Math.hypot(origin.x - P.pos.x, origin.z - P.pos.z);
+            if (dist <= 42.0) {
+              heardTeams.push(enemyTeam);
+              const rawDeg = ((Math.atan2(origin.z - P.pos.z, origin.x - P.pos.x) * 180 / Math.PI) + 360) % 360;
+              const sectorDeg = (Math.round(rawDeg / 45) * 45) % 360;
+              audibleSectorByTeam = { [enemyTeam]: { sectorDeg, band: dist <= 14 ? 'near' : (dist <= 28 ? 'mid' : 'far') } };
+            }
+          }
+          const shotHt = (ev.ht != null && Number.isFinite(Number(ev.ht))) ? Number(ev.ht) : (g.time || 0);
+          const stableShotId = (ev.sid != null && ev.sid !== '')
+            ? String(ev.sid)
+            : (ev.eid != null && ev.eid !== '' ? ('shot_' + ev.eid) : null);
+          window.RoundReplay.recordEvent({
+            eventId: stableShotId || ('cshot_' + a.id + '_' + Math.round(shotHt * 1000)),
+            shotId: stableShotId,
+            ht: (ev.ht != null && Number.isFinite(Number(ev.ht))) ? Number(ev.ht) : undefined,
+            pelletIdx: 0,
+            source: 'client_mirror',
+            type: 'shot',
+            absTime: g.time || 0,
+            matchGen: this.matchGen || g.matchGen || 1,
+            round: (md && md.round) || 1,
+            half: (md && md._halftimeDone) ? 2 : 1,
+            actorId: a.id,
+            actorName: a.name,
+            team: aTeam,
+            pos: origin,
+            weaponId: def.id,
+            weaponName: def.name,
+            visibleToTeams: visTeams,
+            heardByTeams: heardTeams,
+            audibleSectorByTeam,
+          });
+        }
         // 若为自己刚才已本地预测过的开火，跳过重复枪声/曳光
         if (!this.isSpectator && ev.a === this.myId && this._consumePredQueue(this._predShotTimes)) break;
         g.weaponFired(a, def);
@@ -3258,10 +4818,16 @@ class NetClient {
       }
       case 'snd': {
         if (typeof ev.n !== 'string' || !ev.n) break;
+        if (g.mode && g.mode.id === 'prophunt' && (this.isSpectator || g.spectatorOnly) && (ev.propHint || (ev.o && ev.o.propHint))) {
+          break;
+        }
         if (ev.n === 'beep' && g.mode && typeof g.mode.pulseBombLight === 'function') {
           g.mode.pulseBombLight();
         }
-        const sndOpts = (ev.o && typeof ev.o === 'object') ? ev.o : {};
+        const sndOpts = Object.assign({}, (ev.o && typeof ev.o === 'object') ? ev.o : null);
+        if (ev.srcId != null && sndOpts.srcId == null) sndOpts.srcId = ev.srcId;
+        if (ev.s != null && sndOpts.src == null) sndOpts.src = ev.s;
+        if (ev.propHint) sndOpts.propHint = true;
         if (!this.isSpectator && ev.s != null && ev.s === this.myId) {
           if (!NET_SELF_LOCAL.test(ev.n)) Sound.play(ev.n, { vol: sndOpts.pv != null ? sndOpts.pv : 0.5 });
           break;
@@ -3313,7 +4879,13 @@ class NetClient {
               P.dmgFrom.set(k, tf);
             }
           }
-          if (ev.g === 'head') Sound.play(P.helmet && ev.ar ? 'hs_helmet' : 'hs_flesh', { vol: 0.4 });
+          if (ev.g === 'head') {
+            Sound.play(P.helmet && ev.ar ? 'hs_helmet' : 'hs_flesh', { vol: 0.4 });
+            if (typeof Sound !== 'undefined' && typeof Sound.playHeadshotHit === 'function') {
+              const reducedMotion = !!(typeof Settings !== 'undefined' && Settings.data && (Settings.data.reducedMotion || Settings.data.v8ReducedMotion));
+              Sound.playHeadshotHit({ isVictim: true, helmet: !!(P.helmet && ev.ar), reducedMotion, vol: 0.55 });
+            }
+          }
         }
         if (!this.isSpectator && ev.k === this.myId && ev.v !== this.myId && ev.e) {
           if (v && v !== P && (v.team !== P.team || (g.mode && g.mode.id === 'ffa'))) {
@@ -3325,17 +4897,28 @@ class NetClient {
           const isHs = ev.g === 'head';
           const isKill = !!ev.kl;
           const isArmored = !!ev.ar;
+          const playClientHsFeel = () => {
+            if (typeof Sound !== 'undefined' && typeof Sound.playHeadshotHit === 'function') {
+              const reducedMotion = !!(typeof Settings !== 'undefined' && Settings.data && (Settings.data.reducedMotion || Settings.data.v8ReducedMotion));
+              Sound.playHeadshotHit({ isVictim: false, helmet: isArmored, reducedMotion, vol: 0.72 });
+            }
+          };
           if (HUD.batchHitmarker) {
             HUD.batchHitmarker(isHs, isKill, (hs) => {
-              if (hs) { Sound.play(isArmored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); }
+              if (hs) { Sound.play(isArmored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); playClientHsFeel(); }
               else Sound.play('hit_body', { vol: 0.62 });
             });
           } else {
-            if (isHs) { Sound.play(isArmored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); }
+            if (isHs) { Sound.play(isArmored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); playClientHsFeel(); }
             else Sound.play('hit_body', { vol: 0.62 });
             HUD.hitmarker(isKill, isHs);
           }
         }
+        break;
+      }
+      case 'medal': {
+        if (!this.isSpectator && ev.a === this.myId && ev.type === 'clutch_defuse' &&
+            KillcamMVP.acceptCombat(g, ev)) KillcamMVP.confirmDefuse(ev);
         break;
       }
       case 'kill': {
@@ -3344,8 +4927,14 @@ class NetClient {
         const assister = ev.as != null
           ? (typeof ev.as === 'number' ? A(ev.as) : ev.as)
           : (ev.assister != null ? (typeof ev.assister === 'number' ? A(ev.assister) : ev.assister) : null);
-        HUD.killfeed({
-          killer: k && k !== v ? k : null,
+        if (!KillcamMVP.acceptCombat(g, ev)) break;
+        // Ignore a delayed death from a prior life without discarding a newer spawn.
+        if (ev.victimSeq != null && v.spawnSeq != null && ((v.spawnSeq - ev.victimSeq) & 255) > 0 &&
+            ((v.spawnSeq - ev.victimSeq) & 255) < 128) break;
+        const feed = {
+          eventId: ev.eventId || ('legacy_' + ev.ht + '_' + ev.v),
+          wid: ev.wid, lastRound: !!(ev.eventId && ev.lastRound),
+          killer: k && k !== v ? (this.isSpectator ? { name: k.name, team: k.team } : k) : null,
           victim: v,
           weapon: ev.w,
           hs: !!ev.hs,
@@ -3354,10 +4943,46 @@ class NetClient {
           air: !!ev.air,
           smoke: !!ev.smk || !!ev.smoke,
           blind: !!ev.bld || !!ev.bl || !!ev.blind,
+          throwingKnife: !!ev.tk || ev.wid === 'throwing_knife',
+          killBadge: (ev.tk || ev.wid === 'throwing_knife') ? 'throwing_knife' : undefined,
           assister,
           flashAssist: !!ev.fa || !!ev.flashAssist,
           mine: !this.isSpectator && (ev.k === this.myId || ev.v === this.myId || (assister && assister.id === this.myId)),
-        });
+        };
+        if (!this.isSpectator) KillcamMVP.confirmKill(g, feed);
+        HUD.killfeed(feed);
+        // R01 (#12): 客户端同步记录击杀关键帧到回合时间轴
+        if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+          const md = g.mode;
+          const kVis = k ? [k.team] : [];
+          if (k && v && k.team !== v.team && typeof g.visible === 'function') {
+            try {
+              const kEye = k.eyePos ? k.eyePos(new THREE.Vector3()) : k.pos;
+              const vEye = v.eyePos ? v.eyePos(new THREE.Vector3()) : v.pos;
+              if (g.visible(vEye, kEye)) kVis.push(v.team);
+            } catch (_) { /* ignore */ }
+          }
+          window.RoundReplay.recordEvent({
+            eventId: ev.eventId ? ('kill_' + ev.eventId) : ('ckill_' + Math.round((ev.ht || g.time || 0) * 1000) + '_' + ev.v),
+            type: 'kill',
+            absTime: g.time || 0,
+            matchGen: this.matchGen || g.matchGen || 1,
+            round: (md && md.round) || 1,
+            half: (md && md._halftimeDone) ? 2 : 1,
+            actorId: k && k !== v ? k.id : '',
+            actorName: k && k !== v ? k.name : '',
+            team: k && k !== v ? k.team : '',
+            targetId: v.id,
+            targetName: v.name,
+            targetTeam: v.team,
+            pos: k && k !== v ? k.pos : v.pos,
+            toPos: v.pos,
+            weaponId: ev.wid || '',
+            weaponName: ev.w || '',
+            flags: { hs: !!ev.hs, wallbang: !!ev.wb, throughSmoke: !!(ev.smk || ev.smoke), flashedKill: !!(ev.bld || ev.bl || ev.blind), noscope: !!(ev.ns || ev.noscope), jumpShot: !!ev.air, lastRound: !!feed.lastRound },
+            visibleToTeams: kVis,
+          });
+        }
         const isFFA = g.mode && g.mode.id === 'ffa';
         const isEnemyKill = !!(k && k !== v && (isFFA || k.team !== v.team));
         if (isEnemyKill) k.roundKills = (k.roundKills || 0) + 1;
@@ -3368,7 +4993,8 @@ class NetClient {
           if (ev.wid) {
             if (!P.weaponKills) P.weaponKills = {};
             P.weaponKills[ev.wid] = (P.weaponKills[ev.wid] || 0) + 1;
-            if (g.mode.id !== 'range' && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(ev.wid);
+            const isTrainClient = !!(g.isTestFire || (typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats(g)));
+            if (!isTrainClient && g.mode.id !== 'range' && g.mode.id !== 'parkour' && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(ev.wid);
           }
           const streaks = { 2: ['双杀 · DOUBLE KILL', ev.hs ? '爆头终结' : '连续击杀'], 3: ['三杀 · TRIPLE KILL', '手感火热！'], 4: ['四杀 · QUADRA KILL', '势不可挡！'], 5: ['五杀 · ACE！', '全场最佳表现'] };
           const st = streaks[P.roundKills];
@@ -3385,15 +5011,21 @@ class NetClient {
         break;
       }
       case 'drop': {
-        g.restoreDrop(ev);
+        if (typeof g.restoreDrop === 'function') g.restoreDrop(ev);
         break;
       }
       case 'undrop': {
-        const d = this.drops.get(ev.n);
-        if (d) {
-          this.drops.delete(ev.n); g.scene.remove(d.mesh);
-          if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(d.mesh);
-          const i = g.drops.indexOf(d); if (i >= 0) g.drops.splice(i, 1);
+        if (typeof g.handleUndrop === 'function') {
+          g.handleUndrop(ev);
+        } else {
+          const d = this.drops.get(ev.n);
+          if (d) {
+            this.drops.delete(ev.n);
+            if (d.mesh && g.scene) g.scene.remove(d.mesh);
+            if (d.mesh && typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(d.mesh);
+            const i = Array.isArray(g.drops) ? g.drops.indexOf(d) : -1;
+            if (i >= 0) g.drops.splice(i, 1);
+          }
         }
         break;
       }
@@ -3401,27 +5033,134 @@ class NetClient {
         const a = A(ev.a);
         const np = this._safeVec3(ev.p);
         const nv2 = this._safeVec3(ev.v);
-        if (a && np && nv2 && typeof ev.id === 'string' && ev.id) g.spawnGrenade(ev.id, np, nv2, a);
+        if (a && np && nv2 && typeof ev.id === 'string' && ev.id) {
+          const nadeOpts = (typeof ev.uid === 'string' && ev.uid.trim()) ? { uid: ev.uid.trim() } : undefined;
+          g.spawnGrenade(ev.id, np, nv2, a, nadeOpts);
+        }
         break;
       }
       case 'fire': {
         const pos = this._safeVec3(ev.p);
         if (!pos) break;
-        g.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
-        if (Effects.fire) Effects.fire(pos, 7.5, 3.3);
+        const evRd = Number.isSafeInteger(ev.round) ? ev.round : (Number.isSafeInteger(ev.rd) ? ev.rd : null);
+        const fireKey = `fire:${evRd != null ? evRd : 'legacy'}:${ev.id || `${ev.p[0]}_${ev.p[1]}_${ev.p[2]}_${ev.ht != null ? ev.ht : ''}`}`;
+        if (!this._acceptEnvEvent(ev, fireKey)) break;
+        const fireOpts = {
+          id: ev.id,
+          cells: Array.isArray(ev.cells) ? ev.cells : null,
+          createdAt: g.time,
+          world: g.world,
+          ...(ev.eid != null ? { eid: ev.eid } : {}),
+          ...(ev.ht != null ? { ht: ev.ht } : {}),
+          ...(evRd != null ? { round: evRd, rd: evRd } : {}),
+        };
+        const fx = Effects.fire ? Effects.fire(pos, 7.5, 3.3, fireOpts) : null;
+        if (fx || !Effects.fire) {
+          g.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
+        }
         break;
       }
       case 'ext': {
         const pos = this._safeVec3(ev.p);
         if (!pos) break;
-        const cnt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(pos, 4.4) : 0;
+        const evRd = Number.isSafeInteger(ev.round) ? ev.round : (Number.isSafeInteger(ev.rd) ? ev.rd : null);
+        const extKey = `ext:${evRd != null ? evRd : 'legacy'}:${ev.eid != null ? ev.eid : `${ev.ht != null ? ev.ht : ''}_${ev.p[0]}_${ev.p[1]}_${ev.p[2]}_${ev.r != null ? ev.r : ''}_${ev.f ? 1 : 0}`}`;
+        if (!this._acceptEnvEvent(ev, extKey)) break;
+        let cnt = 0;
+        let vuEvaluated = false;
+        const extRadius = Number(ev.r) || 4.4;
+        const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+        const causalExtOpts = {
+          ...(evRd != null ? { round: evRd, rd: evRd } : {}),
+          ...(ev.eid != null ? { eid: ev.eid } : {}),
+          ...(ev.ht != null ? { ht: ev.ht } : {}),
+          ...(Array.isArray(ev.cells) && ev.cells.length ? { cells: ev.cells } : {}),
+        };
+        if (VU && typeof VU.extinguishFireBySmoke === 'function') {
+          vuEvaluated = true;
+          const res = VU.extinguishFireBySmoke(pos, extRadius, g.world, causalExtOpts);
+          cnt = res ? res.totalExtinguishedCells : 0;
+          if (cnt > 0 && Effects.extinguishFireCells) Effects.extinguishFireCells(res.extinguishedCells);
+        } else if (VU && typeof VU.recordExtinguishZone === 'function') {
+          VU.recordExtinguishZone(Object.assign({ pos, radius: extRadius, matchedExisting: false }, causalExtOpts));
+        }
+        if (!vuEvaluated && cnt === 0) {
+          cnt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(pos, extRadius, causalExtOpts) : 0;
+        }
         if (ev.f === 1) {
           // 燃烧弹直接落入烟雾团内（尚未生火）：始终喷出浓密蒸汽并播放灭火音效
           if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
           g.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
-        } else if (cnt > 0) {
+        } else if (cnt > 0 || (!vuEvaluated && Array.isArray(ev.cells) && ev.cells.length > 0)) {
+          if (cnt === 0 && !vuEvaluated && Array.isArray(ev.cells) && Effects.extinguishFireCells) Effects.extinguishFireCells(ev.cells);
           g.playAt('fire_extinguish', pos, { vol: 1.15, ref: 6, roll: 0.9, rev: 0.25, net: false });
         }
+        break;
+      }
+      case 'smoke_disrupt': {
+        const pos = this._safeVec3(ev.p);
+        if (!pos) break;
+        const evRd = Number.isSafeInteger(ev.round) ? ev.round : (Number.isSafeInteger(ev.rd) ? ev.rd : null);
+        const sdKey = `sd:${evRd != null ? evRd : 'legacy'}:${ev.eid != null ? ev.eid : `${ev.smokeId || ''}_${ev.openAt != null ? ev.openAt : (ev.openOffsetSec != null ? `off${ev.openOffsetSec}` : '')}_${ev.ht != null ? ev.ht : ''}_${ev.p[0]}_${ev.p[1]}_${ev.p[2]}`}`;
+        if (!this._acceptEnvEvent(ev, sdKey)) break;
+        if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.applyExplosionDisruption === 'function') {
+          const disruptOpts = {
+            smokeId: ev.smokeId,
+            pos,
+            radius: Number(ev.r) || 4.8,
+            now: g.time,
+            peakDur: Number(ev.peakDur) || 1.45,
+            refillDur: Number(ev.refillDur) || 1.25,
+          };
+          if (ev.openOffsetSec != null && Number.isFinite(Number(ev.openOffsetSec))) {
+            disruptOpts.openOffsetSec = Number(ev.openOffsetSec);
+          }
+          if (ev.openAt != null && Number.isFinite(Number(ev.openAt))) {
+            disruptOpts.openAt = Number(ev.openAt);
+          } else if (disruptOpts.openOffsetSec === undefined) {
+            disruptOpts.openAt = g.time;
+          }
+          if (ev.ht != null && Number.isFinite(Number(ev.ht))) {
+            disruptOpts.hostNow = Number(ev.ht);
+          }
+          if (evRd != null) {
+            disruptOpts.round = evRd;
+            disruptOpts.rd = evRd;
+          }
+          const res = window.VolumetricUtil.applyExplosionDisruption(disruptOpts);
+          if (res && res.length && Effects.smokeDisrupt) {
+            for (let i = 0; i < res.length; i++) Effects.smokeDisrupt(res[i]);
+          }
+        }
+        break;
+      }
+      case 'door': {
+        if (!ev.id || !g.world) break;
+        const evRd = Number.isSafeInteger(ev.round) ? ev.round : (Number.isSafeInteger(ev.rd) ? ev.rd : null);
+        const doorRev = Number.isFinite(Number(ev.r)) ? Number(ev.r) : null;
+        const doorKey = `door:${evRd != null ? evRd : 'legacy'}:${ev.id}:${doorRev != null ? doorRev : 'na'}:${ev.o ? 1 : 0}`;
+        if (!this._acceptEnvEvent(ev, doorKey)) break;
+        if (doorRev != null) {
+          if (!this._doorRevByRound) this._doorRevByRound = new Map();
+          const prevRev = this._doorRevByRound.get(ev.id);
+          if (prevRev != null && doorRev <= prevRev) break;
+          this._doorRevByRound.set(ev.id, doorRev);
+        }
+        const st = [{ id: ev.id, isOpen: !!ev.o, openDir: ev.d === -1 ? -1 : 1, rev: doorRev || 0, ...(evRd != null ? { round: evRd, rd: evRd } : {}) }];
+        const doorOpts = { emitAudio: true, ...(evRd != null ? { round: evRd, rd: evRd } : {}) };
+        if (typeof g.world.applyDoorStates === 'function') g.world.applyDoorStates(st, doorOpts);
+        else if (typeof g.world.syncDoorStates === 'function') g.world.syncDoorStates(st, doorOpts);
+        break;
+      }
+      case 'props': {
+        if (!Array.isArray(ev.list) || !g.world) break;
+        const evRd = Number.isSafeInteger(ev.round) ? ev.round : (Number.isSafeInteger(ev.rd) ? ev.rd : null);
+        const propsSig = ev.eid != null ? String(ev.eid) : JSON.stringify(ev.list);
+        const propsKey = `props:${evRd != null ? evRd : 'legacy'}:${propsSig}`;
+        if (!this._acceptEnvEvent(ev, propsKey)) break;
+        const propOpts = evRd != null ? { round: evRd, rd: evRd } : undefined;
+        if (typeof g.world.applyPropStates === 'function') g.world.applyPropStates(ev.list, propOpts);
+        else if (typeof g.world.syncCoverPropStates === 'function') g.world.syncCoverPropStates(ev.list, propOpts);
         break;
       }
       case 'ping': {
@@ -3433,24 +5172,353 @@ class NetClient {
         break;
       }
       case 'clr':
-        g.clearRoundFx(); this.drops.clear();
+        if (ev.round != null) {
+          if (ev.round <= (this._clearedRound ?? -1) || g.world?.beginBreakableRound?.(ev.round) === false) break;
+          this._clearedRound = ev.round;
+          this._advanceEnvRound(ev.round, ev.ht);
+        } else {
+          if (this._seenEnvEvKeys) this._seenEnvEvKeys.clear();
+          if (this._doorRevByRound) this._doorRevByRound.clear();
+          if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.clearExtinguishHistory === 'function') {
+            window.VolumetricUtil.clearExtinguishHistory();
+          }
+          if (ev.ht != null && Number.isFinite(Number(ev.ht))) this._roundStartHostT = Number(ev.ht);
+        }
+        g.clearRoundFx(ev.round, ev.dropVer);
+        for (const [nid, d] of Array.from(this.drops.entries())) {
+          if (Number.isSafeInteger(ev.dropVer) && d && Number.isSafeInteger(d.dropVer) && d.dropVer > ev.dropVer) continue;
+          this.drops.delete(nid);
+        }
         for (const a of g.actors) { a.roundKills = 0; if (a.dmgTo) a.dmgTo.clear(); if (a.dmgFrom) a.dmgFrom.clear(); }
+        if (!this._isReplayOrSpectatorView()) {
+          const resetRd = ev.round != null ? ev.round : this._getCurrentRound();
+          this._reactiveResetRound = Math.max(this._reactiveResetRound || -1, resetRd);
+          if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
+          if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
+        }
         break;
+      case 'reactive_stage': {
+        this._handleReactiveStageMessage(ev);
+        break;
+      }
       case 'c4x': {
         const pos = this._safeVec3(ev.p);
-        if (pos) g.c4Fx(pos);
+        if (pos) {
+          g.c4Fx(pos);
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            window.RoundReplay.recordEvent({
+              eventId: 'c4_explode_' + ((md && md.round) || 1),
+              type: 'c4_explode',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
+              pos,
+              site: (md && md.bomb && md.bomb.site) || '',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
+        }
         break;
       }
       case 'brk': {
-        if (ev.id && g.world && typeof g.world.syncBrokenBreakables === 'function') {
-          g.world.syncBrokenBreakables([ev.id], false);
+        this._breakEvent(ev);
+        break;
+      }
+      case 'v9_bolt': {
+        const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
+        if (o && d && g._v9Bolts && typeof g._v9Bolts.spawnBolt === 'function') {
+          g._v9Bolts.spawnBolt({ boltId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, team: ev.tm, visualOnly: true });
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
-        const pt = Array.isArray(ev.p) ? vn(ev.p, new THREE.Vector3()) : null;
-        const nn = Array.isArray(ev.n) ? vn(ev.n, new THREE.Vector3()) : new THREE.Vector3(0, 1, 0);
-        if (pt && typeof Effects !== 'undefined' && Effects.shatter) Effects.shatter(pt, ev.k || 'glass', nn);
-        if (pt) {
-          const sName = ev.k === 'vent' ? 'imp_metal' : (Sound && Sound.has && Sound.has('glass_break') ? 'glass_break' : 'imp_ice');
-          g.playAt(sName, pt, { vol: 1.0, ref: 5, maxDist: 40, net: false });
+        break;
+      }
+      case 'v9_bolt_hit': {
+        const bid = ev.boltId || ev.id;
+        const pt = this._safeVec3(ev.p);
+        const nrm = this._safeVec3(ev.n) || new THREE.Vector3(0, 1, 0);
+        if (bid && pt && g._v9Bolts && typeof g._v9Bolts.applyAuthoritativeHit === 'function') {
+          g._v9Bolts.applyAuthoritativeHit({
+            boltId: bid,
+            point: pt,
+            normal: nrm,
+            hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
+            stuck: !!ev.stuck,
+            ownerId: ev.ow != null ? ev.ow : null,
+          });
+          if (ev.stuck && typeof Effects !== 'undefined' && Effects.impact) {
+            try { Effects.impact(pt, nrm, 'stone', null, false); } catch (_) { /* headless */ }
+          }
+          const bSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('bolt_impact'))
+            ? 'bolt_impact'
+            : (ev.hitActorId != null ? 'imp_flesh' : 'imp_wood');
+          g.playAt(bSnd, pt, { vol: 0.72, ref: 3, maxDist: 30, net: false });
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_bolt_hit_' + bid,
+              type: 'v9_bolt_hit',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
+              actorId: ev.ow != null ? ev.ow : '',
+              targetId: ev.hitActorId != null ? ev.hitActorId : '',
+              boltId: bid,
+              hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
+              stuck: !!ev.stuck,
+              pos: pt,
+              impactPos: pt,
+              p: pt,
+              weaponId: 'crossbow',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_flare': {
+        const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
+        if (o && d && g._v9Flares && typeof g._v9Flares.fireFlare === 'function') {
+          const cdSec = Number.isFinite(Number(ev.cd)) && Number(ev.cd) > 0 ? Number(ev.cd) : 20;
+          g._v9Flares.fireFlare({
+            flareId: ev.id,
+            origin: o,
+            dir: d.normalize(),
+            ownerId: ev.a,
+            team: ev.tm,
+            flareMode: ev.fm || 'mark',
+            visualOnly: true,
+            now: g.time,
+            cooldownSec: cdSec,
+          });
+          if (typeof g._v9Flares.setCooldownReadyAt === 'function') {
+            g._v9Flares.setCooldownReadyAt(ev.a, (g.time || 0) + cdSec);
+          }
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_flare_land': {
+        const fid = ev.flareId || ev.id;
+        const p = this._safeVec3(ev.p);
+        const dp = this._safeVec3(ev.dropPos) || p;
+        if (fid && p && g._v9Flares && typeof g._v9Flares.applyAuthoritativeLand === 'function') {
+          const landRes = g._v9Flares.applyAuthoritativeLand({
+            flareId: fid,
+            pos: p,
+            dropPos: dp,
+            crateId: ev.crateId || null,
+            kind: ev.kind || 'mark',
+            mode: ev.kind || 'mark',
+            ownerId: ev.ow != null ? ev.ow : 0,
+            team: ev.tm || 'CT',
+            invalid: !!ev.invalid,
+            reason: ev.reason,
+            now: g.time || 0,
+            cooldownReadyAt: ev.invalid ? (g.time || 0) : null,
+          });
+          if (ev.invalid) {
+            if (Array.isArray(g._v9SupplyCrates)) {
+              for (let i = g._v9SupplyCrates.length - 1; i >= 0; i--) {
+                const c = g._v9SupplyCrates[i];
+                if (c && (c.flareId === fid || c.crateId === ('crate_' + fid))) g._v9SupplyCrates.splice(i, 1);
+              }
+            }
+            if (!this.isSpectator && ev.ow === this.myId && typeof HUD !== 'undefined' && HUD.center) {
+              HUD.center('信号枪落点无效 · 冷却已退还', '', 2.0, '落点超出安全区域');
+            }
+          } else {
+            const fSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('flare_burn')) ? 'flare_burn' : 'smoke';
+            g.playAt(fSnd, p, { vol: 0.7, ref: 5, maxDist: 28, net: false });
+            if (ev.kind === 'supply' && ev.crateId && Array.isArray(g._v9SupplyCrates)) {
+              const cid = String(ev.crateId);
+              const existing = g._v9SupplyCrates.find((x) => x && (x.id === cid || x.crateId === cid));
+              if (!existing && !(landRes && landRes.crate && landRes.crate.claimedBy != null)) {
+                g._v9SupplyCrates.push({ id: cid, crateId: cid, flareId: fid, pos: dp.clone(), team: ev.tm || 'CT', ownerId: ev.ow || 0, claimed: false });
+              } else if (existing) {
+                existing.pos = dp.clone();
+              }
+            }
+            if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+              const md = g.mode;
+              window.RoundReplay.recordEvent({
+                eventId: 'v9_flare_land_' + fid,
+                type: 'v9_flare_land',
+                absTime: g.time || 0,
+                matchGen: this.matchGen || g.matchGen || 1,
+                round: (md && md.round) || 1,
+                half: (md && md._halftimeDone) ? 2 : 1,
+                actorId: ev.ow != null ? ev.ow : '',
+                team: ev.tm || 'CT',
+                flareId: fid,
+                crateId: ev.crateId || null,
+                kind: ev.kind || 'mark',
+                pos: p,
+                impactPos: p,
+                p,
+                dropPos: dp,
+                weaponId: 'flare_gun',
+                visibleToTeams: ['CT', 'T'],
+              });
+            }
+          }
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_supply': {
+        const p = this._safeVec3(ev.p);
+        if (p && Array.isArray(g._v9SupplyCrates)) {
+          const cid = String(ev.id || '');
+          const alreadyClaimed = !!(g._v9Flares && typeof g._v9Flares.getSupplyDrops === 'function' &&
+            g._v9Flares.getSupplyDrops().some((x) => x && (x.crateId === cid || x.id === cid) && (x.claimedBy != null || x.recovered)));
+          if (!alreadyClaimed) {
+            const existing = g._v9SupplyCrates.find((x) => x && (x.id === cid || x.crateId === cid));
+            if (!existing) {
+              g._v9SupplyCrates.push({ id: cid, crateId: cid, flareId: ev.flareId || null, pos: p, team: ev.tm || 'CT', ownerId: ev.ow || 0, claimed: false });
+            } else {
+              existing.pos = p;
+            }
+          }
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_supply_claim': {
+        if (Array.isArray(g._v9SupplyCrates)) {
+          for (let i = g._v9SupplyCrates.length - 1; i >= 0; i--) {
+            const c = g._v9SupplyCrates[i];
+            if (c && (c.id === ev.id || c.crateId === ev.id)) {
+              c.claimed = true;
+              g._v9SupplyCrates.splice(i, 1);
+            }
+          }
+        }
+        if (g._v9Flares && typeof g._v9Flares.claimSupplyCrate === 'function') {
+          g._v9Flares.claimSupplyCrate(ev.id, A(ev.by) || { id: ev.by });
+        }
+        if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        break;
+      }
+      case 'v9_knife': {
+        const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
+        if (o && d && g._v9Knives && typeof g._v9Knives.throwKnife === 'function') {
+          g._v9Knives.throwKnife({ knifeId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, team: ev.tm, visualOnly: true });
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_knife_hit': {
+        const kid = ev.knifeId || ev.id;
+        const pt = this._safeVec3(ev.p);
+        const recPos = this._safeVec3(ev.recoverPos) || pt;
+        const nrm = this._safeVec3(ev.n) || new THREE.Vector3(0, 1, 0);
+        if (kid && pt && g._v9Knives && typeof g._v9Knives.applyAuthoritativeHit === 'function') {
+          g._v9Knives.applyAuthoritativeHit({
+            knifeId: kid,
+            point: pt,
+            recoverPos: recPos,
+            normal: nrm,
+            hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
+            stuck: ev.stuck !== false,
+            ownerId: ev.ow != null ? ev.ow : null,
+            team: ev.tm || null,
+          });
+          const sSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('knife_stick')) ? 'knife_stick' : 'knife_wall';
+          g.playAt(sSnd, pt, { vol: 0.72, ref: 3, maxDist: 26, net: false });
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_knife_hit_' + kid,
+              type: 'v9_knife_hit',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
+              actorId: ev.ow != null ? ev.ow : '',
+              targetId: ev.hitActorId != null ? ev.hitActorId : '',
+              knifeId: kid,
+              hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
+              stuck: ev.stuck !== false,
+              pos: pt,
+              impactPos: pt,
+              p: pt,
+              recoverPos: recPos,
+              weaponId: 'throwing_knife',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_knife_rec': {
+        const kid = ev.knifeId || ev.id;
+        if (kid && g._v9Knives) {
+          const byActor = A(ev.by) || (ev.by != null ? { id: ev.by } : null);
+          const recPos = this._safeVec3(ev.recoverPos || ev.p);
+          if (typeof g._v9Knives.markKnifeRecovered === 'function') {
+            g._v9Knives.markKnifeRecovered(kid, byActor, {
+              authoritative: true,
+              grantAmmo: false,
+              ...(recPos ? { recoverPos: recPos } : {}),
+            });
+          } else if (typeof g._v9Knives.tryRecoverKnife === 'function') {
+            g._v9Knives.tryRecoverKnife(kid, byActor, { authoritative: true, skipDistCheck: true, allowAnyPickup: true });
+          }
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            const ep = typeof g._v9Knives.getEndpoint === 'function' ? g._v9Knives.getEndpoint(kid) : null;
+            const finalRecPos = recPos || (ep && (ep.recoverPos || ep.pos)) || null;
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_knife_rec_' + kid,
+              type: 'v9_knife_rec',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
+              actorId: ev.by != null ? ev.by : '',
+              knifeId: kid,
+              stuck: false,
+              ...(finalRecPos ? { pos: finalRecPos, recoverPos: finalRecPos, p: finalRecPos } : {}),
+              weaponId: 'throwing_knife',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'escape_infect': {
+        const v = A(ev.id != null ? ev.id : ev.v);
+        if (v) {
+          if (ev.spawnSeq != null && Number.isFinite(Number(ev.spawnSeq))) {
+            const evSeq = Number(ev.spawnSeq) & 255;
+            const curSeq = (Number(v.spawnSeq) || 0) & 255;
+            const diff = (evSeq - curSeq + 256) & 255;
+            const killedSeqMatch = (v.killedSq != null && v.killedSq >= 0 && (Number(v.killedSq) & 255) === evSeq);
+            if (diff > 128 || killedSeqMatch) {
+              break;
+            }
+            if (diff > 0) {
+              v.spawnSeq = evSeq;
+            }
+          }
+          v.alive = true;
+          v.killedSq = -1;
+          v.team = 'T';
+          v.isInfected = true;
+          v.isMotherInfected = !!ev.isMother;
+          if (ev.clearRagdoll !== false && typeof g.clearActorRagdoll === 'function') {
+            g.clearActorRagdoll(v);
+          }
+          if (!this.isSpectator && v === P) {
+            if (g.vm && typeof g.vm.setTeam === 'function') g.vm.setTeam('T');
+            if (typeof HUD !== 'undefined' && HUD.hideDeath) HUD.hideDeath();
+          }
         }
         break;
       }
@@ -3519,7 +5587,7 @@ class NetClient {
 
   // ---------------- 64Hz 发送本机输入（按下沿立即发包 + 3 包滚动边缘冗余抗连续丢包） ----------------
   sendInput() {
-    if (this.isSpectator) return;
+    if (this.isSpectator || !this.g || this.g.over) return;
     const g = this.g, P = g.player, c = P.cmd;
     const holdScopeBit = (typeof Settings !== 'undefined' && Settings.data && Settings.data.scopeMode === 'hold') ? 128 : 0;
     const noAutoReloadBit = (typeof Settings !== 'undefined' && Settings.data && Settings.data.autoReload === false) ? 256 : 0;
@@ -3544,9 +5612,12 @@ class NetClient {
     this._accEdge = 0;
     this._accSlot = null;
 
+    const sq = ++this.inSeq;
+    if (this.conn) this.conn._inSeq = sq;
     const m = {
       t: 'in',
-      sq: ++this.inSeq,
+      ...(this.matchGen ? { mg: this.matchGen } : {}),
+      sq,
       ss: (P.spawnSeq || 0) & 0xff,
       rt: r3(this.renderT()),
       p: nv(P.pos),
@@ -3577,6 +5648,46 @@ class NetClient {
     this.conn.sendFast(m);
   }
 
+  sendPref(patch) {
+    if (this.isSpectator || !patch || typeof patch !== 'object') return false;
+    const msg = Object.assign({ t: 'pref' }, patch);
+    this.conn.send(msg);
+    return true;
+  }
+
+  // C06 (#16): 同步客户端当前半场/阵营临时装配（军牌、MVP音乐盒、手套）给房主，绝不修改持久 Settings.data
+  syncLocalLoadout(actor, force) {
+    if (this.isSpectator || !this.conn || typeof this.conn.send !== 'function') return false;
+    const P = actor || (this.g && this.g.player);
+    if (!P) return false;
+    const team = P.team === 'T' ? 'T' : 'CT';
+    const dogtagStyle = (typeof P.dogtagStyle === 'string' && P.dogtagStyle)
+      ? P.dogtagStyle
+      : ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedDogtagStyle)
+        ? window.AchievementsV9.getEquippedDogtagStyle()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.dogtagStyle) || 'tactical_steel'));
+    const mvpMusicKit = (typeof P.mvpMusicKit === 'string' && P.mvpMusicKit)
+      ? P.mvpMusicKit
+      : ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedMvpMusicKit)
+        ? window.AchievementsV9.getEquippedMvpMusicKit()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.mvpMusicKit) || 'default_sandstorm'));
+    const gloveId = (typeof P.gloveId === 'string' && P.gloveId)
+      ? P.gloveId
+      : ((typeof Settings !== 'undefined' && Settings.data && typeof Settings.data.gloves === 'string') ? Settings.data.gloves : '');
+    const key = `${this.matchGen || 0}|${team}|${dogtagStyle}|${mvpMusicKit}|${gloveId}`;
+    if (!force && this._lastLoadoutSyncKey === key) return false;
+    this._lastLoadoutSyncKey = key;
+    this.conn.send({
+      t: 'loadout_sync',
+      ...(this.matchGen ? { mg: this.matchGen } : {}),
+      team,
+      dogtagStyle,
+      mvpMusicKit,
+      ...(gloveId ? { gloveId } : {}),
+    });
+    return true;
+  }
+
   send(obj) {
     if (this.isSpectator) {
       if (!obj || (obj.t !== 'pi' && obj.t !== 'sync' && obj.t !== 'chat')) return;
@@ -3601,11 +5712,16 @@ class ModeMirror {
       zombie: '异变生化',
       parkour: '身法跑酷',
       knife_arena: '刀锋竞技场',
+      heist: '战术夺金',
+      sniper_duel: '狙击对决',
+      domination: '三点占领',
+      escape: '感染逃生',
+      prophunt: '捉迷藏',
     }[id] || '爆破竞技';
-    this.infiniteMoney = id === 'tdm' || id === 'ffa' || id === 'armsrace' || id === 'zombie' || id === 'parkour' || id === 'knife_arena';
-    this.showMoney = id !== 'retake' && id !== 'armsrace' && id !== 'zombie' && id !== 'parkour' && id !== 'knife_arena';
+    this.infiniteMoney = id === 'tdm' || id === 'ffa' || id === 'armsrace' || id === 'zombie' || id === 'parkour' || id === 'knife_arena' || id === 'sniper_duel' || id === 'domination' || id === 'escape' || id === 'prophunt';
+    this.showMoney = id !== 'retake' && id !== 'armsrace' && id !== 'zombie' && id !== 'parkour' && id !== 'knife_arena' && id !== 'sniper_duel' && id !== 'domination' && id !== 'escape' && id !== 'prophunt';
     const isSpec = !!(g && (g.spectatorOnly || (g.net && g.net.isSpectator)));
-    this.spectateAllowed = isSpec || id === 'comp' || id === 'wingman' || id === 'retake' || id === 'zombie';
+    this.spectateAllowed = isSpec || id === 'comp' || id === 'wingman' || id === 'retake' || id === 'zombie' || id === 'heist' || id === 'sniper_duel' || id === 'escape' || id === 'prophunt';
     const teamSize = clamp((g && g.opts && g.opts.size) || 5, 1, 5);
     this.limit = id === 'ffa'
       ? 40
@@ -3617,7 +5733,8 @@ class ModeMirror {
       ? ARMS_RACE_LADDER
       : ['mp9', 'p90', 'nova', 'galil', 'famas', 'm4a1s', 'm4a4', 'ak47', 'ssg08', 'awp', 'deagle', 'karambit'];
     this.killsPerLevel = 2;
-    this.score = { CT: 0, T: 0 }; this.phase = 'live'; this.bomb = null; this.tl = null; this.cb = false; this.bt = 0;
+    this.score = { CT: 0, T: 0 }; this.lossStreak = { CT: 0, T: 0 }; this.half = 8; this._halftimeDone = false;
+    this.phase = 'live'; this.bomb = null; this.tl = null; this.cb = false; this.bt = 0;
     this.bombMesh = null;
     this.bombLight = null;
     this._bombLedT = 0;
@@ -3660,11 +5777,30 @@ class ModeMirror {
   syncBomb(b) {
     if (!b) { this.bomb = null; this.clearMesh(); return; }
     if (this.bombMesh && (!b.p || b.e || this.bomb?.round !== this.round)) this.clearMesh();
+    const prevSameRound = this.bomb && this.bomb.round === this.round;
+    const prevPlanted = !!(prevSameRound && this.bomb.planted);
+    const prevDefused = !!(prevSameRound && this.bomb.defused);
+    const prevExploded = !!(prevSameRound && this.bomb.exploded);
     const B = this.bomb || (this.bomb = { pos: new THREE.Vector3() });
     B.round = this.round;
     B.dropped = !!b.d; B.planted = !!b.p; B.exploded = !!b.e; B.defused = !!b.f; vn(b.x, B.pos);
     B.site = b.st || '';
     B.timer = Number.isFinite(b.tm) ? clamp(b.tm, 0, C4Clock.duration) : null;
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+      const mg = (this.g && this.g.matchGen) || 1;
+      const rd = this.round || 1;
+      const hf = this._halftimeDone ? 2 : 1;
+      const absTime = (this.g && this.g.time) || 0;
+      if (!prevPlanted && B.planted) {
+        window.RoundReplay.recordEvent({ eventId: 'c4_plant_' + rd, type: 'c4_plant', absTime, matchGen: mg, round: rd, half: hf, pos: B.pos, site: B.site, visibleToTeams: ['CT', 'T'] });
+      }
+      if (!prevDefused && B.defused) {
+        window.RoundReplay.recordEvent({ eventId: 'c4_defuse_' + rd, type: 'c4_defuse', absTime, matchGen: mg, round: rd, half: hf, pos: B.pos, site: B.site, visibleToTeams: ['CT', 'T'] });
+      }
+      if (!prevExploded && B.exploded) {
+        window.RoundReplay.recordEvent({ eventId: 'c4_explode_' + rd, type: 'c4_explode', absTime, matchGen: mg, round: rd, half: hf, pos: B.pos, site: B.site, visibleToTeams: ['CT', 'T'] });
+      }
+    }
     if (B.planted && !B.exploded && !this.bombMesh) {
       const m = this.g.bombModel(B.pos, b.y);
       this.bombMesh = m.group;
@@ -3682,6 +5818,74 @@ class ModeMirror {
     this._bombLedT = 0;
   }
   dispose() { this.clearMesh(); }
+  applySnapshot(snap) { this._v9Snap = snap || null; }
+  // M01/M05 (#17): 与房主同源的速度倍率，供 Game.getModeSpeedMultiplier / Actor.simulate 使用
+  getCarrySpeedMultiplier(actor) {
+    if (this.id !== 'heist') return 1.0;
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.getModeSpeedMultiplier === 'function') {
+      return ModesV9.getModeSpeedMultiplier(this._v9Snap, actor);
+    }
+    return 1.0;
+  }
+  getSpeedMultiplier(actor) {
+    if (this.id !== 'prophunt') return 1.0;
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.getModeSpeedMultiplier === 'function') {
+      return ModesV9.getModeSpeedMultiplier(this._v9Snap, actor);
+    }
+    return 1.0;
+  }
+  getPropOrientedBox(actor) {
+    if (this.id !== 'prophunt') return null;
+    return (typeof ModesV9 !== 'undefined' && typeof ModesV9.getPropOrientedBox === 'function')
+      ? ModesV9.getPropOrientedBox(actor)
+      : (actor && actor.propBox ? actor.propBox : null);
+  }
+  raycastPropHit(actor, origin, dir, maxDist) {
+    if (this.id !== 'prophunt') return null;
+    return (typeof ModesV9 !== 'undefined' && typeof ModesV9.raycastPropHit === 'function')
+      ? ModesV9.raycastPropHit(actor, origin, dir, maxDist)
+      : null;
+  }
+  // M01/M04 (#32): 镜像 HUD 经 ModesV9.buildMirrorHudState 补齐携金/保险箱/逃生阶段/人数等全部字段
+  getHudState() {
+    if (!this._v9Snap) return null;
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.buildMirrorHudState === 'function') {
+      return ModesV9.buildMirrorHudState(this.id, this._v9Snap, this.g && this.g.player, this.g && this.g.actors);
+    }
+    return Object.assign({ active: true, mode: this.id }, this._v9Snap);
+  }
+  canScope() {
+    if (this.id !== 'sniper_duel') return true;
+    const sd = (this._v9Snap && this._v9Snap.rules) || (this.g && this.g.opts && this.g.opts.sniperDuel) || null;
+    return !(sd && sd.noscopeOnly);
+  }
+  shouldHideNametag(viewer, target) {
+    if (this.id !== 'prophunt' || !target) return false;
+    const targetIsHider = !!(target.isProp || target.team === 'T');
+    if (!targetIsHider) return false;
+    if (!viewer) return true;
+    if (viewer === target) return false;
+    if (viewer.isSpectator || viewer.role === 'spec' || viewer.role === 'spectator' || (this.g && this.g.spectatorOnly)) return true;
+    return viewer.team !== target.team;
+  }
+  shouldHideRadarDot(viewer, target) {
+    return this.shouldHideNametag(viewer, target);
+  }
+  getSpectatorFilter(viewer) {
+    if (this.id !== 'prophunt') return null;
+    const isSpec = !viewer || !!viewer.isSpectator || viewer.role === 'spec' || viewer.role === 'spectator' || !!(this.g && this.g.spectatorOnly);
+    const isHider = !isSpec && !!(viewer.isProp || viewer.team === 'T');
+    return {
+      allowXray: false,
+      allowFreeCam: false,
+      hideHiders: !isHider,
+      allowedTargets: isHider ? 'hiders_only' : 'hunters_only',
+      allowedTeams: isHider ? ['T'] : ['CT'],
+      hideNametags: !isHider,
+      hideRadarDots: !isHider,
+      redactHiderPositions: !isHider,
+    };
+  }
 }
 
 // ======================================================================
@@ -3693,7 +5897,38 @@ const REGION_KEY = 'sandstorm_fps_region_v1';
 const PUBLIC_POLL_MS = 10_000;
 const PUBLIC_POLL_BACKOFF_MS = [10_000, 20_000, 45_000];
 const NET_RECONNECT_GRACE_MS = 8500;
-const VALID_LOBBY_MODES = ['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake', 'zombie', 'parkour', 'knife_arena'];
+const VALID_LOBBY_MODES = ['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake', 'zombie', 'parkour', 'knife_arena', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt'];
+const WIRE_TO_CLIENT_MODE = {
+  elimination: 'comp',
+  comp: 'comp',
+  wingman: 'wingman',
+  deathmatch: 'tdm',
+  tdm: 'tdm',
+  ffa: 'ffa',
+  armsrace: 'armsrace',
+  retake: 'retake',
+  zombie: 'zombie',
+  parkour: 'parkour',
+  knife_arena: 'knife_arena',
+  heist: 'heist',
+  sniper_duel: 'sniper_duel',
+  domination: 'domination',
+  escape: 'escape',
+  prophunt: 'prophunt',
+};
+function isCompetitiveWeatherMode(mode) {
+  const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  return m === 'comp' || m === 'elimination' || m === 'wingman';
+}
+function isDeepSpaceWeatherMap(mapId) {
+  const mp = typeof mapId === 'string' ? mapId.trim().toLowerCase() : '';
+  return mp === 'orbital' || mp === 'iwanna' || mp === 'lost_station';
+}
+function isWeatherLockedForRoom(mode, mapId, isRankedStandard) {
+  const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  if (isDeepSpaceWeatherMap(mapId) || m === 'parkour') return true;
+  return Boolean(isRankedStandard && isCompetitiveWeatherMode(m));
+}
 const VALID_LOBBY_MUTATORS = ['pistol', 'sniper', 'scout', 'hsonly', 'nadefest', 'vampire', 'bighead', 'randomgun'];
 const VALID_LOBBY_REGIONS = ['apac', 'apac-ne', 'apac-se', 'wnam', 'enam', 'weur'];
 const REGION_LABELS = {
@@ -3741,8 +5976,25 @@ function normLobbyOpts(raw, fallback) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const mode = VALID_LOBBY_MODES.includes(src.mode) ? src.mode : (VALID_LOBBY_MODES.includes(base.mode) ? base.mode : 'comp');
   const mutators = normLobbyMutators(src.mutators !== undefined ? src.mutators : base.mutators);
+  const requested = src.sameLoadout ?? base.sameLoadout;
+  const sameLoadout = requested === true && SameLoadout.allowed(mode, mutators);
+  const extendedKits = sameLoadout && !!(src.extendedKits !== undefined ? src.extendedKits : base.extendedKits);
+  const infiniteNades = !!(src.infiniteNades !== undefined ? src.infiniteNades : base.infiniteNades) && mode !== 'parkour' && mode !== 'range';
+  const maxActiveCap = (typeof window !== 'undefined' && window.ModesV9 && Number.isFinite(window.ModesV9.MAX_ACTIVE_NADES)) ? window.ModesV9.MAX_ACTIVE_NADES : 12;
+  const maxActiveNades = infiniteNades ? clamp(Number(src.maxActiveNades ?? base.maxActiveNades) || maxActiveCap, 1, maxActiveCap) : undefined;
+  const v9KitVer = (typeof window !== 'undefined' && window.ModesV9 && Number.isSafeInteger(window.ModesV9.KIT_VERSION_V9)) ? window.ModesV9.KIT_VERSION_V9 : 2;
+  const rawSd = (src.sniperDuel && typeof src.sniperDuel === 'object') ? src.sniperDuel : (base.sniperDuel && typeof base.sniperDuel === 'object' ? base.sniperDuel : null);
+  const sdSizeRaw = rawSd && Number(rawSd.teamSize);
+  const sniperDuel = mode === 'sniper_duel'
+    ? {
+      teamSize: (sdSizeRaw === 1 || sdSizeRaw === 2 || sdSizeRaw === 5) ? sdSizeRaw : 1,
+      noscopeOnly: !!(rawSd && rawSd.noscopeOnly),
+      oneShotKill: !!(rawSd && rawSd.oneShotKill),
+      sniperWeapon: (rawSd && typeof rawSd.sniperWeapon === 'string' && rawSd.sniperWeapon) ? rawSd.sniperWeapon : 'awp',
+    }
+    : undefined;
   const rawSize = Number(src.size !== undefined ? src.size : base.size);
-  const size = mode === 'wingman' ? 2 : clamp(Number.isFinite(rawSize) ? Math.round(rawSize) : 5, 1, 5);
+  const size = mode === 'wingman' ? 2 : (mode === 'sniper_duel' && sniperDuel ? sniperDuel.teamSize : clamp(Number.isFinite(rawSize) ? Math.round(rawSize) : 5, 1, 5));
   const lowGrav = mutators.includes('scout') ? true : !!(src.lowGrav !== undefined ? src.lowGrav : base.lowGrav);
   const coopMode = !!(src.coopMode !== undefined ? src.coopMode : base.coopMode);
   const rawPreset = src.presetId !== undefined ? src.presetId : base.presetId;
@@ -3762,14 +6014,30 @@ function normLobbyOpts(raw, fallback) {
   const tacticalTimeout = src.tacticalTimeout !== undefined
     ? !!src.tacticalTimeout
     : (base.tacticalTimeout !== undefined ? !!base.tacticalTimeout : true);
+  const rawWeather = src.weatherPreset !== undefined ? src.weatherPreset : base.weatherPreset;
+  const weatherPreset = (typeof window !== 'undefined' && window.WeatherPresets && typeof window.WeatherPresets.normalize === 'function')
+    ? window.WeatherPresets.normalize(rawWeather)
+    : (['default', 'noon', 'sunset', 'rainstorm', 'night', 'morning_fog', 'sandstorm'].includes(String(rawWeather || '').toLowerCase())
+      ? String(rawWeather).toLowerCase()
+      : 'default');
+  const rawMapId = typeof src.map === 'string' && src.map ? src.map : (base.map || 'dust');
+  const safeMapId = (typeof window !== 'undefined' && window.MapsV9 && typeof window.MapsV9.normalizeMapId === 'function')
+    ? window.MapsV9.normalizeMapId(rawMapId, base.map || 'dust')
+    : rawMapId;
   return {
     mode,
     diff: ['easy', 'normal', 'hard', 'cosmic'].includes(src.diff) ? src.diff : (base.diff || 'normal'),
     size,
-    map: typeof src.map === 'string' && src.map ? src.map : (base.map || 'dust'),
+    map: safeMapId,
     ff: !!(src.ff !== undefined ? src.ff : base.ff),
     lowGrav,
     mutators,
+    sameLoadout,
+    kitVersion: sameLoadout ? ((extendedKits || infiniteNades) ? v9KitVer : SameLoadout.version) : undefined,
+    extendedKits,
+    infiniteNades,
+    ...(maxActiveNades != null ? { maxActiveNades } : {}),
+    ...(sniperDuel ? { sniperDuel } : {}),
     coopMode,
     presetId,
     allVsAi,
@@ -3779,6 +6047,7 @@ function normLobbyOpts(raw, fallback) {
     roundsToWin,
     halftimeSwap,
     tacticalTimeout,
+    weatherPreset,
   };
 }
 
@@ -3825,6 +6094,7 @@ const Lobby = {
     roundsToWin: 5,
     halftimeSwap: false,
     tacticalTimeout: true,
+    weatherPreset: (typeof Settings !== 'undefined' && Settings.data && Settings.data.weatherPreset) || 'default',
   },
   isRankedStandard: true,
   roomLocked: false,
@@ -3841,11 +6111,12 @@ const Lobby = {
   regionColo: '',
   coopCheckpoints: [],
   pendingBrokenDestructibles: [],
+  pendingBreakableStages: [],
   pendingZombieState: null,
   roomPresets: [],
   friendsList: [],
   inGame: false, hostIn: false, hostGame: false,
-  ctx: null, busy: false,
+  ctx: null, busy: false, _matchGen: 0,
 
   rememberTeams() {
     for (const p of this.players) {
@@ -4103,7 +6374,42 @@ const Lobby = {
     const applyLobbyOptBtn = (b) => {
       if (!b || this.role !== 'host') return;
       const k = b.dataset.k, v = b.dataset.v;
-      if (k === 'mut') {
+      if (this.opts.sameLoadout && ((k === 'mode' && !SameLoadout.allowed(v, [])) ||
+          (k === 'mut' && !SameLoadout.allowed(this.opts.mode, [v])))) {
+        this.status('同装对决仅支持回合制，不能启用强制武器词条', true);
+        return;
+      }
+      if (k === 'sameLoadout') {
+        if (this.inGame || this.players.length > 1 || this.spectators.length) {
+          this.status('仅空房候场时可切换同装对决', true);
+          return;
+        }
+        if (v === '1' && !SameLoadout.allowed(this.opts.mode, this.opts.mutators)) {
+          this.status('请先取消强制武器词条', true);
+          return;
+        }
+        this.opts.sameLoadout = v === '1';
+        this.opts.kitVersion = (this.opts.extendedKits || this.opts.infiniteNades)
+          ? ((typeof window !== 'undefined' && window.ModesV9 && window.ModesV9.KIT_VERSION_V9) || 2)
+          : SameLoadout.version;
+      } else if (k === 'extendedKits') {
+        this.opts.extendedKits = v === '1';
+        if (this.opts.sameLoadout) {
+          this.opts.kitVersion = (this.opts.extendedKits || this.opts.infiniteNades) ? 2 : SameLoadout.version;
+        }
+      } else if (k === 'infiniteNades') {
+        this.opts.infiniteNades = v === '1';
+        this.opts.maxActiveNades = 12;
+        if (this.opts.sameLoadout) {
+          this.opts.kitVersion = (this.opts.extendedKits || this.opts.infiniteNades) ? 2 : SameLoadout.version;
+        }
+      } else if (k === 'sdSize' || k === 'sdNoscope' || k === 'sdOneShot') {
+        const curSd = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, this.opts.sniperDuel || null);
+        if (k === 'sdSize') { curSd.teamSize = Number(v) === 2 ? 2 : (Number(v) === 5 ? 5 : 1); this.opts.size = curSd.teamSize; this.opts.ctSize = curSd.teamSize; this.opts.tSize = curSd.teamSize; }
+        if (k === 'sdNoscope') curSd.noscopeOnly = v === '1';
+        if (k === 'sdOneShot') curSd.oneShotKill = v === '1';
+        this.opts.sniperDuel = curSd;
+      } else if (k === 'mut') {
         const cur = new Set(normLobbyMutators(this.opts.mutators));
         if (v === 'hsonly' || v === 'nadefest' || v === 'vampire' || v === 'bighead' || v === 'randomgun') {
           if (cur.has(v)) cur.delete(v); else cur.add(v);
@@ -4301,6 +6607,7 @@ const Lobby = {
       if (Engine.opts.diff) this.opts.diff = Engine.opts.diff;
       if (Engine.opts.size != null) this.opts.size = Number(Engine.opts.size) || 5;
       if (Engine.opts.lowGrav != null) this.opts.lowGrav = !!Engine.opts.lowGrav;
+      this.opts.sameLoadout = Engine.opts.sameLoadout === true;
       if (Engine.opts.mutators != null) this.opts.mutators = normLobbyMutators(Engine.opts.mutators);
       this.opts = normLobbyOpts(this.opts);
     }
@@ -4616,6 +6923,11 @@ const Lobby = {
         zombie: 'zombie',
         parkour: 'parkour',
         knife_arena: 'knife_arena',
+        heist: 'heist',
+        sniper_duel: 'sniper_duel',
+        domination: 'domination',
+        escape: 'escape',
+        prophunt: 'prophunt',
       };
       const mode = modeMap[this.opts.mode] || 'elimination';
       const mapId = this.opts.map || 'dust';
@@ -4635,6 +6947,10 @@ const Lobby = {
         mode,
         mapId,
         mutators: this.opts.mutators || [],
+        ...(this.opts.sameLoadout ? { sameLoadout: true, kitVersion: this.opts.kitVersion } : {}),
+        ...(this.opts.extendedKits ? { extendedKits: true } : {}),
+        ...(this.opts.infiniteNades ? { infiniteNades: true, maxActiveNades: this.opts.maxActiveNades || 12 } : {}),
+        ...(this.opts.mode === 'sniper_duel' && this.opts.sniperDuel ? { sniperDuel: this.opts.sniperDuel } : {}),
         coopMode: !!this.opts.coopMode,
         ...(this.opts.presetId ? { presetId: this.opts.presetId } : {}),
         ...(password ? { password } : {}),
@@ -4645,6 +6961,7 @@ const Lobby = {
         roundsToWin: this.opts.roundsToWin,
         halftimeSwap: !!this.opts.halftimeSwap,
         tacticalTimeout: this.opts.tacticalTimeout !== false,
+        weatherPreset: this.opts.weatherPreset || 'default',
         region: this.region,
         isPublic,
         maxHumans,
@@ -4758,7 +7075,16 @@ const Lobby = {
       const myUserId = (hostWelcome && hostWelcome.userId) ||
         (typeof SandstormAccount !== 'undefined' ? SandstormAccount.getUserId() : '');
       this.conn = conn; this.role = 'host'; this.roomCode = code; this.name = verifiedName; this.hostIn = true; this.hostGame = false;
-      this.isRankedStandard = hostWelcome && hostWelcome.isRankedStandard === false ? false : (!this.opts.presetId && !this.opts.coopMode && !this.opts.allVsAi && (!this.opts.mutators || this.opts.mutators.length === 0));
+      const isV9Mode = ['heist', 'sniper_duel', 'domination', 'escape', 'prophunt'].includes(this.opts.mode);
+      this.isRankedStandard = hostWelcome && hostWelcome.isRankedStandard === false
+        ? false
+        : (!this.opts.sameLoadout && !this.opts.extendedKits && !this.opts.infiniteNades && !isV9Mode && !this.opts.presetId && !this.opts.coopMode && !this.opts.allVsAi && (!this.opts.mutators || this.opts.mutators.length === 0));
+      const hostWeatherLocked = isWeatherLockedForRoom(this.opts.mode, this.opts.map, this.isRankedStandard);
+      if (hostWelcome && typeof hostWelcome.weatherPreset === 'string') {
+        this.opts = normLobbyOpts({ weatherPreset: hostWeatherLocked ? 'default' : hostWelcome.weatherPreset }, this.opts);
+      } else if (hostWeatherLocked && this.opts.weatherPreset !== 'default') {
+        this.opts = normLobbyOpts({ weatherPreset: 'default' }, this.opts);
+      }
       this.coopCheckpoints = Array.isArray(hostWelcome && hostWelcome.coopCheckpoints) ? hostWelcome.coopCheckpoints.slice() : [];
       this.spectators = [];
       this.stopPublicPoll();
@@ -4972,7 +7298,14 @@ const Lobby = {
       const verifiedName = (welcome && welcome.name) || name;
       this.conn = conn; this.role = joinRole; this.roomCode = code; this.name = verifiedName; this.hostGame = false;
       this.isRankedStandard = welcome && welcome.isRankedStandard === false ? false : true;
-      const welcomeRulePatch = {};
+      const welcomeRulePatch = {
+        sameLoadout: !!welcome?.sameLoadout,
+        kitVersion: welcome?.kitVersion,
+        ...(typeof welcome?.extendedKits === 'boolean' ? { extendedKits: welcome.extendedKits } : {}),
+        ...(typeof welcome?.infiniteNades === 'boolean' ? { infiniteNades: welcome.infiniteNades } : {}),
+        ...(welcome?.maxActiveNades != null ? { maxActiveNades: welcome.maxActiveNades } : {}),
+        ...(welcome?.sniperDuel && typeof welcome.sniperDuel === 'object' ? { sniperDuel: welcome.sniperDuel } : {}),
+      };
       if (welcome && typeof welcome.coopMode === 'boolean') welcomeRulePatch.coopMode = welcome.coopMode;
       if (welcome && typeof welcome.presetId === 'string') welcomeRulePatch.presetId = welcome.presetId;
       if (welcome && typeof welcome.allVsAi === 'boolean') welcomeRulePatch.allVsAi = welcome.allVsAi;
@@ -4982,10 +7315,27 @@ const Lobby = {
       if (welcome && welcome.roundsToWin != null) welcomeRulePatch.roundsToWin = welcome.roundsToWin;
       if (welcome && typeof welcome.halftimeSwap === 'boolean') welcomeRulePatch.halftimeSwap = welcome.halftimeSwap;
       if (welcome && typeof welcome.tacticalTimeout === 'boolean') welcomeRulePatch.tacticalTimeout = welcome.tacticalTimeout;
+      if (welcome && typeof welcome.mode === 'string' && WIRE_TO_CLIENT_MODE[welcome.mode]) {
+        welcomeRulePatch.mode = WIRE_TO_CLIENT_MODE[welcome.mode];
+      }
+      if (welcome && typeof welcome.mapId === 'string' && welcome.mapId) {
+        welcomeRulePatch.map = welcome.mapId;
+      }
+      const joinMode = welcomeRulePatch.mode || this.opts.mode;
+      const joinMap = welcomeRulePatch.map || this.opts.map;
+      const joinWeatherLocked = isWeatherLockedForRoom(joinMode, joinMap, this.isRankedStandard);
+      if (welcome && typeof welcome.weatherPreset === 'string') {
+        welcomeRulePatch.weatherPreset = joinWeatherLocked ? 'default' : welcome.weatherPreset;
+      } else if (joinWeatherLocked) {
+        welcomeRulePatch.weatherPreset = 'default';
+      }
       this.opts = normLobbyOpts(welcomeRulePatch, this.opts);
       this.coopCheckpoints = Array.isArray(welcome && welcome.coopCheckpoints) ? welcome.coopCheckpoints.slice() : [];
       this.pendingBrokenDestructibles = Array.isArray(welcome && welcome.brokenDestructibles)
         ? welcome.brokenDestructibles.filter((x) => typeof x === 'string' && x)
+        : [];
+      this.pendingBreakableStages = Array.isArray(welcome && welcome.breakableStages)
+        ? welcome.breakableStages.filter((x) => x && typeof x === 'object' && typeof x.id === 'string' && x.id)
         : [];
       this.pendingZombieState = (welcome && welcome.zombieState && typeof welcome.zombieState === 'object')
         ? welcome.zombieState
@@ -5005,6 +7355,9 @@ const Lobby = {
           skins: Settings.data.skins,
           charms: Settings.data.weaponCharms || {},
           wear: Settings.data.weaponWear || {},
+          pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip',
+          dogtagStyle: (typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedDogtagStyle) ? window.AchievementsV9.getEquippedDogtagStyle() : (Settings.data.dogtagStyle || 'tactical_steel'),
+          mvpMusicKit: (typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedMvpMusicKit) ? window.AchievementsV9.getEquippedMvpMusicKit() : (Settings.data.mvpMusicKit || 'default_sandstorm'),
         });
         this.status(
           welcome && welcome.rejoined
@@ -5053,8 +7406,8 @@ const Lobby = {
     this.conn = null; this.role = null; this.roomCode = null;
     this.players = []; this.spectators = [];
     this.chatMessages = []; this.roomLocked = false; this.hasPassword = false;
-    this.pendingBrokenDestructibles = []; this.pendingZombieState = null;
-    this.inGame = false; this.hostIn = false; this.hostGame = false; this.ctx = null; this.lastTeams = {};
+    this.pendingBrokenDestructibles = []; this.pendingBreakableStages = []; this.pendingZombieState = null;
+    this.inGame = false; this.hostIn = false; this.hostGame = false; this.ctx = null; this.lastTeams = {}; this._matchGen = 0;
     if (!silent) this.notifyParentRoom(null);
     this.status('');
     this.render();
@@ -5076,8 +7429,8 @@ const Lobby = {
     this.conn = null; this.role = null; this.roomCode = null;
     this.players = []; this.spectators = [];
     this.chatMessages = []; this.roomLocked = false; this.hasPassword = false;
-    this.pendingBrokenDestructibles = []; this.pendingZombieState = null;
-    this.inGame = false; this.hostIn = false; this.hostGame = false; this.ctx = null; this.lastTeams = {};
+    this.pendingBrokenDestructibles = []; this.pendingBreakableStages = []; this.pendingZombieState = null;
+    this.inGame = false; this.hostIn = false; this.hostGame = false; this.ctx = null; this.lastTeams = {}; this._matchGen = 0;
     this.notifyParentRoom(null);
     if (wasGame) { Engine.quitToMenu(true); this.open(); }
     this.status(msg, true); this.render();
@@ -5240,6 +7593,7 @@ const Lobby = {
         skins: Settings.data.skins,
         charms: Settings.data.weaponCharms || {},
         wear: Settings.data.weaponWear || {},
+        pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip',
       });
     }
     if (wasActive) {
@@ -5402,6 +7756,7 @@ const Lobby = {
           skins: Settings.data.skins,
           charms: Settings.data.weaponCharms || {},
           wear: Settings.data.weaponWear || {},
+          pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip',
         });
       }
     }
@@ -5561,13 +7916,15 @@ const Lobby = {
     for (const p of this.players) {
       if (p) p.ready = false;
     }
-    this.conn.sendTo('*', { t: 'rematch', map: this.opts.map, opts: this.opts }, true);
+    const nextGen = (this._matchGen || 0) + 1;
+    this._matchGen = nextGen;
+    this.conn.sendTo('*', { t: 'rematch', mg: nextGen, map: this.opts.map, opts: this.opts }, true);
     if (typeof Engine !== 'undefined' && (this.inGame || Engine._starting || Engine.game)) {
       Engine.quitToMenu(true);
     }
     this.inGame = false;
     this.ctx = null;
-    this.hostStart({ rematch: true });
+    this.hostStart({ rematch: true, matchGen: nextGen });
     return true;
   },
   async quickPlay() {
@@ -5752,8 +8109,28 @@ const Lobby = {
     }
     if (from === 0 && m.t === '_reconnected') {
       const w = m.welcome && typeof m.welcome === 'object' ? m.welcome : null;
+      if (w && typeof w.isRankedStandard === 'boolean') {
+        this.isRankedStandard = w.isRankedStandard;
+      }
+      if (w) {
+        const recPatch = {};
+        if (typeof w.mode === 'string' && WIRE_TO_CLIENT_MODE[w.mode]) recPatch.mode = WIRE_TO_CLIENT_MODE[w.mode];
+        if (typeof w.mapId === 'string' && w.mapId) recPatch.map = w.mapId;
+        const recMode = recPatch.mode || this.opts.mode;
+        const recMap = recPatch.map || this.opts.map;
+        const recWeatherLocked = isWeatherLockedForRoom(recMode, recMap, this.isRankedStandard);
+        if (typeof w.weatherPreset === 'string') {
+          recPatch.weatherPreset = recWeatherLocked ? 'default' : w.weatherPreset;
+        } else if (recWeatherLocked) {
+          recPatch.weatherPreset = 'default';
+        }
+        if (Object.keys(recPatch).length) this.opts = normLobbyOpts(recPatch, this.opts);
+      }
       if (w && Array.isArray(w.brokenDestructibles)) {
         this.pendingBrokenDestructibles = w.brokenDestructibles.filter((x) => typeof x === 'string' && x);
+      }
+      if (w && Array.isArray(w.breakableStages)) {
+        this.pendingBreakableStages = w.breakableStages.filter((x) => x && typeof x === 'object' && typeof x.id === 'string' && x.id);
       }
       if (w && w.zombieState && typeof w.zombieState === 'object') {
         this.pendingZombieState = w.zombieState;
@@ -5762,7 +8139,7 @@ const Lobby = {
         // 先销毁过期半开 WebRTC 通道，强制经 WS 发送 sync/info 避免黑洞丢包
         this.conn.resetPeers();
         const rejoined = !!(w && w.rejoined);
-        const infoMsg = { t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} };
+        const infoMsg = { t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {}, pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip' };
         if (this.inGame) {
           if (rejoined) {
             // 宽限期内无感重连成功：保持对局并经 WS 立即请求权威快照 + 同步外观
@@ -5817,10 +8194,12 @@ const Lobby = {
 
   _applyWelcomeWorldState(g, ctx) {
     if (!g) return;
+    if (Array.isArray(this.pendingBreakableStages) && this.pendingBreakableStages.length) {
+      g.world?.mergeBreakableStages?.(this.pendingBreakableStages, undefined, false);
+      this.pendingBreakableStages = [];
+    }
     if (Array.isArray(this.pendingBrokenDestructibles) && this.pendingBrokenDestructibles.length) {
-      if (g.world && typeof g.world.syncBrokenBreakables === 'function') {
-        g.world.syncBrokenBreakables(this.pendingBrokenDestructibles, false);
-      }
+      g.world?.mergeBrokenBreakables?.(this.pendingBrokenDestructibles);
       this.pendingBrokenDestructibles = [];
     }
     const zs = this.pendingZombieState;
@@ -5974,6 +8353,7 @@ const Lobby = {
               skins: player.skins,
               charms: player.charms,
               wear: player.wear,
+              pickupEquipMode: player.pickupEquipMode || 'always_equip',
               userId: player.userId || '',
               rankId: player.rankId || '',
               verified: !!player.verified,
@@ -6018,7 +8398,7 @@ const Lobby = {
         if (this.inGame && Engine.game && this.ctx && this.conn) {
           const teams = {};
           for (const pl of this.players) teams[pl.pid] = pl.team;
-          this.conn.sendTo(m.id, { t: 'start', opts: this.opts, teams, spec: true }, true);
+          this.conn.sendTo(m.id, { t: 'start', ...(this._matchGen ? { mg: this._matchGen } : {}), opts: this.opts, teams, spec: true }, true);
           this.ctx.sendSyncTo(m.id, true);
         }
         this.broadcast(); this.render();
@@ -6034,12 +8414,22 @@ const Lobby = {
       p.skins = (m.skins && typeof m.skins === 'object') ? m.skins : {};
       p.charms = (m.charms && typeof m.charms === 'object') ? m.charms : {};
       p.wear = (m.wear && typeof m.wear === 'object') ? m.wear : {};
+      if (typeof m.pickupEquipMode === 'string') {
+        p.pickupEquipMode = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(m.pickupEquipMode) : m.pickupEquipMode;
+      }
+      if (typeof m.dogtagStyle === 'string') p.dogtagStyle = m.dogtagStyle;
+      if (typeof m.mvpMusicKit === 'string') p.mvpMusicKit = m.mvpMusicKit;
       if (this.inGame && Engine.game) {
         if (typeof Engine.game.updateRemoteKnife === 'function') {
           Engine.game.updateRemoteKnife(from, p.knife);
         }
+        if (typeof p.pickupEquipMode === 'string' && typeof Engine.game.updateRemotePickupPref === 'function') {
+          Engine.game.updateRemotePickupPref(from, p.pickupEquipMode);
+        }
         const ra = Engine.game.actors.find((x) => x.remote && x.pid === from);
         if (ra) {
+          if (typeof p.dogtagStyle === 'string') ra.dogtagStyle = p.dogtagStyle;
+          if (typeof p.mvpMusicKit === 'string') ra.mvpMusicKit = p.mvpMusicKit;
           if (typeof Engine.game.updateRemoteKnife !== 'function' && ra.inv && typeof WeaponInst === 'function') {
             const wasKnife = ra.slot === 'knife';
             ra.inv.knife = new WeaponInst(p.knife);
@@ -6112,8 +8502,12 @@ const Lobby = {
     const me = this.players[0];
     if (!me) return;
     const isRematch = !!(startOpts && startOpts.rematch);
+    const matchGen = (startOpts && Number.isSafeInteger(startOpts.matchGen) && startOpts.matchGen > 0)
+      ? startOpts.matchGen
+      : ((this._matchGen || 0) + 1);
+    this._matchGen = matchGen;
     const runConn = this.conn;
-    const ctx = this.ctx = new NetHost(runConn);
+    const ctx = this.ctx = new NetHost(runConn, { matchGen });
     const humans = this.players.slice(1).map((p) => ({
       pid: p.pid,
       name: p.name,
@@ -6122,13 +8516,23 @@ const Lobby = {
       skins: p.skins,
       charms: p.charms,
       wear: p.wear,
+      pickupEquipMode: p.pickupEquipMode || 'always_equip',
       userId: p.userId || '',
       rankId: p.rankId || '',
       verified: Boolean(p.verified || p.userId),
     }));
     this.inGame = true;
+    const hostStartWeatherLocked = isWeatherLockedForRoom(this.opts.mode, this.opts.map, this.isRankedStandard);
+    const hostStartRankedComp = Boolean(this.isRankedStandard && isCompetitiveWeatherMode(this.opts.mode));
     Engine.startGame({
-      opts: Object.assign({}, this.opts, { team: me.team, name: me.name, humans, coopCheckpoints: this.coopCheckpoints.slice() }),
+      opts: Object.assign({}, this.opts, {
+        team: me.team,
+        name: me.name,
+        humans,
+        isRankedStandard: hostStartRankedComp,
+        weatherPreset: hostStartWeatherLocked ? 'default' : (this.opts.weatherPreset || 'default'),
+        coopCheckpoints: this.coopCheckpoints.slice(),
+      }),
       ctx,
     }).then(() => {
       // 防止加载地图期间房主退出/断线/新一轮开始导致向已关闭通道发送陈旧 start
@@ -6143,7 +8547,7 @@ const Lobby = {
       }
       const teams = {};
       for (const p of this.players) teams[p.pid] = p.team;
-      const startMsg = { t: 'start', opts: this.opts, teams, ...(isRematch ? { rematch: true } : {}) };
+      const startMsg = { t: 'start', mg: matchGen, opts: this.opts, teams, ...(isRematch ? { rematch: true } : {}) };
       // 经 WS 发给 DO 以更新公开大厅状态并通知 WS 玩家与全部观战者，同时经 P2P 可靠通道极速通知直连玩家
       this.conn.sendTo('*', startMsg, true);
       for (const p of this.players.slice(1)) {
@@ -6156,11 +8560,22 @@ const Lobby = {
       if (typeof Engine.game.worldSnapshot === 'function') {
         const snap = Engine.game.worldSnapshot();
         if (snap) {
-          this.conn.sendTo('*', { t: 'worldInit', snap }, true);
-          if (Array.isArray(snap.broken) && snap.broken.length) {
-            this.conn.sendTo('*', { t: 'breakable_sync', broken: snap.broken }, true);
+          if (this.opts.mode === 'prophunt') {
+            for (const p of this.players.slice(1)) {
+              ctx.sendSyncTo(p.pid, !this.conn.isPeerP2P(p.pid));
+            }
+            for (const sp of this.spectators) {
+              if (sp && sp.pid) ctx.sendSyncTo(sp.pid, true);
+            }
           } else {
-            this.conn.sendTo('*', { t: 'breakable_reset' }, true);
+            this.conn.sendTo('*', { t: 'worldInit', ...(matchGen ? { mg: matchGen } : {}), snap }, true);
+          }
+          const hasStages = Array.isArray(snap.breakableStages) && snap.breakableStages.length > 0;
+          const hasBroken = Array.isArray(snap.broken) && snap.broken.length > 0;
+          if (hasStages || hasBroken) {
+            this.conn.sendTo('*', { t: 'breakable_sync', broken: snap.broken || [], stages: snap.breakableStages || [], round: snap.round }, true);
+          } else {
+            this.conn.sendTo('*', { t: 'breakable_reset', round: snap.round }, true);
           }
         }
       }
@@ -6185,6 +8600,7 @@ const Lobby = {
       skins: p.skins,
       charms: p.charms,
       wear: p.wear,
+      pickupEquipMode: p.pickupEquipMode || 'always_equip',
       userId: p.userId || '',
       rankId: p.rankId || '',
       verified: Boolean(p.verified || p.userId),
@@ -6192,10 +8608,32 @@ const Lobby = {
     const teams = {};
     for (const pl of this.players) teams[pl.pid] = pl.team;
     const forceWs = !this.conn.isPeerP2P(p.pid);
-    this.conn.sendTo(p.pid, { t: 'start', opts: this.opts, team: p.team, teams }, forceWs);
+    this.conn.sendTo(p.pid, { t: 'start', ...(this._matchGen ? { mg: this._matchGen } : {}), opts: this.opts, team: p.team, teams }, forceWs);
     this.ctx.sendSyncTo(p.pid, forceWs);
     this.ctx.rosterDirty = true;
     this.ctx.forceStateSync();
+  },
+  syncPickupPref(mode) {
+    const clean = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(mode) : (mode || 'always_equip');
+    if (this.role === 'host') {
+      if (this.players && this.players[0]) this.players[0].pickupEquipMode = clean;
+      return true;
+    }
+    if (this.role === 'guest' && this.conn) {
+      if (this.inGame && this.ctx && typeof this.ctx.sendPref === 'function') {
+        this.ctx.sendPref({ pickupEquipMode: clean });
+      }
+      this.conn.send({
+        t: 'info',
+        knife: Settings.data.knife,
+        skins: Settings.data.skins,
+        charms: Settings.data.weaponCharms || {},
+        wear: Settings.data.weaponWear || {},
+        pickupEquipMode: clean,
+      });
+      return true;
+    }
+    return false;
   },
   // 对局结束 / 房主退出：通知所有人回大厅
   gameEnded() {
@@ -6233,7 +8671,7 @@ const Lobby = {
         if (this.conn) this.conn.resetPeers();
         if (this.role === 'guest' && this.conn) {
           if (this.inGame) this.conn.wsSend({ t: 'sync' });
-          this.conn.wsSend({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
+          this.conn.wsSend({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {}, pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip' });
         } else if (this.role === 'spec' && this.conn && this.inGame) {
           this.conn.wsSend({ t: 'sync' });
         }
@@ -6266,6 +8704,8 @@ const Lobby = {
         if (typeof m.locked === 'boolean') this.roomLocked = m.locked;
         if (typeof m.hasPassword === 'boolean') this.hasPassword = m.hasPassword;
         const promotedPatch = {};
+        if (typeof m.mode === 'string' && WIRE_TO_CLIENT_MODE[m.mode]) promotedPatch.mode = WIRE_TO_CLIENT_MODE[m.mode];
+        if (typeof m.mapId === 'string' && m.mapId) promotedPatch.map = m.mapId;
         if (typeof m.presetId === 'string') promotedPatch.presetId = m.presetId;
         if (typeof m.coopMode === 'boolean') promotedPatch.coopMode = m.coopMode;
         if (typeof m.allVsAi === 'boolean') promotedPatch.allVsAi = m.allVsAi;
@@ -6275,6 +8715,12 @@ const Lobby = {
         if (m.roundsToWin != null) promotedPatch.roundsToWin = m.roundsToWin;
         if (typeof m.halftimeSwap === 'boolean') promotedPatch.halftimeSwap = m.halftimeSwap;
         if (typeof m.tacticalTimeout === 'boolean') promotedPatch.tacticalTimeout = m.tacticalTimeout;
+        const promWeatherLocked = isWeatherLockedForRoom(promotedPatch.mode || this.opts.mode, promotedPatch.map || this.opts.map, this.isRankedStandard);
+        if (typeof m.weatherPreset === 'string') {
+          promotedPatch.weatherPreset = promWeatherLocked ? 'default' : m.weatherPreset;
+        } else if (promWeatherLocked) {
+          promotedPatch.weatherPreset = 'default';
+        }
         if (Array.isArray(m.coopCheckpoints)) this.coopCheckpoints = m.coopCheckpoints.slice();
         this.opts = normLobbyOpts(promotedPatch, this.opts);
         if (this.conn) {
@@ -6361,7 +8807,7 @@ const Lobby = {
         }
         // 房主迁移后，加入者自动重发刀型与涂装信息，让新房主恢复所有客端外观
         if (this.role === 'guest' && this.conn) {
-          this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
+          this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {}, pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip' });
         }
         if (typeof VoiceChat !== 'undefined' && VoiceChat.enabled) VoiceChat.syncPeers();
         this.status(m.name ? `房主已移交给 ${m.name}，正在同步大厅并重建 P2P…` : '房主已上线，等待同步大厅状态…');
@@ -6449,6 +8895,9 @@ const Lobby = {
       return;
     }
     if (m.t === 'rematch') {
+      // P2P 通道的 start 可能先于 WS 通道的 rematch 到达：若本局或更新代次已启动，忽略迟到的 rematch 避免误杀新局
+      const reqGen = Number.isSafeInteger(m.mg) && m.mg > 0 ? m.mg : 0;
+      if (reqGen > 0 && reqGen <= (this._matchGen || 0)) return;
       this._clearMapVote(true);
       this.cancelReadyCountdown(false);
       if (m.opts && typeof m.opts === 'object') {
@@ -6466,8 +8915,21 @@ const Lobby = {
       return;
     }
     if (m.t === 'start') {
+      const startNeedVer = (m.opts?.extendedKits || m.opts?.infiniteNades)
+        ? ((typeof window !== 'undefined' && window.ModesV9 && window.ModesV9.KIT_VERSION_V9) || 2)
+        : SameLoadout.version;
+      if (m.opts?.sameLoadout && (m.opts.kitVersion !== startNeedVer ||
+          !SameLoadout.allowed(m.opts.mode, m.opts.mutators))) {
+        this.status('同装对决配置或套装版本不兼容，请更新客户端', true);
+        return;
+      }
+      const startGen = Number.isSafeInteger(m.mg) && m.mg > 0 ? m.mg : 0;
       if (this.inGame && this.ctx) {
-        if (m.rematch || (typeof Engine !== 'undefined' && Engine.game && Engine.game.over)) {
+        // 同一代次 P2P 与 WS 双路投递的重复 start 必须去重，避免 rematch=true 触发二次拆局重进
+        if (startGen > 0 && startGen <= (this._matchGen || 0)) {
+          return;
+        }
+        if ((startGen > 0 && startGen > (this._matchGen || 0)) || m.rematch || (typeof Engine !== 'undefined' && Engine.game && Engine.game.over)) {
           if (typeof Engine !== 'undefined') Engine.quitToMenu(true);
           this.inGame = false;
           this.ctx = null;
@@ -6475,6 +8937,7 @@ const Lobby = {
           return;
         }
       }
+      this._matchGen = startGen > 0 ? startGen : ((this._matchGen || 0) + 1);
       this._clearMapVote(true);
       this.cancelReadyCountdown(false);
       const isSpec = this.role === 'spec' || !!m.spec;
@@ -6486,14 +8949,20 @@ const Lobby = {
       }
       this.opts = normLobbyOpts(Object.assign({}, this.opts, m.opts || {}), this.opts);
       const runConn = this.conn;
-      const ctx = this.ctx = new NetClient(runConn, { spec: isSpec });
+      const ctx = this.ctx = new NetClient(runConn, { spec: isSpec, matchGen: startGen });
       this.inGame = true;
+      const guestStartMode = (m.opts && m.opts.mode) || this.opts.mode;
+      const guestStartMap = (m.opts && m.opts.map) || this.opts.map;
+      const guestStartWeatherLocked = isWeatherLockedForRoom(guestStartMode, guestStartMap, this.isRankedStandard);
+      const guestStartRankedComp = Boolean(this.isRankedStandard && isCompetitiveWeatherMode(guestStartMode));
       Engine.startGame({
         opts: Object.assign({}, this.opts, m.opts || {}, {
           team: team || 'CT',
           name: this.name,
           spec: isSpec,
           spectatorOnly: isSpec,
+          isRankedStandard: guestStartRankedComp,
+          weatherPreset: guestStartWeatherLocked ? 'default' : ((m.opts && m.opts.weatherPreset) || this.opts.weatherPreset || 'default'),
           coopCheckpoints: this.coopCheckpoints.slice(),
         }),
         ctx,
@@ -6541,6 +9010,9 @@ const Lobby = {
       this._renderCountdown();
       this.renderPublicRooms();
       this.renderFriendsActive();
+      if (typeof Engine !== 'undefined' && typeof Engine.updateLobbySquad === 'function') {
+        Engine.updateLobbySquad([]);
+      }
       return;
     }
     if ($('lbRoomCode')) $('lbRoomCode').textContent = (this.roomCode || '------') + (this.hasPassword ? ' 🔒' : '');
@@ -6579,6 +9051,12 @@ const Lobby = {
       mode: '模式',
       map: '战术地图',
       mut: '玩法词条',
+      sameLoadout: '同装对决',
+      extendedKits: '扩展套装 (M06)',
+      infiniteNades: '无限投掷(娱乐)',
+      sdSize: '狙击对决规模',
+      sdNoscope: '仅盲狙 (M02)',
+      sdOneShot: '一击决胜 (M02)',
       diff: '机器人难度',
       size: '每队人数（空位补 AI）',
       allVsAi: '联机协作对抗',
@@ -6596,6 +9074,12 @@ const Lobby = {
       let isOn = false;
       if (k === 'mut') {
         isOn = toggleMuts.has(v) ? muts.includes(v) : activeWepMut === v;
+      } else if (k === 'sdSize') {
+        isOn = String((O.sniperDuel && O.sniperDuel.teamSize) || 1) === String(v);
+      } else if (k === 'sdNoscope') {
+        isOn = String(O.sniperDuel && O.sniperDuel.noscopeOnly ? '1' : '0') === String(v);
+      } else if (k === 'sdOneShot') {
+        isOn = String(O.sniperDuel && O.sniperDuel.oneShotKill ? '1' : '0') === String(v);
       } else {
         isOn = String(O[k] === true ? '1' : O[k] === false ? '0' : O[k]) === String(v);
       }
@@ -6615,13 +9099,22 @@ const Lobby = {
         seg('tacticalTimeout', [[1, '开'], [0, '关']])
       : '';
     if ($('lbOpts')) {
-      $('lbOpts').innerHTML = seg('mode', [['comp', '5v5 爆破'], ['wingman', '2v2 搭档'], ['tdm', '团队死斗'], ['ffa', '自由混战'], ['armsrace', '军备竞赛'], ['retake', '残局回防'], ['zombie', '异变生化'], ['parkour', '身法跑酷'], ['knife_arena', '刀锋竞技']]) +
+      const isSniperDuel = O.mode === 'sniper_duel';
+      const sdRulesHtml = isSniperDuel
+        ? seg('sdSize', [[1, '1v1'], [2, '2v2'], [5, '5v5']]) +
+          seg('sdNoscope', [[0, '允许开镜'], [1, '仅盲狙']]) +
+          seg('sdOneShot', [[0, '标准伤害'], [1, '一击决胜']])
+        : '';
+      $('lbOpts').innerHTML = seg('mode', [['comp', '5v5 爆破'], ['wingman', '2v2 搭档'], ['heist', '战术夺金'], ['sniper_duel', '狙击对决'], ['domination', '三点占领'], ['escape', '感染逃生'], ['prophunt', '捉迷藏'], ['tdm', '团队死斗'], ['ffa', '自由混战'], ['armsrace', '军备竞赛'], ['retake', '残局回防'], ['zombie', '异变生化'], ['parkour', '身法跑酷'], ['knife_arena', '刀锋竞技']]) +
+        sdRulesHtml +
         seg('map', MapGen.MAPS.map((mp) => [mp.id, mp.name])) +
         seg('mut', [['', '标准'], ['pistol', '纯手枪'], ['sniper', '纯狙击'], ['scout', '飞天鸟狙'], ['hsonly', '仅限爆头', 'mut-hs'], ['nadefest', '无限高爆'], ['vampire', '嗜血狂暴'], ['bighead', '大头激战'], ['randomgun', '军火盲盒']]) +
         seg('diff', [['easy', '新兵'], ['normal', '老兵'], ['hard', '精英'], ['cosmic', '宇宙级']]) +
         seg('allVsAi', [[0, '标准对抗'], [1, '全员人机协作']]) +
         sizeHtml +
         roundRulesHtml +
+        (isRoundMode ? seg('sameLoadout', [[0, '关'], [1, '统一配装 · 禁购']]) + (O.sameLoadout ? seg('extendedKits', [[0, '标准6套'], [1, 'M06扩展套装']]) : '') : '') +
+        (O.mode !== 'parkour' ? seg('infiniteNades', [[0, '关'], [1, '无限投掷(≤12)']]) : '') +
         seg('ff', [[0, '关'], [1, '开']]) +
         seg('lowGrav', [[0, '标准'], [1, '火星 0.48g']]) +
         seg('coopMode', [[0, '竞技'], [1, '好友协作 (非排位)']]);
@@ -6689,7 +9182,7 @@ const Lobby = {
     const lockTag = this.roomLocked ? ' · 房间已锁定' : '';
     const customTag = O.coopMode
       ? ' · 好友协作（检查点同步 / 不计标准天梯）'
-      : (O.allVsAi || O.presetId || (O.mutators && O.mutators.length > 0) || this.isRankedStandard === false)
+      : (O.sameLoadout || O.allVsAi || O.presetId || (O.mutators && O.mutators.length > 0) || this.isRankedStandard === false)
         ? ' · 自定义规则（不计标准天梯）'
         : '';
     if ($('lbRole')) {
@@ -6717,6 +9210,23 @@ const Lobby = {
     this.renderLobbyChat();
     this.renderPresetAndFriendPickers();
     if (voiceApi && typeof voiceApi.syncUI === 'function') voiceApi.syncUI();
+    // C07: 实时同步组队成员至大厅 3D 同台展示
+    if (typeof Engine !== 'undefined' && typeof Engine.updateLobbySquad === 'function') {
+      Engine.updateLobbySquad(this.players.map((p) => ({
+        id: p.pid,
+        name: p.name,
+        team: p.team,
+        ready: !!p.ready,
+        isMe: p.pid === myPid,
+      })));
+    }
+    // C08: 若对局加载页正在显示，实时同步队伍变更至双方阵容列表
+    if (typeof HUD !== 'undefined' && typeof HUD.isMatchLoadingVisible === 'function' && HUD.isMatchLoadingVisible() && typeof HUD.updateMatchLoadingRoster === 'function') {
+      HUD.updateMatchLoadingRoster({
+        CT: this.players.filter((p) => p && p.team === 'CT').map((p) => ({ name: p.name, isMe: p.pid === myPid })),
+        T: this.players.filter((p) => p && p.team === 'T').map((p) => ({ name: p.name, isMe: p.pid === myPid })),
+      });
+    }
   },
 };
 // ============================================================================

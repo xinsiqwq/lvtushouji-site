@@ -1,0 +1,693 @@
+{
+  "finding": "#39",
+  "tkRegression": {
+    "beforeOk": true,
+    "beforeOwn": false,
+    "bought": true,
+    "dropsDelta": 0,
+    "pistolStillSame": true,
+    "afterOwn": true,
+    "afterOk": false,
+    "refunded": true,
+    "afterRefundHasTk": false
+  },
+  "weapons": [
+    {
+      "id": "mk14_dmr",
+      "code": "W01",
+      "expectedUid": "inst_mk14_dmr_v3",
+      "acquisition": {
+        "entertainmentOnly": false,
+        "inDefaultTdmMenu": false,
+        "buyDefaultTdmOk": false,
+        "compDefaultAllowed": false,
+        "requiredSwitch": "WeaponsV9.setRegularBuyEnabled(\"mk14_dmr\", true)",
+        "inMenuAfterSwitch": true,
+        "boughtOk": true,
+        "magAfterBuy": 15,
+        "reserveAfterBuy": 60
+      },
+      "models": {
+        "meshCount1p": 29,
+        "meshCount3p": 14
+      },
+      "hudAndAudio": {
+        "hasIcon": true,
+        "label": "Mk14 EBR",
+        "soundsCount": 8,
+        "events": [
+          "fire"
+        ],
+        "ammoMutated": true,
+        "magPostFire": 14,
+        "reservePostFire": 60
+      },
+      "botBehavior": {
+        "kind": "mk14_dmr",
+        "passed": true,
+        "detail": {
+          "scope1": 1,
+          "scope2": 2,
+          "botHpAfter": 0,
+          "botAlive": false,
+          "botOnDamagedByCarrier": true
+        }
+      },
+      "carrierDead": true,
+      "dropAudit": {
+        "droppableOnDeathDesign": true,
+        "foundExactInstanceInDrops": true,
+        "dropUid": "inst_mk14_dmr_v3",
+        "dropMag": 14,
+        "dropReserve": 60
+      },
+      "pickupAudit": {
+        "exactSameObjectRef": true,
+        "pickedUid": "inst_mk14_dmr_v3",
+        "pickerMag": 14,
+        "pickerReserve": 60,
+        "matchesPostFireAmmo": true
+      },
+      "reconnectAudit": {
+        "slot": "primary",
+        "weaponId": "mk14_dmr",
+        "mag": 14,
+        "reserve": 60,
+        "matchesPicker": true,
+        "v9SnapPresent": true
+      },
+      "specAudit": {
+        "weaponId": "mk14_dmr",
+        "mag": 14,
+        "reserve": 60,
+        "matchesPicker": true,
+        "supplyVisibleForFlare": true
+      },
+      "replayAudit": {
+        "roundRecorded": true,
+        "totalEvents": 4,
+        "matchingWeaponEventCount": 3,
+        "matchingEventTypes": [
+          "kill",
+          "shot",
+          "pickup"
+        ],
+        "playbackEventCount": 4,
+        "playbackHasWeaponEvent": true
+      }
+    },
+    {
+      "id": "db_shotgun",
+      "code": "W02",
+      "expectedUid": "inst_db_shotgun_v3",
+      "acquisition": {
+        "entertainmentOnly": false,
+        "inDefaultTdmMenu": false,
+        "buyDefaultTdmOk": false,
+        "compDefaultAllowed": false,
+        "requiredSwitch": "WeaponsV9.setRegularBuyEnabled(\"db_shotgun\", true)",
+        "inMenuAfterSwitch": true,
+        "boughtOk": true,
+        "magAfterBuy": 2,
+        "reserveAfterBuy": 24
+      },
+      "models": {
+        "meshCount1p": 11,
+        "meshCount3p": 7
+      },
+      "hudAndAudio": {
+        "hasIcon": true,
+        "label": "双管猎枪",
+        "soundsCount": 6,
+        "events": [
+          "fire"
+        ],
+        "ammoMutated": true,
+        "magPostFire": 1,
+        "reservePostFire": 24
+      },
+      "botBehavior": {
+        "kind": "db_shotgun",
+        "passed": true,
+        "detail": {
+          "botHpAfter": 0,
+          "botAlive": false,
+          "botOnDamagedByCarrier": true
+        }
+      },
+      "carrierDead": true,
+      "dropAudit": {
+        "droppableOnDeathDesign": true,
+        "foundExactInstanceInDrops": true,
+        "dropUid": "inst_db_shotgun_v3",
+        "dropMag": 1,
+        "dropReserve": 24
+      },
+      "pickupAudit": {
+        "exactSameObjectRef": true,
+        "pickedUid": "inst_db_shotgun_v3",
+        "pickerMag": 1,
+        "pickerReserve": 24,
+        "matchesPostFireAmmo": true
+      },
+      "reconnectAudit": {
+        "slot": "primary",
+        "weaponId": "db_shotgun",
+        "mag": 1,
+        "reserve": 24,
+        "matchesPicker": true,
+        "v9SnapPresent": true
+      },
+      "specAudit": {
+        "weaponId": "db_shotgun",
+        "mag": 1,
+        "reserve": 24,
+        "matchesPicker": true,
+        "supplyVisibleForFlare": true
+      },
+      "replayAudit": {
+        "roundRecorded": true,
+        "totalEvents": 4,
+        "matchingWeaponEventCount": 3,
+        "matchingEventTypes": [
+          "shot",
+          "kill",
+          "pickup"
+        ],
+        "playbackEventCount": 4,
+        "playbackHasWeaponEvent": true
+      }
+    },
+    {
+      "id": "lever_rifle",
+      "code": "W03",
+      "expectedUid": "inst_lever_rifle_v3",
+      "acquisition": {
+        "entertainmentOnly": false,
+        "inDefaultTdmMenu": false,
+        "buyDefaultTdmOk": false,
+        "compDefaultAllowed": false,
+        "requiredSwitch": "WeaponsV9.setRegularBuyEnabled(\"lever_rifle\", true)",
+        "inMenuAfterSwitch": true,
+        "boughtOk": true,
+        "magAfterBuy": 6,
+        "reserveAfterBuy": 36
+      },
+      "models": {
+        "meshCount1p": 16,
+        "meshCount3p": 8
+      },
+      "hudAndAudio": {
+        "hasIcon": true,
+        "label": "杠杆步枪",
+        "soundsCount": 6,
+        "events": [
+          "lever_cycle",
+          "fire",
+          "draw",
+          "draw"
+        ],
+        "ammoMutated": true,
+        "magPostFire": 5,
+        "reservePostFire": 36
+      },
+      "botBehavior": {
+        "kind": "lever_rifle",
+        "passed": true,
+        "detail": {
+          "leverAfterShot": 0.72,
+          "leverAfterSwitch": 0.72,
+          "botHpAfter": 0,
+          "botAlive": false,
+          "botOnDamagedByCarrier": true
+        }
+      },
+      "carrierDead": true,
+      "dropAudit": {
+        "droppableOnDeathDesign": true,
+        "foundExactInstanceInDrops": true,
+        "dropUid": "inst_lever_rifle_v3",
+        "dropMag": 5,
+        "dropReserve": 36
+      },
+      "pickupAudit": {
+        "exactSameObjectRef": true,
+        "pickedUid": "inst_lever_rifle_v3",
+        "pickerMag": 5,
+        "pickerReserve": 36,
+        "matchesPostFireAmmo": true
+      },
+      "reconnectAudit": {
+        "slot": "primary",
+        "weaponId": "lever_rifle",
+        "mag": 5,
+        "reserve": 36,
+        "matchesPicker": true,
+        "v9SnapPresent": true
+      },
+      "specAudit": {
+        "weaponId": "lever_rifle",
+        "mag": 5,
+        "reserve": 36,
+        "matchesPicker": true,
+        "supplyVisibleForFlare": true
+      },
+      "replayAudit": {
+        "roundRecorded": true,
+        "totalEvents": 4,
+        "matchingWeaponEventCount": 3,
+        "matchingEventTypes": [
+          "kill",
+          "shot",
+          "pickup"
+        ],
+        "playbackEventCount": 4,
+        "playbackHasWeaponEvent": true
+      }
+    },
+    {
+      "id": "mp5sd",
+      "code": "W04",
+      "expectedUid": "inst_mp5sd_v3",
+      "acquisition": {
+        "entertainmentOnly": false,
+        "inDefaultTdmMenu": false,
+        "buyDefaultTdmOk": false,
+        "compDefaultAllowed": false,
+        "requiredSwitch": "WeaponsV9.setRegularBuyEnabled(\"mp5sd\", true)",
+        "inMenuAfterSwitch": true,
+        "boughtOk": true,
+        "magAfterBuy": 30,
+        "reserveAfterBuy": 120
+      },
+      "models": {
+        "meshCount1p": 14,
+        "meshCount3p": 9
+      },
+      "hudAndAudio": {
+        "hasIcon": true,
+        "label": "MP5-SD",
+        "soundsCount": 4,
+        "events": [
+          "fire"
+        ],
+        "ammoMutated": true,
+        "magPostFire": 29,
+        "reservePostFire": 120
+      },
+      "botBehavior": {
+        "kind": "mp5sd",
+        "passed": true,
+        "detail": {
+          "mp5sdRadiusM": 12,
+          "mp9RadiusM": 32,
+          "farBotDistM": 16,
+          "nearBotDistM": 8,
+          "farHeardMp5sd": false,
+          "nearHeardMp5sd": true,
+          "farHeardMp9": true,
+          "botHpAfter": 2
+        }
+      },
+      "carrierDead": true,
+      "dropAudit": {
+        "droppableOnDeathDesign": true,
+        "foundExactInstanceInDrops": true,
+        "dropUid": "inst_mp5sd_v3",
+        "dropMag": 29,
+        "dropReserve": 120
+      },
+      "pickupAudit": {
+        "exactSameObjectRef": true,
+        "pickedUid": "inst_mp5sd_v3",
+        "pickerMag": 29,
+        "pickerReserve": 120,
+        "matchesPostFireAmmo": true
+      },
+      "reconnectAudit": {
+        "slot": "primary",
+        "weaponId": "mp5sd",
+        "mag": 29,
+        "reserve": 120,
+        "matchesPicker": true,
+        "v9SnapPresent": true
+      },
+      "specAudit": {
+        "weaponId": "mp5sd",
+        "mag": 29,
+        "reserve": 120,
+        "matchesPicker": true,
+        "supplyVisibleForFlare": true
+      },
+      "replayAudit": {
+        "roundRecorded": true,
+        "totalEvents": 3,
+        "matchingWeaponEventCount": 2,
+        "matchingEventTypes": [
+          "shot",
+          "pickup"
+        ],
+        "playbackEventCount": 3,
+        "playbackHasWeaponEvent": true
+      }
+    },
+    {
+      "id": "riot_shield",
+      "code": "W05",
+      "expectedUid": "inst_riot_shield_v3",
+      "acquisition": {
+        "entertainmentOnly": true,
+        "inDefaultTdmMenu": true,
+        "buyDefaultTdmOk": true,
+        "compDefaultAllowed": false,
+        "requiredSwitch": "default_entertainment_room",
+        "inMenuAfterSwitch": true,
+        "boughtOk": true,
+        "magAfterBuy": 12,
+        "reserveAfterBuy": 48
+      },
+      "models": {
+        "meshCount1p": 16,
+        "meshCount3p": 8
+      },
+      "hudAndAudio": {
+        "hasIcon": true,
+        "label": "战术防暴盾",
+        "soundsCount": 12,
+        "events": [
+          "shield_toggle",
+          "shield_toggle",
+          "fire"
+        ],
+        "ammoMutated": true,
+        "magPostFire": 11,
+        "reservePostFire": 48
+      },
+      "botBehavior": {
+        "kind": "riot_shield",
+        "passed": true,
+        "detail": {
+          "hpBeforeFront": 100,
+          "hpAfterFront": 100,
+          "hpAfterFlank": 85,
+          "frontalBlocked": true,
+          "flankDamaged": true
+        }
+      },
+      "carrierDead": true,
+      "dropAudit": {
+        "droppableOnDeathDesign": true,
+        "foundExactInstanceInDrops": true,
+        "dropUid": "inst_riot_shield_v3",
+        "dropMag": 11,
+        "dropReserve": 48
+      },
+      "pickupAudit": {
+        "exactSameObjectRef": true,
+        "pickedUid": "inst_riot_shield_v3",
+        "pickerMag": 11,
+        "pickerReserve": 48,
+        "matchesPostFireAmmo": true
+      },
+      "reconnectAudit": {
+        "slot": "primary",
+        "weaponId": "riot_shield",
+        "mag": 11,
+        "reserve": 48,
+        "matchesPicker": true,
+        "v9SnapPresent": true
+      },
+      "specAudit": {
+        "weaponId": "riot_shield",
+        "mag": 11,
+        "reserve": 48,
+        "matchesPicker": true,
+        "supplyVisibleForFlare": true
+      },
+      "replayAudit": {
+        "roundRecorded": true,
+        "totalEvents": 6,
+        "matchingWeaponEventCount": 3,
+        "matchingEventTypes": [
+          "kill",
+          "shot",
+          "pickup"
+        ],
+        "playbackEventCount": 6,
+        "playbackHasWeaponEvent": true
+      }
+    },
+    {
+      "id": "crossbow",
+      "code": "W06",
+      "expectedUid": "inst_crossbow_v3",
+      "acquisition": {
+        "entertainmentOnly": false,
+        "inDefaultTdmMenu": false,
+        "buyDefaultTdmOk": false,
+        "compDefaultAllowed": false,
+        "requiredSwitch": "WeaponsV9.setRegularBuyEnabled(\"crossbow\", true)",
+        "inMenuAfterSwitch": true,
+        "boughtOk": true,
+        "magAfterBuy": 1,
+        "reserveAfterBuy": 12
+      },
+      "models": {
+        "meshCount1p": 24,
+        "meshCount3p": 11
+      },
+      "hudAndAudio": {
+        "hasIcon": true,
+        "label": "战术弓弩",
+        "soundsCount": 2,
+        "events": [
+          "crossbow_fire",
+          "fire"
+        ],
+        "ammoMutated": true,
+        "magPostFire": 0,
+        "reservePostFire": 12
+      },
+      "botBehavior": {
+        "kind": "crossbow",
+        "passed": true,
+        "detail": {
+          "botHpAfter": 2,
+          "botAlive": true,
+          "botAlerted": true
+        }
+      },
+      "carrierDead": true,
+      "dropAudit": {
+        "droppableOnDeathDesign": true,
+        "foundExactInstanceInDrops": true,
+        "dropUid": "inst_crossbow_v3",
+        "dropMag": 0,
+        "dropReserve": 12
+      },
+      "pickupAudit": {
+        "exactSameObjectRef": true,
+        "pickedUid": "inst_crossbow_v3",
+        "pickerMag": 0,
+        "pickerReserve": 12,
+        "matchesPostFireAmmo": true
+      },
+      "reconnectAudit": {
+        "slot": "primary",
+        "weaponId": "crossbow",
+        "mag": 0,
+        "reserve": 12,
+        "matchesPicker": true,
+        "v9SnapPresent": true
+      },
+      "specAudit": {
+        "weaponId": "crossbow",
+        "mag": 0,
+        "reserve": 12,
+        "matchesPicker": true,
+        "supplyVisibleForFlare": true
+      },
+      "replayAudit": {
+        "roundRecorded": true,
+        "totalEvents": 4,
+        "matchingWeaponEventCount": 3,
+        "matchingEventTypes": [
+          "shot",
+          "v9_bolt_hit",
+          "pickup"
+        ],
+        "playbackEventCount": 4,
+        "playbackHasWeaponEvent": true
+      }
+    },
+    {
+      "id": "flare_gun",
+      "code": "W07",
+      "expectedUid": "inst_flare_gun_v3",
+      "acquisition": {
+        "entertainmentOnly": true,
+        "inDefaultTdmMenu": true,
+        "buyDefaultTdmOk": true,
+        "compDefaultAllowed": false,
+        "requiredSwitch": "default_entertainment_room",
+        "inMenuAfterSwitch": true,
+        "boughtOk": true,
+        "magAfterBuy": 1,
+        "reserveAfterBuy": 3
+      },
+      "models": {
+        "meshCount1p": 10,
+        "meshCount3p": 6
+      },
+      "hudAndAudio": {
+        "hasIcon": true,
+        "label": "信号枪",
+        "soundsCount": 3,
+        "events": [
+          "flare_fire",
+          "fire"
+        ],
+        "ammoMutated": true,
+        "magPostFire": 0,
+        "reservePostFire": 3
+      },
+      "botBehavior": {
+        "kind": "flare_gun",
+        "passed": true,
+        "detail": {
+          "flareModeAfterToggle": "supply",
+          "cooldownActiveAfterFire": true,
+          "supplyCratesCount": 1,
+          "flareMeshes": 1,
+          "supplyMeshes": 1
+        }
+      },
+      "carrierDead": true,
+      "dropAudit": {
+        "droppableOnDeathDesign": true,
+        "foundExactInstanceInDrops": true,
+        "dropUid": "inst_flare_gun_v3",
+        "dropMag": 0,
+        "dropReserve": 3
+      },
+      "pickupAudit": {
+        "exactSameObjectRef": true,
+        "pickedUid": "inst_flare_gun_v3",
+        "pickerMag": 0,
+        "pickerReserve": 3,
+        "matchesPostFireAmmo": true
+      },
+      "reconnectAudit": {
+        "slot": "secondary",
+        "weaponId": "flare_gun",
+        "mag": 0,
+        "reserve": 3,
+        "matchesPicker": true,
+        "v9SnapPresent": true
+      },
+      "specAudit": {
+        "weaponId": "flare_gun",
+        "mag": 0,
+        "reserve": 3,
+        "matchesPicker": true,
+        "supplyVisibleForFlare": true
+      },
+      "replayAudit": {
+        "roundRecorded": true,
+        "totalEvents": 3,
+        "matchingWeaponEventCount": 2,
+        "matchingEventTypes": [
+          "v9_flare_land",
+          "pickup"
+        ],
+        "playbackEventCount": 3,
+        "playbackHasWeaponEvent": true
+      }
+    },
+    {
+      "id": "throwing_knife",
+      "code": "W08",
+      "expectedUid": "inst_throwing_knife_v3",
+      "acquisition": {
+        "entertainmentOnly": false,
+        "inDefaultTdmMenu": false,
+        "buyDefaultTdmOk": false,
+        "compDefaultAllowed": false,
+        "requiredSwitch": "WeaponsV9.setRegularBuyEnabled(\"throwing_knife\", true)",
+        "inMenuAfterSwitch": true,
+        "boughtOk": true,
+        "magAfterBuy": 1,
+        "reserveAfterBuy": 1
+      },
+      "models": {
+        "meshCount1p": 4,
+        "meshCount3p": 4
+      },
+      "hudAndAudio": {
+        "hasIcon": true,
+        "label": "战术飞刀",
+        "soundsCount": 4,
+        "events": [
+          "throwing_knife_throw",
+          "fire"
+        ],
+        "ammoMutated": true,
+        "magPostFire": 1,
+        "reservePostFire": 0
+      },
+      "botBehavior": {
+        "kind": "throwing_knife",
+        "passed": true,
+        "detail": {
+          "botHpAfter": 0,
+          "botAlive": false,
+          "stuckKnifeCount": 1,
+          "knifeMeshes": 1
+        }
+      },
+      "carrierDead": true,
+      "dropAudit": {
+        "droppableOnDeathDesign": false,
+        "droppedInGroundDrops": false,
+        "stuckRecoverableCount": 1,
+        "stuckKnifeId": "tknife_1",
+        "nonOwnerRejectedReason": "not_owner"
+      },
+      "pickupAudit": {
+        "exactSameObjectRef": true,
+        "pickedUid": "inst_throwing_knife_v3",
+        "recoveredViaWorldWalk": true,
+        "duplicateRecoveryBlocked": true,
+        "pickerMag": 1,
+        "pickerReserve": 1
+      },
+      "reconnectAudit": {
+        "slot": "throwingKnife",
+        "weaponId": "throwing_knife",
+        "mag": 1,
+        "reserve": 1,
+        "matchesPicker": true,
+        "v9SnapPresent": true
+      },
+      "specAudit": {
+        "weaponId": "throwing_knife",
+        "mag": 1,
+        "reserve": 1,
+        "matchesPicker": true,
+        "supplyVisibleForFlare": true
+      },
+      "replayAudit": {
+        "roundRecorded": true,
+        "totalEvents": 4,
+        "matchingWeaponEventCount": 3,
+        "matchingEventTypes": [
+          "shot",
+          "kill",
+          "v9_knife_hit"
+        ],
+        "playbackEventCount": 4,
+        "playbackHasWeaponEvent": true
+      }
+    }
+  ]
+}

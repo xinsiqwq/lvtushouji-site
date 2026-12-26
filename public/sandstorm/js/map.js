@@ -22,6 +22,8 @@ const MapGen = (() => {
     sack: 1.2, paint: 2, glass: 2, darkmetal: 2, rubber: 2, cloth: 2, lamp: 1,
     wet_asphalt: 4, obsidian: 3.5, cyber_panel: 3, lab_floor: 2.2, lab_wall: 3.5, acid: 3,
     orbital_deck: 3.0, orbital_wall: 4.0,
+    bluestone: 3.0, terracotta: 2.6, wood_timber: 2.4, foundry_floor: 3.2, furnace_glow: 2.5,
+    abyss_hull: 3.5, mall_tile: 3.0, subway_tile: 2.4, resort_wood: 2.6, hull_glass: 2.5,
     neon_cyan: 2, neon_magenta: 2, neon_amber: 2, neon_lime: 2, neon_crimson: 2, neon_gold: 2,
   };
   const FACEUV = { crate: true, door: true };
@@ -33,6 +35,8 @@ const MapGen = (() => {
     sack: 'sand', paint: 'metal', darkmetal: 'metal', glass: 'glass', rubber: 'wood', cloth: 'wood',
     wet_asphalt: 'asphalt', obsidian: 'obsidian', cyber_panel: 'metal', lab_floor: 'tile', lab_wall: 'concrete', acid: 'acid',
     orbital_deck: 'metal', orbital_wall: 'obsidian',
+    bluestone: 'stone', terracotta: 'stone', wood_timber: 'wood', foundry_floor: 'metal', furnace_glow: 'metal',
+    abyss_hull: 'metal', mall_tile: 'tile', subway_tile: 'tile', resort_wood: 'wood', hull_glass: 'glass',
     neon_cyan: 'neon', neon_magenta: 'neon', neon_amber: 'neon', neon_lime: 'neon', neon_crimson: 'neon', neon_gold: 'neon',
   };
 
@@ -165,6 +169,93 @@ const MapGen = (() => {
   // 支持 MapGen.MAPS[id] 按 ID 索引同时保持 Array 迭代纯净
   for (const m of MAPS) Object.defineProperty(MAPS, m.id, { value: m, enumerable: false, configurable: true });
   const CUSTOM_BUILDERS = Object.create(null);
+
+  const PILOT_BREAKABLES = {
+    dust: {
+      glass: [
+        { id: 'dust_glass_b_window', min: [-16.85, 1.04, -27.85], max: [-16.75, 2.72, -24.15], hp: 35, kind: 'glass' },
+        { id: 'dust_glass_a_short', min: [14.95, 1.04, -15.85], max: [15.05, 2.44, -13.75], hp: 35, kind: 'glass' },
+        { id: 'dust_glass_a_long', min: [28.15, 1.14, 21.15], max: [28.25, 2.54, 24.85], hp: 35, kind: 'glass' },
+        { id: 'dust_glass_b_plat', min: [-32.16, 0.94, -35.85], max: [-32.06, 2.34, -34.15], hp: 35, kind: 'glass' },
+      ],
+      wood: [
+        { id: 'dust_wood_mid_left', min: [-1.96, 0.02, -22.06], max: [-0.28, 2.48, -21.94], hp: 80, kind: 'wood' },
+        { id: 'dust_wood_along_left', min: [34.04, 0.02, 16.94], max: [36.56, 2.58, 17.06], hp: 80, kind: 'wood' },
+      ],
+      lamps: [
+        { id: 'dust_lamp_mid', x: 0.0, y: 2.58, z: -21.5, hp: 15, ceilingY: 3.0 },
+        { id: 'dust_lamp_along', x: 37.0, y: 2.78, z: 17.0, hp: 15, ceilingY: 3.2 },
+        { id: 'dust_lamp_btun_n', x: -33.0, y: 2.75, z: -5.6, hp: 15, ceilingY: 3.2 },
+        { id: 'dust_lamp_btun_m', x: -33.0, y: 2.75, z: 5.2, hp: 15, ceilingY: 3.2 },
+        { id: 'dust_lamp_btun_s', x: -33.0, y: 2.75, z: 16.0, hp: 15, ceilingY: 3.2 },
+        { id: 'dust_lamp_ltun', x: -18.2, y: 2.75, z: 6.0, hp: 15, ceilingY: 3.2 },
+      ],
+      chandeliers: [
+        { id: 'dust_ch_btun', x: -33.0, pivotY: 3.16, z: 8.8, armLen: 0.52, hp: 25 },
+        { id: 'dust_ch_ltun', x: -23.6, pivotY: 3.16, z: 6.0, armLen: 0.50, hp: 25 },
+      ],
+    },
+    frost: {
+      glass: [
+        { id: 'frost_glass_core_w', min: [-11.85, 1.24, -15.80], max: [-11.75, 2.84, -11.20], hp: 35, kind: 'glass' },
+        { id: 'frost_glass_b_obs', min: [-15.20, 1.04, -25.60], max: [-15.10, 2.58, -23.60], hp: 35, kind: 'glass' },
+      ],
+      wood: [
+        { id: 'frost_wood_b_panel', min: [-28.06, 0.02, -9.80], max: [-27.94, 2.38, -7.80], hp: 75, kind: 'wood' },
+      ],
+      lamps: [
+        { id: 'frost_lamp_core_n', x: -5.0, y: 3.78, z: -12.0, hp: 15, ceilingY: 4.2 },
+        { id: 'frost_lamp_core_s', x: 5.0, y: 3.78, z: 6.0, hp: 15, ceilingY: 4.2 },
+        { id: 'frost_lamp_b_n', x: -34.0, y: 3.78, z: -34.0, hp: 15, ceilingY: 4.2 },
+        { id: 'frost_lamp_b_m', x: -24.0, y: 3.78, z: -27.0, hp: 15, ceilingY: 4.2 },
+        { id: 'frost_lamp_btun_1', x: -33.0, y: 3.38, z: 1.0, hp: 15, ceilingY: 3.8 },
+        { id: 'frost_lamp_btun_2', x: -20.0, y: 3.38, z: 4.0, hp: 15, ceilingY: 3.8 },
+      ],
+      chandeliers: [
+        { id: 'frost_ch_core', x: 2.0, pivotY: 4.16, z: -3.0, armLen: 0.68, hp: 25 },
+        { id: 'frost_ch_b_hall', x: -29.0, pivotY: 4.16, z: -24.0, armLen: 0.68, hp: 25 },
+      ],
+    },
+    harbor: {
+      glass: [
+        { id: 'harbor_glass_customs', min: [-19.25, 1.04, -11.90], max: [-19.15, 2.58, -9.70], hp: 35, kind: 'glass' },
+      ],
+      wood: [
+        { id: 'harbor_wood_b_panel', min: [-26.06, 0.02, -19.80], max: [-25.94, 2.38, -17.80], hp: 75, kind: 'wood' },
+      ],
+      lamps: [
+        { id: 'harbor_lamp_b_nw', x: -34.0, y: 3.78, z: -36.0, hp: 15, ceilingY: 4.2 },
+        { id: 'harbor_lamp_b_ne', x: -24.0, y: 3.78, z: -30.0, hp: 15, ceilingY: 4.2 },
+        { id: 'harbor_lamp_b_sw', x: -34.0, y: 3.78, z: -24.0, hp: 15, ceilingY: 4.2 },
+        { id: 'harbor_lamp_customs', x: -19.0, y: 2.78, z: -10.0, hp: 15, ceilingY: 3.2 },
+        { id: 'harbor_lamp_fork', x: -19.0, y: 3.58, z: 8.0, hp: 15, ceilingY: 4.0 },
+      ],
+      chandeliers: [
+        { id: 'harbor_ch_b_hall', x: -29.0, pivotY: 4.16, z: -30.0, armLen: 0.68, hp: 25 },
+        { id: 'harbor_ch_fork', x: -16.0, pivotY: 3.96, z: 8.0, armLen: 0.56, hp: 25 },
+      ],
+    },
+    mars: {
+      glass: [
+        { id: 'mars_glass_b_obs', min: [-15.15, 1.04, -25.55], max: [-15.05, 2.58, -23.45], hp: 35, kind: 'glass' },
+      ],
+      wood: [
+        { id: 'mars_wood_mid_panel', min: [-9.20, 0.02, -4.06], max: [-7.20, 2.38, -3.94], hp: 75, kind: 'wood' },
+      ],
+      lamps: [
+        { id: 'mars_lamp_mid_w', x: -4.0, y: 4.38, z: -4.0, hp: 15, ceilingY: 4.8 },
+        { id: 'mars_lamp_mid_e', x: 4.0, y: 4.38, z: -4.0, hp: 15, ceilingY: 4.8 },
+        { id: 'mars_lamp_mid_s', x: 0.0, y: 4.38, z: 11.5, hp: 15, ceilingY: 4.8 },
+        { id: 'mars_lamp_btun_1', x: -34.0, y: 3.78, z: 1.0, hp: 15, ceilingY: 4.2 },
+        { id: 'mars_lamp_btun_2', x: -34.0, y: 3.78, z: 7.0, hp: 15, ceilingY: 4.2 },
+        { id: 'mars_lamp_ltun', x: -19.0, y: 3.48, z: 2.0, hp: 15, ceilingY: 3.9 },
+      ],
+      chandeliers: [
+        { id: 'mars_ch_mid', x: 0.0, pivotY: 4.76, z: -4.0, armLen: 0.72, hp: 25 },
+        { id: 'mars_ch_btun', x: -34.0, pivotY: 4.16, z: 13.0, armLen: 0.62, hp: 25 },
+      ],
+    },
+  };
 
   function registerMap(meta, builderFn) {
     if (!meta || !meta.id || typeof builderFn !== 'function') return;
@@ -380,6 +471,17 @@ reflectedLight.directDiffuse *= dirAO;`);
       lab_floor: () => std(T.tile || T.concrete, { color: 0x455866, roughness: 0.48, metalness: 0.24, envMapIntensity: 0.85 }),
       lab_wall: () => std(T.concrete, { color: 0x2e3d49, roughness: 0.66, metalness: 0.22, envMapIntensity: 0.65 }),
       acid: () => trackMat(new THREE.MeshStandardMaterial({ color: 0x0c3c2e, emissive: 0x16e088, emissiveIntensity: 1.85, roughness: 0.16, metalness: 0.1, vertexColors: true })),
+      bluestone: () => std(T.tile || T.concrete, { color: 0x6c7a86, roughness: 0.78, metalness: 0.08, envMapIntensity: 0.58 }),
+      terracotta: () => std(T.sandstone || T.plaster, { color: 0x625a56, roughness: 0.84, metalness: 0.06, envMapIntensity: 0.48 }),
+      wood_timber: () => std(T.beam || T.door, { color: 0x6e3124, roughness: 0.72, metalness: 0.08, envMapIntensity: 0.55 }),
+      foundry_floor: () => std(T.ship_deck || T.metal, { color: 0x3b4048, roughness: 0.58, metalness: 0.46, envMapIntensity: 0.72 }),
+      // L07 熔炉柔光严格低于 Bloom 1.38 阈值（杜绝高反差闪烁）
+      furnace_glow: () => trackMat(new THREE.MeshStandardMaterial({ color: 0x5c2210, emissive: 0xe8641c, emissiveIntensity: 1.24, roughness: 0.44, metalness: 0.18, vertexColors: true })),
+      abyss_hull: () => std(T.metal || T.concrete, { color: 0x263f54, roughness: 0.52, metalness: 0.44, envMapIntensity: 0.78 }),
+      mall_tile: () => std(T.tile || T.concrete, { color: 0xc2b9aa, roughness: 0.42, metalness: 0.12, envMapIntensity: 0.82 }),
+      subway_tile: () => std(T.tile || T.concrete, { color: 0x9aa4ad, roughness: 0.46, metalness: 0.14, envMapIntensity: 0.78 }),
+      resort_wood: () => std(T.beam || T.crate, { color: 0xb68a5c, roughness: 0.74, metalness: 0.06, envMapIntensity: 0.56 }),
+      hull_glass: () => trackMat(new THREE.MeshStandardMaterial({ color: 0x4ca8cc, emissive: 0x0b3a54, emissiveIntensity: 0.42, transparent: true, opacity: 0.30, roughness: 0.12, metalness: 0.22, depthWrite: false })),
     };
     const getMat = (k) => {
       if (M_STORE[k]) return M_STORE[k];
@@ -429,7 +531,11 @@ reflectedLight.directDiffuse *= dirAO;`);
 
     const vis = [];
     const solid = (x0, y0, z0, x1, y1, z1, mat, o = {}) => {
-      const b = world.add(x0, y0, z0, x1, y1, z1, o.phys || PHYS_MAT[o.top || mat] || 'stone', { ramp: !!o.ramp, noDecal: !!o.noDecal || !!o.ramp });
+      const extra = { ramp: !!o.ramp, noDecal: !!o.noDecal || !!o.ramp };
+      if (o.hullViewport) extra.hullViewport = true;
+      if (o.breakable !== undefined) extra.breakable = o.breakable;
+      if (o.viewportId) extra.viewportId = o.viewportId;
+      const b = world.add(x0, y0, z0, x1, y1, z1, o.phys || PHYS_MAT[o.top || mat] || 'stone', extra);
       if (!o.noVis) vis.push(Object.assign({ x0: b.minX, y0: b.minY, z0: b.minZ, x1: b.maxX, y1: b.maxY, z1: b.maxZ, mat }, o));
       return b;
     };
@@ -748,8 +854,12 @@ reflectedLight.directDiffuse *= dirAO;`);
     };
 
     const breakable = (def) => {
-      const br = world.addBreakable(def);
+      const isLamp = def && def.visualKind === 'lamp';
+      const isChandelier = def && def.visualKind === 'chandelier';
+      const br = world.addBreakable((isLamp || isChandelier) ? Object.assign({}, def, { kind: 'glass' }) : def);
       if (!br) return null;
+      if (isLamp) br.visualKind = 'lamp';
+      if (isChandelier) br.visualKind = 'chandelier';
       const sx = Math.max(0.06, br.maxX - br.minX);
       const sy = Math.max(0.06, br.maxY - br.minY);
       const sz = Math.max(0.06, br.maxZ - br.minZ);
@@ -757,11 +867,71 @@ reflectedLight.directDiffuse *= dirAO;`);
 
       const intact = new THREE.Group();
       intact.position.set(br.center.x, br.center.y, br.center.z);
+      const cracked = new THREE.Group();
+      cracked.position.set(br.center.x, br.center.y, br.center.z);
+      cracked.visible = false;
       const broken = new THREE.Group();
       broken.position.set(br.center.x, br.center.y, br.center.z);
       broken.visible = false;
+      const envTex = (typeof EnvInteract !== 'undefined' && typeof EnvInteract.getSharedTextures === 'function')
+        ? EnvInteract.getSharedTextures()
+        : null;
 
-      if (br.kind === 'glass') {
+      if (isLamp) {
+        // G10 + F02 可击灭悬吊灯具（亮度低于 Bloom 阈值 1.38，顶部严格留 >=0.02m 吊顶安全间隙）
+        const cordM = trackMat(new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.85 }));
+        const shadeM = trackMat(new THREE.MeshStandardMaterial({ color: 0x2a313c, roughness: 0.45, metalness: 0.65, side: THREE.DoubleSide }));
+        const bulbM = trackMat(new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0xffd27a, emissiveIntensity: 1.26, roughness: 0.2 }));
+        const deadSocketM = trackMat(new THREE.MeshStandardMaterial({ color: 0x12151a, roughness: 0.9 }));
+        const haloM = trackMat(new THREE.MeshBasicMaterial({
+          color: new THREE.Color(1.05, 0.84, 0.48), transparent: true, opacity: 0.14,
+          blending: THREE.AdditiveBlending, depthWrite: false,
+        }));
+        const cordLen = 0.26;
+        const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, cordLen, 5), cordM);
+        cord.position.y = 0.22;
+        const shade = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.13, 12, 1, true), shadeM);
+        shade.position.y = 0.07;
+        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.068, 10, 8), bulbM);
+        const halo = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), haloM);
+        intact.add(cord, shade, bulb, halo);
+        const bCord = cord.clone();
+        const bShade = shade.clone();
+        bShade.rotation.z = 0.28;
+        const bSock = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.025, 0.055, 8), deadSocketM);
+        bSock.position.y = 0.01;
+        broken.add(bCord, bShade, bSock);
+      } else if (br.kind === 'wood') {
+        // F02 渐进木门/木板（0 完好 -> 1 裂损+装饰弹孔[绝不改穿透] -> 2 击穿通行）
+        const woodMat = M.door || trackMat(new THREE.MeshStandardMaterial({ color: 0x7c5333, roughness: 0.82 }));
+        const panel = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), woodMat);
+        panel.castShadow = true; panel.receiveShadow = true;
+        intact.add(panel);
+        const thinX = sx < sz;
+        for (const s of [-1, 1]) {
+          const post = new THREE.Mesh(new THREE.BoxGeometry(thinX ? sx + 0.04 : 0.08, sy, thinX ? 0.08 : sz + 0.04), frameMat);
+          if (thinX) post.position.z = s * (sz * 0.5 - 0.04); else post.position.x = s * (sx * 0.5 - 0.04);
+          intact.add(post); broken.add(post.clone());
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(thinX ? sx + 0.04 : sx, 0.08, thinX ? sz : sz + 0.04), frameMat);
+          bar.position.y = s * (sy * 0.5 - 0.04);
+          intact.add(bar); broken.add(bar.clone());
+        }
+        // Stage 1 破损木刺覆盖层（双侧外偏 0.018m + polygonOffset 防共面闪烁）
+        const splMat = trackMat(new THREE.MeshBasicMaterial({
+          map: envTex && envTex.splinter ? envTex.splinter : null,
+          color: envTex && envTex.splinter ? 0xffffff : 0x2c180a,
+          transparent: true, opacity: 0.88, depthWrite: false, side: THREE.DoubleSide,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        }));
+        const pw = thinX ? sz * 0.86 : sx * 0.86;
+        const ph = sy * 0.86;
+        for (const side of [-1, 1]) {
+          const ov = new THREE.Mesh(new THREE.PlaneGeometry(pw, ph), splMat);
+          if (thinX) { ov.position.x = side * (sx * 0.5 + 0.018); ov.rotation.y = Math.PI * 0.5; }
+          else { ov.position.z = side * (sz * 0.5 + 0.018); }
+          cracked.add(ov);
+        }
+      } else if (br.kind === 'glass') {
         const glassMat = trackMat(new THREE.MeshStandardMaterial({
           color: 0x8be4ff, emissive: 0x124864, emissiveIntensity: 0.55,
           transparent: true, opacity: 0.36, roughness: 0.06, metalness: 0.25,
@@ -770,6 +940,12 @@ reflectedLight.directDiffuse *= dirAO;`);
         const pane = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), glassMat);
         intact.add(pane);
         const edgeGlow = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.32, 1.05, 1.32) }));
+        const crackMat = trackMat(new THREE.MeshBasicMaterial({
+          map: envTex && envTex.crack ? envTex.crack : null,
+          color: 0xe6f8ff,
+          transparent: true, opacity: 0.82, depthWrite: false, side: THREE.DoubleSide,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        }));
         const isHoriz = sy <= Math.min(sx, sz) * 0.4;
         if (isHoriz) {
           for (const s of [-1, 1]) {
@@ -780,6 +956,10 @@ reflectedLight.directDiffuse *= dirAO;`);
           }
           const strip = new THREE.Mesh(new THREE.BoxGeometry(sx * 0.85, 0.02, 0.05), edgeGlow);
           strip.position.y = sy * 0.5 + 0.005; intact.add(strip);
+          const cOv = new THREE.Mesh(new THREE.PlaneGeometry(sx * 0.9, sz * 0.9), crackMat);
+          cOv.rotation.x = -Math.PI * 0.5;
+          cOv.position.y = sy * 0.5 + 0.018;
+          cracked.add(cOv);
         } else {
           const thinX = sx < sz;
           const bw = thinX ? sx + 0.03 : 0.07;
@@ -794,6 +974,14 @@ reflectedLight.directDiffuse *= dirAO;`);
           }
           const midStripe = new THREE.Mesh(new THREE.BoxGeometry(thinX ? sx + 0.02 : sx * 0.88, 0.05, thinX ? sz * 0.88 : sz + 0.02), edgeGlow);
           intact.add(midStripe);
+          const cw = thinX ? sz * 0.88 : sx * 0.88;
+          const ch = sy * 0.88;
+          for (const side of [-1, 1]) {
+            const cOv = new THREE.Mesh(new THREE.PlaneGeometry(cw, ch), crackMat);
+            if (thinX) { cOv.position.x = side * (sx * 0.5 + 0.016); cOv.rotation.y = Math.PI * 0.5; }
+            else { cOv.position.z = side * (sz * 0.5 + 0.016); }
+            cracked.add(cOv);
+          }
         }
       } else {
         const slatMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x62707e, roughness: 0.38, metalness: 0.78 }));
@@ -821,10 +1009,243 @@ reflectedLight.directDiffuse *= dirAO;`);
       }
 
       br.mesh = intact;
+      br.crackedMesh = cracked;
       br.brokenMesh = broken;
       extraGroup.add(intact);
+      extraGroup.add(cracked);
       extraGroup.add(broken);
       return br;
+    };
+
+    // F02: 悬吊吊灯原语（挂点严格低于天花板 >=0.02m，受击/爆炸触发阻尼单摆摆动）
+    const chandelier = (def) => {
+      if (!def) return null;
+      const x = Number(def.x) || 0;
+      const pivotY = Number(def.pivotY != null ? def.pivotY : (def.y != null ? def.y + 0.5 : 3.16));
+      const z = Number(def.z) || 0;
+      const armLen = def.armLen != null ? Math.max(0.32, Number(def.armLen)) : 0.62;
+      const chId = def.id || ('ch_' + world.chandeliers.length);
+      const grp = new THREE.Group();
+      grp.position.set(x, pivotY, z);
+
+      const rodM = trackMat(new THREE.MeshStandardMaterial({ color: 0x262d38, roughness: 0.42, metalness: 0.78 }));
+      const ringM = trackMat(new THREE.MeshStandardMaterial({ color: 0x3b4452, roughness: 0.36, metalness: 0.72 }));
+      const bulbM = trackMat(new THREE.MeshStandardMaterial({ color: 0xfff0c8, emissive: 0xffc970, emissiveIntensity: 1.24, roughness: 0.2 }));
+      const deadM = trackMat(new THREE.MeshStandardMaterial({ color: 0x161a20, roughness: 0.85 }));
+
+      const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, armLen, 6), rodM);
+      rod.position.y = -armLen * 0.5;
+      const hoop = new THREE.Mesh(new THREE.TorusGeometry(0.30, 0.022, 6, 18), ringM);
+      hoop.rotation.x = Math.PI * 0.5;
+      hoop.position.y = -armLen;
+      grp.add(rod, hoop);
+
+      const intactBulbs = new THREE.Group();
+      const brokenBulbs = new THREE.Group();
+      brokenBulbs.visible = false;
+      for (let i = 0; i < 4; i++) {
+        const ang = (i / 4) * Math.PI * 2;
+        const bx = Math.cos(ang) * 0.30, bz = Math.sin(ang) * 0.30;
+        const b1 = new THREE.Mesh(new THREE.SphereGeometry(0.052, 8, 6), bulbM);
+        b1.position.set(bx, -armLen - 0.05, bz);
+        intactBulbs.add(b1);
+        const b2 = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.018, 0.04, 6), deadM);
+        b2.position.set(bx, -armLen - 0.03, bz);
+        brokenBulbs.add(b2);
+      }
+      grp.add(intactBulbs, brokenBulbs);
+      extraGroup.add(grp);
+
+      const ch = world.addChandelier({
+        id: chId,
+        pivot: [x, pivotY, z],
+        armLen,
+        mesh: grp,
+        breakableId: chId,
+      });
+      const bobY = pivotY - armLen;
+      const br = world.addBreakable({
+        id: chId,
+        min: [x - 0.34, bobY - 0.12, z - 0.34],
+        max: [x + 0.34, bobY + 0.14, z + 0.34],
+        hp: def.hp != null ? def.hp : 25,
+        kind: 'glass',
+        visualKind: 'chandelier',
+        maxStage: 1,
+        chandelierId: chId,
+        mesh: intactBulbs,
+        brokenMesh: brokenBulbs,
+      });
+      if (ch && br) ch.breakableId = br.id;
+      return ch;
+    };
+
+    // F03: 按 E 动态旋转门原语（门框/门楣/门板严格留 >=0.02m 间隙，零共面闪烁）
+    const interactiveDoor = (def) => {
+      if (!def || typeof world.addDoor !== 'function') return null;
+      const pivot = new THREE.Group();
+      const h = Array.isArray(def.hinge) ? def.hinge : [def.hinge.x || 0, def.hinge.y || 0, def.hinge.z || 0];
+      const w = def.width != null ? Math.max(0.8, Number(def.width)) : 1.65;
+      const hh = def.height != null ? Math.max(1.8, Number(def.height)) : 2.36;
+      const th = def.thickness != null ? Number(def.thickness) : 0.10;
+      const fClr = 0.02;
+      const cd = Array.isArray(def.closedDir) ? def.closedDir : [1, 0];
+      const cLen = Math.hypot(cd[0], cd[1]) || 1;
+      const cdx = cd[0] / cLen, cdz = cd[1] / cLen;
+      const n0x = -cdz, n0z = cdx;
+
+      pivot.position.set(h[0], h[1], h[2]);
+      const leafMat = def.mat === 'metal'
+        ? trackMat(new THREE.MeshStandardMaterial({ color: 0x455568, roughness: 0.42, metalness: 0.68 }))
+        : (M.door || trackMat(new THREE.MeshStandardMaterial({ color: 0x7a502d, roughness: 0.78 })));
+      const handleMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd4b26a, roughness: 0.32, metalness: 0.82 }));
+      const trimFrameMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x262e38, roughness: 0.5, metalness: 0.65 }));
+
+      // 门板在铰链本地坐标沿 closedDir 伸展 [0.02 .. w-0.02]，高 [0.02 .. hh+0.02]
+      const leafLen = Math.max(0.4, w - 0.04);
+      const leafGeo = new THREE.BoxGeometry(
+        Math.abs(cdx) > Math.abs(cdz) ? leafLen : th,
+        hh,
+        Math.abs(cdx) > Math.abs(cdz) ? th : leafLen,
+      );
+      const leafMesh = new THREE.Mesh(leafGeo, leafMat);
+      leafMesh.position.set(cdx * (w * 0.5), fClr + hh * 0.5, cdz * (w * 0.5));
+      leafMesh.castShadow = true;
+      leafMesh.receiveShadow = true;
+      pivot.add(leafMesh);
+
+      // 双侧把手（各外偏 thickness*0.5 + 0.028m，零重叠）
+      const hDist = w * 0.84;
+      for (const side of [-1, 1]) {
+        const knob = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.045, 0.06), handleMat);
+        knob.position.set(
+          cdx * hDist + n0x * side * (th * 0.5 + 0.032),
+          fClr + 1.04,
+          cdz * hDist + n0z * side * (th * 0.5 + 0.032),
+        );
+        pivot.add(knob);
+      }
+
+      // 铰链端门框柱与顶部过梁（与门扇留 >=0.02m 清晰间距，杜绝 Z-fighting）
+      const frameGrp = new THREE.Group();
+      const postH = hh + 0.02;
+      const postW = 0.08;
+      const postMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(Math.abs(cdx) > Math.abs(cdz) ? postW : th + 0.04, postH, Math.abs(cdx) > Math.abs(cdz) ? th + 0.04 : postW),
+        trimFrameMat,
+      );
+      postMesh.position.set(h[0] - cdx * (postW * 0.5 + 0.02), h[1] + fClr + postH * 0.5, h[2] - cdz * (postW * 0.5 + 0.02));
+      const lintelW = w + postW + 0.06;
+      const lintelMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(Math.abs(cdx) > Math.abs(cdz) ? lintelW : th + 0.05, 0.10, Math.abs(cdx) > Math.abs(cdz) ? th + 0.05 : lintelW),
+        trimFrameMat,
+      );
+      lintelMesh.position.set(h[0] + cdx * (w * 0.5 - 0.02), h[1] + fClr + hh + 0.02 + 0.05, h[2] + cdz * (w * 0.5 - 0.02));
+      frameGrp.add(postMesh, lintelMesh);
+      extraGroup.add(frameGrp, pivot);
+
+      return world.addDoor(Object.assign({}, def, { mesh: pivot, floorClearance: fClr }));
+    };
+
+    // F04: 浅水区 / 沙地区地表标记原语（水面抬高 >=0.026m + polygonOffset 防共面闪烁）
+    const surfaceZone = (def) => {
+      if (!def || typeof world.addSurfaceZone !== 'function') return null;
+      const z = world.addSurfaceZone(def);
+      if (!z) return null;
+      if (z.surface === 'water' && !def.noVis) {
+        const w = Math.max(0.5, z.maxX - z.minX);
+        const d = Math.max(0.5, z.maxZ - z.minZ);
+        const waterPuddleMat = trackMat(new THREE.MeshStandardMaterial({
+          color: mapId === 'frost' ? 0x4ca6c8 : 0x2a667c,
+          roughness: 0.10,
+          metalness: 0.25,
+          transparent: true,
+          opacity: 0.62,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+        }));
+        const geo = new THREE.PlaneGeometry(w, d);
+        geo.rotateX(-Math.PI * 0.5);
+        const mesh = new THREE.Mesh(geo, waterPuddleMat);
+        mesh.position.set((z.minX + z.maxX) * 0.5, z.minY + 0.028, (z.minZ + z.maxZ) * 0.5);
+        mesh.receiveShadow = true;
+        extraGroup.add(mesh);
+      }
+      return z;
+    };
+
+    // F05: 轻量可击飞物理道具原语（decor 无碰撞易拉罐/锥桶 vs cover 同步路障/油桶）
+    const microProp = (def) => {
+      if (!def || typeof world.addMicroProp !== 'function') return null;
+      const kind = def.kind === 'cover' ? 'cover' : 'decor';
+      const propType = def.propType || (kind === 'cover' ? 'barrel' : 'can');
+      const grp = new THREE.Group();
+      if (propType === 'can') {
+        const cMat = trackMat(new THREE.MeshStandardMaterial({ color: def.color || 0xd83232, roughness: 0.35, metalness: 0.72 }));
+        const m = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.16, 10), cMat);
+        m.position.y = 0.08;
+        grp.add(m);
+      } else if (propType === 'cone') {
+        const coneMat = trackMat(new THREE.MeshStandardMaterial({ color: def.color || 0xff6b1a, roughness: 0.58 }));
+        const baseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x20242a, roughness: 0.85 }));
+        const cone = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.52, 10), coneMat);
+        cone.position.y = 0.29;
+        const base = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.05, 0.34), baseMat);
+        base.position.y = 0.025;
+        grp.add(base, cone);
+      } else if (propType === 'barricade') {
+        const barMat = trackMat(new THREE.MeshStandardMaterial({ color: def.color || 0xd89428, roughness: 0.62 }));
+        const legMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2a3038, roughness: 0.55, metalness: 0.6 }));
+        const board = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.28, 0.10), barMat);
+        board.position.y = 0.68;
+        board.castShadow = true;
+        const legL = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.82, 0.38), legMat);
+        legL.position.set(-0.36, 0.41, 0);
+        const legR = legL.clone();
+        legR.position.x = 0.36;
+        grp.add(board, legL, legR);
+      } else {
+        const dMat = trackMat(new THREE.MeshStandardMaterial({ color: def.color || 0x9e3224, roughness: 0.46, metalness: 0.55 }));
+        const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.29, 0.29, 0.90, 14), dMat);
+        drum.position.y = 0.45;
+        drum.castShadow = true; drum.receiveShadow = true;
+        grp.add(drum);
+      }
+      extraGroup.add(grp);
+      return world.addMicroProp(Object.assign({}, def, { kind, propType, mesh: grp }));
+    };
+
+    const spawnPilotBreakables = (pilotCfg) => {
+      if (!pilotCfg) return;
+      if (Array.isArray(pilotCfg.glass)) {
+        for (const gDef of pilotCfg.glass) {
+          breakable({ id: gDef.id, min: gDef.min, max: gDef.max, hp: gDef.hp, kind: gDef.kind || 'glass' });
+        }
+      }
+      if (Array.isArray(pilotCfg.wood)) {
+        for (const wDef of pilotCfg.wood) {
+          breakable({ id: wDef.id, min: wDef.min, max: wDef.max, hp: wDef.hp || 75, kind: 'wood' });
+        }
+      }
+      if (Array.isArray(pilotCfg.lamps)) {
+        for (const lDef of pilotCfg.lamps) {
+          breakable({
+            id: lDef.id,
+            min: [lDef.x - 0.22, lDef.y - 0.14, lDef.z - 0.22],
+            max: [lDef.x + 0.22, lDef.y + 0.20, lDef.z + 0.22],
+            hp: lDef.hp || 15,
+            kind: 'glass',
+            visualKind: 'lamp',
+          });
+        }
+      }
+      if (Array.isArray(pilotCfg.chandeliers)) {
+        for (const cDef of pilotCfg.chandeliers) {
+          chandelier(cDef);
+        }
+      }
     };
 
     const checkpointBeacon = (cp) => {
@@ -1485,11 +1906,13 @@ reflectedLight.directDiffuse *= dirAO;`);
       const cx = (mn[0] + mx[0]) * 0.5, cy = (mn[1] + mx[1]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
       const g = new THREE.Group();
       g.position.set(cx, cy, cz);
+      const colHex = def.color || 0x8b5cf6;
+      const edgeHex = def.edgeColor || 0xa855f7;
       const volMat = trackMat(new THREE.MeshBasicMaterial({
-        color: 0x8b5cf6, transparent: true, opacity: 0.075, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending,
+        color: colHex, transparent: true, opacity: 0.055, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending,
       }));
       const wireMat = trackMat(new THREE.LineBasicMaterial({
-        color: 0xa855f7, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false,
+        color: edgeHex, transparent: true, opacity: 0.38, blending: THREE.AdditiveBlending, depthWrite: false,
       }));
       const tmpGravBox = new THREE.BoxGeometry(sx, sy, sz);
       const gravWire = new THREE.LineSegments(new THREE.EdgesGeometry(tmpGravBox), wireMat);
@@ -1807,6 +2230,9 @@ reflectedLight.directDiffuse *= dirAO;`);
     let isIwanna = !!meta.isIwanna;
     let mvpStage = null;
     let voidY = -12;
+    let fallY = null;
+    let radarFloors = null;
+    let hasLowGravity = false;
     let skipAutoBuildings = false;
     let skipAutoFloor = false;
     let skipSkyline = false;
@@ -1817,7 +2243,7 @@ reflectedLight.directDiffuse *= dirAO;`);
         world, scene, extraGroup, meta, M, T, SP,
         solid, decor, crate, barrel, sandbags, car, container, hollowContainer,
         ramp, stairs, palm, wire, lamp, V, hold, props,
-        surfPrism, jumpPad, ladder, breakable, checkpointBeacon,
+        surfPrism, jumpPad, ladder, breakable, chandelier, interactiveDoor, surfaceZone, microProp, checkpointBeacon,
         movingPlatform, crumbleTile, hazardLaser, stageGate, speedRing, floorChevron,
         spikeTrap, trollProjectile, fakeBlock, saveCrystal, trollSign,
         crusher, pendulumSaw, conveyor, springTrap, vanishBlock, gravityZone,
@@ -1849,6 +2275,9 @@ reflectedLight.directDiffuse *= dirAO;`);
       if (res.isIwanna != null) isIwanna = !!res.isIwanna;
       if (res.mvpStage) mvpStage = res.mvpStage;
       if (res.voidY != null) voidY = res.voidY;
+      if (res.fallY != null) fallY = res.fallY;
+      if (Array.isArray(res.radarFloors)) radarFloors = res.radarFloors;
+      if (res.hasLowGravity != null) hasLowGravity = !!res.hasLowGravity;
       skipAutoBuildings = res.skipAutoBuildings !== false;
       skipAutoFloor = !!res.skipAutoFloor;
       skipSkyline = res.skipSkyline !== false;
@@ -2139,20 +2568,30 @@ reflectedLight.directDiffuse *= dirAO;`);
       lamp(-35.5, 4.55, -30); lamp(-25.5, 4.55, -30);
       props.signs.push({ tex: SP.siteB, x: -41.96, y: 2.9, z: -30, ry: Math.PI / 2, s: 2.2 });
 
-      // B 西压隧道与侧翼连道
+      // B 西压隧道与侧翼连道（跳过与可击灭灯具重叠的静态灯）
+      const pilotMars = PILOT_BREAKABLES.mars;
+      const nearMarsLamp = (lx, ly, lz) => pilotMars.lamps.some((pl) => Math.hypot(pl.x - lx, pl.y - ly, pl.z - lz) < 1.85);
       solid(-40, 4.2, -8, -28, 4.7, 18, 'mars_panel', { tint: [0.84, 0.86, 0.90] });
-      for (let z = -5; z <= 15; z += 6) lamp(-34, 3.85, z);
+      for (let z = -5; z <= 15; z += 6) if (!nearMarsLamp(-34, 3.85, z)) lamp(-34, 3.85, z);
       crate(-31.2, 5.5, 1.5, 0, [0.9, 0.9, 0.92]);
       crate(-37.5, -5.5, 1.5, 0, [0.9, 0.9, 0.92]);
       barrel(-38.8, 16, 0, [0.88, 0.42, 0.12]);
       solid(-26, 3.9, -2.0, -12, 4.4, 6.0, 'mars_panel', { tint: [0.86, 0.88, 0.92] });
-      lamp(-19, 3.55, 2);
+      if (!nearMarsLamp(-19, 3.55, 2)) lamp(-19, 3.55, 2);
 
       // 中路气闸大道（中轴 x ∈ [-5.4, 5.4] 保持通透，兼作靶场 2.0 射击长廊）
       solid(-10.0, 4.8, -6, 10.0, 5.4, -2, 'mars_panel', { tint: [0.92, 0.94, 0.98] });
-      lamp(-4, 4.5, -4); lamp(4, 4.5, -4);
+      if (!nearMarsLamp(-4, 4.5, -4)) lamp(-4, 4.5, -4);
+      if (!nearMarsLamp(4, 4.5, -4)) lamp(4, 4.5, -4);
       solid(-10.0, 4.8, 10, 10.0, 5.4, 13, 'mars_panel', { tint: [0.92, 0.94, 0.98] });
-      lamp(0, 4.5, 11.5);
+      if (!nearMarsLamp(0, 4.5, 11.5)) lamp(0, 4.5, 11.5);
+      spawnPilotBreakables(pilotMars);
+      // F03 动态气闸门 + F05 轻型物理道具（火星前哨）
+      interactiveDoor({ id: 'mars_door_b_airlock', hinge: [-16.0, 0, -37.6], closedDir: [0, 1], width: 1.65, height: 2.36, mat: 'metal' });
+      interactiveDoor({ id: 'mars_door_a_comms', hinge: [16.0, 0, -37.6], closedDir: [0, 1], width: 1.65, height: 2.36, mat: 'metal' });
+      microProp({ id: 'mars_can_1', kind: 'decor', propType: 'can', pos: [5.5, 0, 18.0], color: 0xe64828 });
+      microProp({ id: 'mars_cone_1', kind: 'decor', propType: 'cone', pos: [-6.5, 0, 19.5] });
+      microProp({ id: 'mars_drum_1', kind: 'cover', propType: 'barrel', pos: [7.8, 0, 10.0], color: 0xd85a24 });
       container(-9.4, -13, -6.8, -7, 2.2, [0.86, 0.42, 0.18]);
       crate(7.6, 2.5, 1.5, 0, [0.92, 0.92, 0.94]);
       crate(7.6, -15, 1.5, 0, [0.92, 0.92, 0.94]);
@@ -2267,8 +2706,13 @@ reflectedLight.directDiffuse *= dirAO;`);
       };
 
       // ---- 中央室内低温核心厅（全顶棚 + 发光低温核心柱 + 东侧通透靶场走廊 x ∈ [1, 8]） ----
+      const pilotFrost = PILOT_BREAKABLES.frost;
+      const nearFrostLamp = (lx, ly, lz) => pilotFrost.lamps.some((pl) => Math.hypot(pl.x - lx, pl.y - ly, pl.z - lz) < 1.85);
       solid(-12.0, 4.2, -16.0, 12.0, 4.6, 10.0, 'metal', { tint: [0.74, 0.82, 0.90] });
-      for (const lz of [-12, -3, 6]) { lamp(-5.0, 3.82, lz); lamp(5.0, 3.82, lz); }
+      for (const lz of [-12, -3, 6]) {
+        if (!nearFrostLamp(-5.0, 3.82, lz)) lamp(-5.0, 3.82, lz);
+        if (!nearFrostLamp(5.0, 3.82, lz)) lamp(5.0, 3.82, lz);
+      }
       // 低温反应核心柱（偏西放置，保证东侧通道供快速对枪与靶场长廊）
       solid(-5.5, 0, -4.5, -2.5, 0.85, -1.5, 'concrete', { tint: [0.86, 0.92, 0.98] });
       solid(-4.9, 0.85, -3.9, -3.1, 4.2, -2.1, 'ice', { tint: [0.76, 0.92, 1.0] });
@@ -2308,7 +2752,10 @@ reflectedLight.directDiffuse *= dirAO;`);
 
       // ---- 西侧全封闭 B 科研机库 & 实验长廊（顶棚严密衔接墙体，零重叠接缝） ----
       solid(-40.0, 4.2, -38.0, -18.0, 4.6, -10.0, 'metal', { tint: [0.74, 0.82, 0.90] });
-      for (let z = -34; z <= -14; z += 7) { lamp(-34.0, 3.82, z); lamp(-24.0, 3.82, z); }
+      for (let z = -34; z <= -14; z += 7) {
+        if (!nearFrostLamp(-34.0, 3.82, z)) lamp(-34.0, 3.82, z);
+        if (!nearFrostLamp(-24.0, 3.82, z)) lamp(-24.0, 3.82, z);
+      }
       container(-37.0, -35.0, -32.5, -28.0, 2.3, [0.82, 0.36, 0.18]);
       crate(-24.8, -34.0, 1.55, 0, [0.85, 0.92, 0.98]);
       crate(-29.5, -21.0, 1.55, 0, [0.85, 0.92, 0.98]); crate(-29.5, -21.0, 1.15, 1.55, [0.85, 0.92, 0.98]);
@@ -2317,11 +2764,20 @@ reflectedLight.directDiffuse *= dirAO;`);
       props.signs.push({ tex: SP.siteB, x: -39.96, y: 2.7, z: -28.0, ry: Math.PI / 2, s: 2.2 });
       // 西实验长廊 + 下层检修连道顶棚
       solid(-38.0, 3.8, -10.0, -28.0, 4.2, 18.0, 'metal', { tint: [0.76, 0.84, 0.92] });
-      for (let z = -6; z <= 15; z += 7) lamp(-33.0, 3.42, z);
+      for (let z = -6; z <= 15; z += 7) if (!nearFrostLamp(-33.0, 3.42, z)) lamp(-33.0, 3.42, z);
       crate(-30.5, 10.5, 1.45, 0, [0.84, 0.90, 0.98]);
       crate(-36.2, -3.5, 1.45, 0, [0.84, 0.90, 0.98]);
       solid(-28.0, 3.8, 0.0, -12.0, 4.2, 8.0, 'metal', { tint: [0.76, 0.84, 0.92] });
-      lamp(-20.0, 3.42, 4.0);
+      if (!nearFrostLamp(-20.0, 3.42, 4.0)) lamp(-20.0, 3.42, 4.0);
+      spawnPilotBreakables(pilotFrost);
+      // F03 动态气闸门 + F04 融冰浅水池 + F05 轻型物理道具（极地科研站）
+      interactiveDoor({ id: 'frost_door_core_n', hinge: [0.2, 0, -16.0], closedDir: [1, 0], width: 1.65, height: 2.36, mat: 'metal' });
+      interactiveDoor({ id: 'frost_door_b_hangar', hinge: [-18.0, 0, -34.0], closedDir: [0, 1], width: 1.65, height: 2.36, mat: 'metal' });
+      surfaceZone({ id: 'frost_melt_pool', surface: 'water', min: [22.0, 0, -1.0], max: [27.0, 0.06, 4.0], waterLevel: 0.04 });
+      microProp({ id: 'frost_can_1', kind: 'decor', propType: 'can', pos: [6.5, 0, -6.0], color: 0x38bdf8 });
+      microProp({ id: 'frost_cone_1', kind: 'decor', propType: 'cone', pos: [14.5, 0, -1.5] });
+      microProp({ id: 'frost_barricade_1', kind: 'cover', propType: 'barricade', pos: [6.2, 0, 12.0] });
+      microProp({ id: 'frost_drum_1', kind: 'cover', propType: 'barrel', pos: [-16.0, 0, 4.0], color: 0x2563eb });
 
       // ---- CT & T 出生点载具与雪地掩体 + 严密锚墙架空缆线 ----
       car(-4.5, -39.0, true, [0.86, 0.92, 0.98]);
@@ -2450,9 +2906,14 @@ reflectedLight.directDiffuse *= dirAO;`);
       props.signs.push({ tex: SP.siteA, x: 43.96, y: 2.6, z: -18.0, ry: -Math.PI / 2, s: 1.6 });
 
       // ---- 西侧 L 型海关栈桥 & B 一号装卸仓（屋顶与门楣严密对接，零共面重叠） ----
+      const pilotHarbor = PILOT_BREAKABLES.harbor;
+      const nearHarborLamp = (lx, ly, lz) => pilotHarbor.lamps.some((pl) => Math.hypot(pl.x - lx, pl.y - ly, pl.z - lz) < 1.85);
       solid(-42.0, 4.2, -40.0, -16.0, 4.6, -20.0, 'concrete', { tint: [0.72, 0.70, 0.68] });
       solid(-42.0, 3.8, -20.5, -26.0, 4.2, -20.0, 'darkmetal', { tint: [0.58, 0.60, 0.64] });
-      for (let z = -36; z <= -24; z += 6) { lamp(-34.0, 3.82, z); lamp(-24.0, 3.82, z); }
+      for (let z = -36; z <= -24; z += 6) {
+        if (!nearHarborLamp(-34.0, 3.82, z)) lamp(-34.0, 3.82, z);
+        if (!nearHarborLamp(-24.0, 3.82, z)) lamp(-24.0, 3.82, z);
+      }
       container(-39.0, -37.0, -33.0, -34.4, 2.4, [0.68, 0.22, 0.18]);
       crate(-27.8, -31.5); crate(-27.8, -31.5, 1.2, 1.63);
       crate(-34.8, -24.5); crate(-22.5, -24.5);
@@ -2465,11 +2926,22 @@ reflectedLight.directDiffuse *= dirAO;`);
       barrel(-36.5, 22.0, 0, [0.74, 0.52, 0.16]);
       // 海关视窗切口（顶梁 + 半高柜台窗口 + 旁侧通道）
       solid(-26.0, 3.2, -12.0, -12.0, 4.4, -8.0, 'concrete', { tint: [0.78, 0.76, 0.74] });
-      lamp(-19.0, 2.82, -10.0);
+      if (!nearHarborLamp(-19.0, 2.82, -10.0)) lamp(-19.0, 2.82, -10.0);
       solid(-19.6, 0, -12.0, -18.8, 1.0, -9.6, 'concrete', { tint: [0.76, 0.72, 0.68] });
       // 叉车通道顶棚与吸顶灯
       solid(-26.0, 4.0, 4.0, -12.0, 4.4, 12.0, 'concrete', { tint: [0.74, 0.72, 0.70] });
-      lamp(-19.0, 3.62, 8.0);
+      if (!nearHarborLamp(-19.0, 3.62, 8.0)) lamp(-19.0, 3.62, 8.0);
+      spawnPilotBreakables(pilotHarbor);
+      // F03 动态港务门 + F04 码头浅水区（与混凝土硬地严格区分）+ F05 物理易拉罐/路障/油桶
+      interactiveDoor({ id: 'harbor_door_b_customs', hinge: [-16.0, 0, -36.8], closedDir: [0, 1], width: 1.65, height: 2.36, mat: 'metal' });
+      interactiveDoor({ id: 'harbor_door_forklift', hinge: [-12.0, 0, 6.2], closedDir: [0, 1], width: 1.65, height: 2.36, mat: 'wood' });
+      surfaceZone({ id: 'harbor_water_mid', surface: 'water', min: [-8.0, 0, 14.0], max: [-1.0, 0.06, 21.0], waterLevel: 0.04 });
+      surfaceZone({ id: 'harbor_water_east', surface: 'water', min: [31.0, 0, -2.0], max: [36.5, 0.06, 5.0], waterLevel: 0.04 });
+      microProp({ id: 'harbor_can_1', kind: 'decor', propType: 'can', pos: [4.2, 0, 14.5], color: 0xe63946 });
+      microProp({ id: 'harbor_can_2', kind: 'decor', propType: 'can', pos: [4.5, 0, 14.8], color: 0x2a9d8f });
+      microProp({ id: 'harbor_cone_1', kind: 'decor', propType: 'cone', pos: [10.0, 0, -14.0] });
+      microProp({ id: 'harbor_barricade_1', kind: 'cover', propType: 'barricade', pos: [34.0, 0, 19.0] });
+      microProp({ id: 'harbor_drum_1', kind: 'cover', propType: 'barrel', pos: [-5.5, 0, -1.0], color: 0xb91c1c });
 
       // ---- S 型错位中路货柜场（南偏西/北偏东 + 交错集装箱掩体，中东通道 x ∈ [2, 11.5] 留作靶场长廊） ----
       container(-3.5, 6.0, 13.5, 9.2, 2.7, [0.16, 0.44, 0.48]);
@@ -2581,7 +3053,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       crate(40.3, 9.8); crate(31.3, -15.7);
       barrel(41.4, 3.0); barrel(41.4, 2.15, 0, [0.6, 0.45, 0.15]);
       solid(34, 3.2, 14, 40, 4.8, 20, 'sandstone', { tint: [0.95, 0.9, 0.82] });
-      solid(34, 0, 16.93, 36.6, 2.6, 17.07, 'door', { phys: 'wood' });
+      // A 大门左侧升级为 F02 渐进破损木门 (dust_wood_along_left)，右侧配置 F03 动态门 (dust_door_along)
       crate(22.8, 24.8); crate(24.45, 24.8); crate(23.6, 24.8, 1.2, 1.63);
       solid(28, 0, 21, 28.4, 1.1, 25, 'sandstone', { tint: [0.92, 0.86, 0.78] });
       car(36, 26.5, true, [0.72, 0.18, 0.14]);
@@ -2592,7 +3064,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       crate(-2.2, 9.4);
       barrel(3.3, -6.0); barrel(3.3, -5.15, 0, [0.25, 0.4, 0.22]);
       solid(-2, 3.0, -24, 2, 4.6, -20, 'sandstone', { tint: [0.95, 0.9, 0.82] });
-      solid(-2, 0, -22.07, -0.25, 2.5, -21.93, 'door', { phys: 'wood' });
+      // 中门左侧升级为 F02 渐进破损木门 (dust_wood_mid_left)，右侧配置 F03 动态旋转门 (dust_door_mid)
       crate(5.8, 22.8); sandbags(-7.5, 26.2, -4.5, 26.8);
       // CT
       sandbags(2.5, -27.3, 5.5, -26.7);
@@ -2612,11 +3084,14 @@ reflectedLight.directDiffuse *= dirAO;`);
       solid(-18.07, 0, -40, -17.93, 2.6, -37.4, 'door', { phys: 'wood' });
       props.signs.push({ tex: SP.siteB, x: -41.98, y: 2.8, z: -30, ry: Math.PI / 2, s: 2.2 });
       props.signs.push({ tex: SP.siteB, x: -30.02, y: 2.0, z: -14.5, ry: -Math.PI / 2, s: 1.3 });
+      // G10 试点地图（dust）：跳过与可击灭灯具重叠的静态灯具，改由 breakable(visualKind:'lamp') 创建
+      const pilotDust = PILOT_BREAKABLES.dust;
+      const nearPilotLamp = (lx, ly, lz) => pilotDust.lamps.some((pl) => Math.hypot(pl.x - lx, pl.y - ly, pl.z - lz) < 1.85);
       // B 洞 / 下水道
       solid(-36, 3.2, -12, -30, 3.6, 26, 'beam', { tint: [1, 1, 1] });
-      for (let z = -11; z < 26; z += 3.6) { decor(-36, 2.95, z, -30, 3.2, z + 0.24, 'beam', { tint: [0.85, 0.85, 0.85] }); if (z + 1.8 < 25.5) lamp(-33, 2.75, z + 1.8); }
+      for (let z = -11; z < 26; z += 3.6) { decor(-36, 2.95, z, -30, 3.2, z + 0.24, 'beam', { tint: [0.85, 0.85, 0.85] }); if (z + 1.8 < 25.5 && !nearPilotLamp(-33, 2.75, z + 1.8)) lamp(-33, 2.75, z + 1.8); }
       solid(-30, 3.2, 4, -9, 3.6, 8, 'beam', { tint: [1, 1, 1] });
-      for (let x = -29; x < -9; x += 3.6) { decor(x, 2.95, 4, x + 0.24, 3.2, 8, 'beam', { tint: [0.85, 0.85, 0.85] }); if (x + 1.8 < -9.5) lamp(x + 1.8, 2.75, 6); }
+      for (let x = -29; x < -9; x += 3.6) { decor(x, 2.95, 4, x + 0.24, 3.2, 8, 'beam', { tint: [0.85, 0.85, 0.85] }); if (x + 1.8 < -9.5 && !nearPilotLamp(x + 1.8, 2.75, 6)) lamp(x + 1.8, 2.75, 6); }
       solid(-36, 3.4, 29.5, -25, 3.8, 38, 'beam', { tint: [1, 1, 1] });
       crate(-34.8, 2.8); crate(-21.2, 35.8); barrel(-35.4, 31.4); barrel(-34.6, 31.4, 0, [0.6, 0.45, 0.15]);
       // T 出生点
@@ -2633,7 +3108,19 @@ reflectedLight.directDiffuse *= dirAO;`);
       wire(V(14, 4.4, 26), V(14, 4.4, 32), 0.5);
       wire(V(-18, 4.4, 33), V(-6, 4.4, 28), 0.75);
       wire(V(-12, 4.5, -44), V(12, 4.5, -44), 1.1);
-      lamp(0, 2.58, -21.5); lamp(37, 2.78, 17);
+      spawnPilotBreakables(pilotDust);
+      // F03 动态门（中门右扇、A 大门右扇、B 门右扇，门缝/门楣 >=0.02m）
+      interactiveDoor({ id: 'dust_door_mid', hinge: [1.92, 0, -22.0], closedDir: [-1, 0], width: 1.48, height: 2.36, mat: 'wood' });
+      interactiveDoor({ id: 'dust_door_along', hinge: [36.68, 0, 17.0], closedDir: [1, 0], width: 1.65, height: 2.36, mat: 'wood' });
+      interactiveDoor({ id: 'dust_door_b', hinge: [-18.0, 0, -37.28], closedDir: [0, 1], width: 1.62, height: 2.36, mat: 'wood' });
+      // F04 炽沙沙地区域 + F05 轻量物理道具（易拉罐/路障/可击飞油桶）
+      surfaceZone({ id: 'dust_sand_mid', surface: 'sand', min: [-4.0, 0, -18.0], max: [4.0, 0.05, 18.0], noVis: true });
+      surfaceZone({ id: 'dust_sand_along', surface: 'sand', min: [30.0, 0, -18.0], max: [42.0, 0.05, 12.0], noVis: true });
+      microProp({ id: 'dust_can_1', kind: 'decor', propType: 'can', pos: [1.5, 0, 15.0], color: 0xe11d48 });
+      microProp({ id: 'dust_can_2', kind: 'decor', propType: 'can', pos: [1.8, 0, 15.3], color: 0x0284c7 });
+      microProp({ id: 'dust_cone_1', kind: 'decor', propType: 'cone', pos: [31.0, 0, 11.5] });
+      microProp({ id: 'dust_barricade_1', kind: 'cover', propType: 'barricade', pos: [35.0, 0, -10.5] });
+      microProp({ id: 'dust_drum_1', kind: 'cover', propType: 'barrel', pos: [-2.4, 0, -8.5], color: 0x991b1b });
 
       for (let x = -13; x <= 11; x += 3) for (let z = 33; z <= 42; z += 3) spawns.T.push(V(x, 0, z));
       for (let x = -10; x <= 10; x += 2.5) for (let z = -42.5; z <= -34; z += 2.6) spawns.CT.push(V(x, 0, z));
@@ -3334,8 +3821,15 @@ reflectedLight.directDiffuse *= dirAO;`);
       }
       if (world.breakables && world.breakables.length) {
         for (const br of world.breakables) {
-          g.fillStyle = br.kind === 'glass' ? 'rgba(120,225,255,0.65)' : 'rgba(255,170,70,0.65)';
+          g.fillStyle = br.kind === 'glass' ? 'rgba(120,225,255,0.65)' : br.kind === 'wood' ? 'rgba(210,145,80,0.72)' : 'rgba(255,170,70,0.65)';
           g.fillRect((br.minX - O) * RS, (br.minZ - O) * RS, Math.max(3, (br.maxX - br.minX) * RS), Math.max(3, (br.maxZ - br.minZ) * RS));
+        }
+      }
+      if (world.doors && world.doors.length) {
+        g.fillStyle = 'rgba(245,195,88,0.85)';
+        for (const dr of world.doors) {
+          if (!dr.box) continue;
+          g.fillRect((dr.box.minX - O) * RS, (dr.box.minZ - O) * RS, Math.max(3, (dr.box.maxX - dr.box.minX) * RS), Math.max(3, (dr.box.maxZ - dr.box.minZ) * RS));
         }
       }
       if (world.jumpPads && world.jumpPads.length) {
@@ -3374,7 +3868,16 @@ reflectedLight.directDiffuse *= dirAO;`);
           g.stroke();
         }
       }
-      for (const [k, fill, stroke] of [['A', 'rgba(255,95,70,0.22)', 'rgba(255,115,85,0.58)'], ['B', 'rgba(255,185,65,0.20)', 'rgba(255,200,85,0.55)']]) {
+      if (world.gravityZones && world.gravityZones.length) {
+        g.fillStyle = 'rgba(139,92,246,0.22)';
+        g.strokeStyle = 'rgba(168,85,247,0.72)';
+        g.lineWidth = 1.5;
+        for (const gz of world.gravityZones) {
+          g.fillRect((gz.minX - O) * RS, (gz.minZ - O) * RS, (gz.maxX - gz.minX) * RS, (gz.maxZ - gz.minZ) * RS);
+          g.strokeRect((gz.minX - O) * RS, (gz.minZ - O) * RS, (gz.maxX - gz.minX) * RS, (gz.maxZ - gz.minZ) * RS);
+        }
+      }
+      for (const [k, fill, stroke] of [['A', 'rgba(255,95,70,0.22)', 'rgba(255,115,85,0.58)'], ['B', 'rgba(255,185,65,0.20)', 'rgba(255,200,85,0.55)'], ['C', 'rgba(56,189,248,0.20)', 'rgba(56,189,248,0.58)']]) {
         const s = sites[k];
         if (!s) continue;
         const rx = (s.min[0] - O) * RS, rz = (s.min[1] - O) * RS;
@@ -3437,6 +3940,15 @@ reflectedLight.directDiffuse *= dirAO;`);
       };
     }
 
+    const resolvedFallY = fallY != null ? fallY : voidY;
+    const resolvedHasLowG = hasLowGravity || (world.gravityZones && world.gravityZones.length > 0);
+    const v9Meta = (typeof MapsV9 !== 'undefined' && typeof MapsV9.getMapMeta === 'function')
+      ? MapsV9.getMapMeta(meta.id)
+      : null;
+    const resolvedRadarFloors = radarFloors || (v9Meta && v9Meta.radarFloors) || [
+      { id: '1F', label: '1F 主层', minY: -2, maxY: 3.2, y: 0 },
+    ];
+
     return {
       id: meta.id,
       name: meta.name,
@@ -3456,6 +3968,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       isIwanna,
       radar: RC,
       radarScale: RS,
+      radarFloors: resolvedRadarFloors,
       origin: O,
       size: 96,
       minimap: { origin: O, size: 96, minX: O, maxX: O + 96, minZ: O, maxZ: O + 96 },
@@ -3476,6 +3989,10 @@ reflectedLight.directDiffuse *= dirAO;`);
       parkourCheckpoints,
       mvpStage,
       voidY,
+      fallY: resolvedFallY,
+      hasLowGravity: resolvedHasLowG,
+      preview: v9Meta ? v9Meta.preview : null,
+      backdrop: v9Meta ? v9Meta.backdrop : null,
       skyline,
       verts: totalV,
       inSite(p) {
@@ -3537,5 +4054,5 @@ reflectedLight.directDiffuse *= dirAO;`);
     }
   }
 
-  return { MAPS, MAP_BY_ID, registerMap, build, dispose, injectAO, updateWater, update: updateWater };
+  return { MAPS, MAP_BY_ID, PILOT_BREAKABLES, registerMap, build, dispose, injectAO, updateWater, update: updateWater };
 })();

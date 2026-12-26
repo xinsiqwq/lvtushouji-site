@@ -9,8 +9,100 @@ const Sound = (() => {
   let voices = 0;
   let windNode = null, windGain = null;
   let ambKind = 'dust', activeAmbKind = null, ambStarted = false;
-  const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16, rain: 0.16, lab: 0.15, space: 0.14, arena: 0.15 };
+  let weatherAudioPreset = null, thunderTimer = null;
+  const AMB_GAIN = {
+    dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16, rain: 0.16, lab: 0.15, space: 0.14, arena: 0.15,
+    noon: 0.12, sunset: 0.14, rainstorm: 0.20, night: 0.13, morning_fog: 0.13, sandstorm: 0.21,
+  };
+  function stopThunderTimer() {
+    if (thunderTimer) { clearTimeout(thunderTimer); thunderTimer = null; }
+  }
   let tinnitusOsc = null, tinnitusGain = null, tinnitusTimer = null;
+  let tinnitusActive = false;
+  let ambDuckTimer = null, ambDuckActive = false;
+  // G06 低血量心跳音频生命周期节点追踪与战斗上下文门控
+  let heartSrc = null, heartGain = null;
+  let combatCtx = { alive: true, defusing: false, killcam: false, matchEnded: false, paused: false };
+  // C04 原创程序化 MVP 音乐盒状态（去重/防重叠/支持跳过与静音）
+  let mvpMusicSrc = null, mvpMusicGain = null, mvpMusicKit = null, mvpMusicPreview = false;
+  const mvpPlayedMatchIds = new Set();
+  const MVP_MUSIC_KITS = Object.freeze([
+    Object.freeze({ id: 'default_sandstorm', name: '沙暴凯旋', en: 'Sandstorm Anthem', desc: '原创沙漠战术鼓点与胜利号角', accent: '#f59e0b' }),
+    Object.freeze({ id: 'synth_overdrive',   name: '霓虹超频', en: 'Synth Overdrive',  desc: '原创合成波脉冲与霓虹琶音',   accent: '#ec4899' }),
+    Object.freeze({ id: 'desert_brass',      name: '炽沙号角', en: 'Desert Brass',     desc: '原创荒漠铜管齐鸣与定音鼓',   accent: '#f97316' }),
+    Object.freeze({ id: 'cyber_pulse',       name: '量子脉冲', en: 'Cyber Pulse',      desc: '原创赛博电音节拍与晶铃旋律', accent: '#38bdf8' }),
+    Object.freeze({ id: 'orchestral_valor',  name: '荣耀战歌', en: 'Orchestral Valor', desc: '原创史诗管弦和弦与金钟终章', accent: '#a855f7' }),
+    Object.freeze({ id: 'silent_kit',        name: '静默无声', en: 'Silent Kit',       desc: '不播放 MVP 音乐（保持安静）', accent: '#64748b' }),
+  ]);
+  const MVP_MUSIC_KIT_MAP = Object.freeze(Object.fromEntries(MVP_MUSIC_KITS.map((k) => [k.id, k])));
+
+  function stopMvpMusicNow() {
+    const src = mvpMusicSrc, g = mvpMusicGain;
+    mvpMusicSrc = null; mvpMusicGain = null; mvpMusicKit = null; mvpMusicPreview = false;
+    if (!src && !g) return false;
+    try {
+      if (g && ctx && ctx.state === 'running') {
+        const t = ctx.currentTime;
+        const cur = clamp(g.gain.value || 0, 0, 2);
+        if (g.gain.cancelAndHoldAtTime) g.gain.cancelAndHoldAtTime(t);
+        else { g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(cur, t); }
+        g.gain.linearRampToValueAtTime(0.0001, t + 0.045);
+        if (src) {
+          src.onended = () => {
+            try { src.disconnect(); } catch (_) { /* noop */ }
+            try { g.disconnect(); } catch (_) { /* noop */ }
+          };
+          src.stop(t + 0.055);
+          return true;
+        }
+      } else if (src) {
+        src.onended = null;
+        src.stop();
+      }
+    } catch (_) { /* noop */ }
+    try { if (src) src.disconnect(); } catch (_) { /* noop */ }
+    try { if (g) g.disconnect(); } catch (_) { /* noop */ }
+    return true;
+  }
+  function stopHeartbeatNow() {
+    const hs = heartSrc, hg = heartGain;
+    heartSrc = null; heartGain = null;
+    if (!hs && !hg) return;
+    try {
+      if (hs) { hs.onended = null; hs.stop(); hs.disconnect(); }
+    } catch (_) { /* noop */ }
+    try { if (hg) hg.disconnect(); } catch (_) { /* noop */ }
+  }
+  function isTinnitusEnabled(d) {
+    const src = d || (typeof Settings !== 'undefined' && Settings.data) || {};
+    if (src.muted) return false;
+    if (src.tinnitus === false) return false;
+    if (src.tinnitusOff === true) return false;
+    return true;
+  }
+  function restoreAmbDuckNow() {
+    if (ambDuckTimer) { clearTimeout(ambDuckTimer); ambDuckTimer = null; }
+    ambDuckActive = false;
+    if (!ctx || !ambBus) return;
+    const vols = readVols(typeof Settings !== 'undefined' ? Settings.data : null);
+    const t = ctx.currentTime;
+    try {
+      if (ambBus.gain.cancelAndHoldAtTime) ambBus.gain.cancelAndHoldAtTime(t);
+      else { ambBus.gain.cancelScheduledValues(t); ambBus.gain.setValueAtTime(clamp(ambBus.gain.value || vols.amb, 0, 1.5), t); }
+      ambBus.gain.linearRampToValueAtTime(vols.amb, t + 0.04);
+    } catch (_) { /* noop */ }
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopHeartbeatNow();
+        stopTinnitusNow();
+        restoreAmbDuckNow();
+        stopMvpMusicNow();
+        stopThunderTimer();
+      }
+    });
+  }
   let muffle = null;       // 闪光/爆炸后的低通
   let muffleEndT = 0;      // 当前闷响预期恢复时间，防止弱次级闪光提前打断强闪光闷响
   const listenerPos = { x: 0, y: 0, z: 0 };
@@ -20,10 +112,19 @@ const Sound = (() => {
   // 高频并发战斗音效的最小触发间隔（秒），防止霰弹 8 弹丸/密集弹壳同帧相干叠加爆音
   const SOUND_COOLDOWN = {
     shell_clink: 0.055,
+    shell_clink_metal: 0.045,
+    shell_clink_hard: 0.045,
+    shell_clink_wood: 0.050,
+    shell_clink_sand: 0.060,
     bounce: 0.045,
     ricochet: 0.055,
-    whiz: 0.045,
+    whiz: 0.080,
     fire_crackle: 0.18,
+    imp_water: 0.045,
+    water_wade: 0.14,
+    sand_slide: 0.14,
+    door_open: 0.10,
+    door_close: 0.10,
   };
   function cooldownFor(name) {
     if (SOUND_COOLDOWN[name] != null) return SOUND_COOLDOWN[name];
@@ -31,7 +132,7 @@ const Sound = (() => {
     return 0;
   }
   function isLowPriority3D(name) {
-    return name === 'shell_clink' || name === 'bounce' || name === 'ricochet' || name === 'whiz'
+    return name === 'shell_clink' || name.startsWith('shell_clink_') || name === 'bounce' || name === 'ricochet' || name === 'whiz'
       || name.startsWith('imp_') || name.startsWith('step_');
   }
 
@@ -69,6 +170,7 @@ const Sound = (() => {
 
   function stopTinnitusNow() {
     if (tinnitusTimer) { clearTimeout(tinnitusTimer); tinnitusTimer = null; }
+    tinnitusActive = false;
     const osc = tinnitusOsc, gain = tinnitusGain;
     tinnitusOsc = null; tinnitusGain = null;
     if (!osc && !gain) return;
@@ -204,6 +306,12 @@ const Sound = (() => {
     barrett: { dur: 2.65, crack: 1.22, crackHP: 1350, body: 1.38, bodyLP: 1550, bodyDecay: 0.135, mid: 0.78, midF: 290, midDecay: 0.24, thump: 1.65, f0: 92, f1: 24, thumpDecay: 0.22, tail: 0.45, tailLP: 480, tailDecay: 0.98, echo: 0.38, echoDelay: 0.18 },
     elite: { dur: 0.88, crack: 0.94, crackHP: 3450, body: 0.82, bodyLP: 3700, bodyDecay: 0.028, mid: 0.40, midF: 1120, midDecay: 0.058, thump: 0.54, f0: 205, f1: 66, thumpDecay: 0.048, tail: 0.15, tailLP: 980, tailDecay: 0.24, echo: 0.12, echoDelay: 0.088 },
     revolver: { dur: 1.62, crack: 1.08, crackHP: 1850, body: 1.12, bodyLP: 2150, bodyDecay: 0.072, mid: 0.62, midF: 470, midDecay: 0.135, thump: 1.24, f0: 122, f1: 38, thumpDecay: 0.125, tail: 0.30, tailLP: 660, tailDecay: 0.56, echo: 0.25, echoDelay: 0.135 },
+    // Batch 5 W01–W08 独立程序化枪声参数
+    mk14_dmr: { dur: 1.48, crack: 1.04, crackHP: 2450, body: 1.02, bodyLP: 2700, bodyDecay: 0.058, mid: 0.56, midF: 680, midDecay: 0.115, thump: 1.02, f0: 145, f1: 46, thumpDecay: 0.095, tail: 0.26, tailLP: 820, tailDecay: 0.42, echo: 0.21, echoDelay: 0.115 },
+    db_shotgun: { dur: 1.72, crack: 1.02, crackHP: 1500, body: 1.28, bodyLP: 1720, bodyDecay: 0.092, mid: 0.72, midF: 340, midDecay: 0.16, thump: 1.48, f0: 102, f1: 28, thumpDecay: 0.15, tail: 0.34, tailLP: 540, tailDecay: 0.58, echo: 0.28, echoDelay: 0.14 },
+    db_shotgun_double: { dur: 2.05, crack: 1.18, crackHP: 1250, body: 1.52, bodyLP: 1500, bodyDecay: 0.122, mid: 0.86, midF: 280, midDecay: 0.21, thump: 1.82, f0: 88, f1: 22, thumpDecay: 0.19, tail: 0.42, tailLP: 480, tailDecay: 0.72, echo: 0.35, echoDelay: 0.15 },
+    lever_rifle: { dur: 1.55, crack: 1.06, crackHP: 2050, body: 1.08, bodyLP: 2280, bodyDecay: 0.068, mid: 0.58, midF: 560, midDecay: 0.125, thump: 1.18, f0: 130, f1: 40, thumpDecay: 0.115, tail: 0.28, tailLP: 720, tailDecay: 0.48, echo: 0.22, echoDelay: 0.125 },
+    riot_pistol: { dur: 0.92, crack: 0.92, crackHP: 3300, body: 0.84, bodyLP: 3500, bodyDecay: 0.032, mid: 0.40, midF: 1040, midDecay: 0.065, thump: 0.60, f0: 198, f1: 66, thumpDecay: 0.055, tail: 0.15, tailLP: 940, tailDecay: 0.26, echo: 0.13, echoDelay: 0.088 },
   };
   function genShot(p) {
     const out = new Float32Array(len(p.dur));
@@ -236,6 +344,98 @@ const Sound = (() => {
     for (const k in SHOT) reg('shot_' + k, 3, () => genShot(SHOT[k]));
     reg('shot_usp', 3, () => genSuppressed(false));
     reg('shot_m4a1s', 3, () => genSuppressed(true));
+    // W04 MP5-SD 一体消音微冲（更低闷闷噗声 + 干脆滚柱闭锁机械声）
+    reg('shot_mp5sd', 3, () => {
+      const o = new Float32Array(len(0.42));
+      mix(o, filt(filt(white(len(0.12)), 'bp', 440, 1.0), 'lp', 1350), 0, 2.2, env(0.0005, 0.020));
+      mix(o, tone(0.09, 155, 58, 0.022), 0, 0.65, env(0.0008, 0.024));
+      mix(o, click(3600, 3.8, 0.0032), 0.002, 0.52);
+      mix(o, click(2750, 4.2, 0.0045), 0.026, 0.38);
+      mix(o, filt(white(len(0.28)), 'lp', 420), 0.008, 0.28, env(0.008, 0.09));
+      return norm(o, 0.74);
+    });
+    // W03 杠杆步枪金属下压/上提杠杆循环音效
+    reg('lever_cycle', 2, () => {
+      const o = new Float32Array(len(0.44));
+      mix(o, click(2500, 3.6, 0.0045), 0.0, 0.95);
+      mix(o, filt(white(len(0.11)), 'bp', 1750, 1.5), 0.02, 0.55, env(0.005, 0.036));
+      mix(o, click(1950, 3.4, 0.005), 0.16, 1.05);
+      mix(o, ring(0.14, [[2150, 0.36, 0.032], [3280, 0.24, 0.022]]), 0.16, 0.9);
+      mix(o, click(2850, 4.2, 0.0048), 0.29, 1.25);
+      mix(o, tone(0.08, 220, 125, 0.02), 0.29, 0.45, env(0.001, 0.022));
+      return norm(o, 0.88);
+    });
+    // W05 战术防暴盾正面防弹格挡铿锵声 & 举/收盾切换声
+    reg('shield_block', 3, () => {
+      const o = new Float32Array(len(0.36));
+      mix(o, click(3200 + rand(-350, 350), 2.8, 0.005), 0, 1.35);
+      const f0 = 920 + rand(-80, 80);
+      mix(o, ring(0.32, [[f0, 0.85, 0.085], [f0 * 1.72, 0.62, 0.065], [f0 * 2.84, 0.42, 0.042], [f0 * 4.1, 0.24, 0.025]]), 0, 1.05);
+      mix(o, tone(0.12, 160, 64, 0.025), 0, 0.9, env(0.0005, 0.04));
+      return norm(o, 0.90);
+    });
+    reg('shield_toggle', 2, () => {
+      const o = new Float32Array(len(0.24));
+      mix(o, filt(white(len(0.14)), 'bp', 950, 1.1), 0, 0.72, env(0.01, 0.048));
+      mix(o, click(1850, 3.2, 0.0055), 0.08, 1.0);
+      mix(o, tone(0.09, 140, 82, 0.022), 0.08, 0.55, env(0.002, 0.028));
+      return norm(o, 0.74);
+    });
+    // W06 弓弩弦震释放与弩箭命中入木/入体闷响
+    reg('shot_crossbow', 3, () => {
+      const o = new Float32Array(len(0.34));
+      mix(o, click(2950, 3.4, 0.0038), 0, 1.15);
+      mix(o, ring(0.28, [[245, 0.88, 0.075], [492, 0.54, 0.055], [985, 0.28, 0.034]]), 0.002, 0.95);
+      const sw = sweepBP(len(0.16), 2400, 720, 1.8);
+      mix(o, sw, 0.006, 0.78, env(0.002, 0.045));
+      return norm(o, 0.82);
+    });
+    reg('bolt_impact', 2, () => {
+      const o = new Float32Array(len(0.22));
+      mix(o, tone(0.11, 185, 62, 0.024), 0, 1.1, env(0.001, 0.036));
+      mix(o, filt(white(len(0.10)), 'bp', 880, 1.6), 0, 1.35, env(0.001, 0.028));
+      mix(o, click(2400, 3.0, 0.004), 0.002, 0.75);
+      return norm(o, 0.84);
+    });
+    // W07 信号枪闷炮弹出声与燃烧嘶鸣声
+    reg('shot_flare_gun', 2, () => {
+      const o = new Float32Array(len(0.85));
+      mix(o, tone(0.22, 165, 52, 0.042), 0, 1.35, env(0.001, 0.075));
+      mix(o, filt(white(len(0.24)), 'lp', 1450), 0, 1.55, env(0.002, 0.065));
+      const hiss = sweepBP(len(0.65), 1400, 3400, 1.4);
+      mix(o, hiss, 0.03, 0.92, env(0.02, 0.26));
+      return norm(o, 0.90);
+    });
+    reg('flare_burn', 2, () => {
+      const o = new Float32Array(len(0.60));
+      const nz = filt(filt(white(o.length), 'bp', 2400, 0.9), 'hp', 650);
+      for (let i = 0; i < o.length; i++) {
+        const t = i / SR;
+        o[i] = nz[i] * (0.7 + 0.3 * Math.sin(t * 42)) * Math.exp(-t / 0.35);
+      }
+      return norm(o, 0.62);
+    });
+    // W08 飞刀破风掷出、钉墙/落地质感与拾取回收清脆金属声
+    reg('shot_throwing_knife', 3, () => {
+      const n = len(0.24);
+      const o = new Float32Array(n);
+      const sw = sweepBP(n, rand(1400, 1800), rand(3800, 4600), 1.9);
+      for (let i = 0; i < n; i++) o[i] = sw[i] * Math.pow(Math.sin(Math.PI * i / n), 1.4);
+      mix(o, ring(0.14, [[3600, 0.32, 0.028], [5400, 0.20, 0.020]]), 0.015, 0.55);
+      return norm(o, 0.72);
+    });
+    reg('knife_stick', 2, () => {
+      const o = new Float32Array(len(0.20));
+      mix(o, tone(0.09, 210, 74, 0.02), 0, 1.0, env(0.001, 0.03));
+      mix(o, ring(0.18, [[2450, 0.55, 0.042], [4100, 0.32, 0.026]]), 0, 0.85);
+      return norm(o, 0.80);
+    });
+    reg('knife_pickup', 2, () => {
+      const o = new Float32Array(len(0.18));
+      mix(o, click(3800, 3.8, 0.003), 0, 0.95);
+      mix(o, ring(0.16, [[2950, 0.58, 0.045], [4420, 0.42, 0.035]]), 0.018, 0.85);
+      return norm(o, 0.68);
+    });
     // Zeus x27 高压电弧击发 + 低频爆裂
     reg('shot_zeus', 3, () => {
       const dur = 0.48, n = len(dur), o = new Float32Array(n);
@@ -269,6 +469,16 @@ const Sound = (() => {
     B.barrett = B.shot_barrett;
     B.elite = B.shot_elite;
     B.revolver = B.shot_revolver;
+    B.mk14_dmr = B.shot_mk14_dmr;
+    B.db_shotgun = B.shot_db_shotgun;
+    B.db_shotgun_double = B.shot_db_shotgun_double;
+    B.lever_rifle = B.shot_lever_rifle;
+    B.mp5sd = B.shot_mp5sd;
+    B.riot_shield = B.shot_riot_pistol;
+    B.riot_pistol = B.shot_riot_pistol;
+    B.crossbow = B.shot_crossbow;
+    B.flare_gun = B.shot_flare_gun;
+    B.throwing_knife = B.shot_throwing_knife;
     // 诱饵弹金属罐弹跳 / 爆鸣触发
     reg('decoy', 3, () => {
       const o = new Float32Array(len(0.24));
@@ -297,6 +507,35 @@ const Sound = (() => {
       mix(o, ring(0.09, [[f0, 0.55, 0.014], [f0 * 1.62, 0.32, 0.010], [f0 * 2.35, 0.16, 0.007]]), 0, 0.9);
       mix(o, click(4600 + rand(-500, 500), 3.5, 0.002, 0.018), 0, 0.55);
       return norm(o, 0.38);
+    });
+    // G01 材质化弹壳落地声：金属 / 硬质(石/混凝土/瓷砖/沥青/冰) / 木材 / 沙土
+    reg('shell_clink_metal', 3, () => {
+      const o = new Float32Array(len(0.14));
+      const f0 = 4600 + rand(-400, 500);
+      mix(o, click(f0 * 1.15, 5.2, 0.0022), 0, 0.9);
+      mix(o, ring(0.12, [[f0, 0.72, 0.024], [f0 * 1.48, 0.48, 0.017], [f0 * 1.92, 0.26, 0.012]]), 0, 1.0);
+      mix(o, ring(0.07, [[f0 * 1.08, 0.42, 0.016], [f0 * 1.72, 0.24, 0.010]]), 0.036 + rand(0, 0.018), 0.55);
+      return norm(o, 0.32);
+    });
+    reg('shell_clink_hard', 3, () => {
+      const o = new Float32Array(len(0.11));
+      const f0 = 3150 + rand(-320, 420);
+      mix(o, click(f0 * 1.1, 4.0, 0.0024), 0, 0.85);
+      mix(o, ring(0.09, [[f0, 0.62, 0.013], [f0 * 1.64, 0.34, 0.009], [f0 * 2.28, 0.16, 0.006]]), 0, 0.95);
+      return norm(o, 0.28);
+    });
+    reg('shell_clink_wood', 3, () => {
+      const o = new Float32Array(len(0.105));
+      const f0 = 1150 + rand(-180, 220);
+      mix(o, tone(0.045, 290 + rand(-40, 40), 140, 0.010), 0, 0.65, env(0.0005, 0.016));
+      mix(o, ring(0.07, [[f0, 0.50, 0.011], [f0 * 2.6, 0.24, 0.008]]), 0, 0.8);
+      return norm(o, 0.24);
+    });
+    reg('shell_clink_sand', 3, () => {
+      const o = new Float32Array(len(0.085));
+      mix(o, filt(white(len(0.05)), 'bp', 980 + rand(-180, 220), 1.4), 0, 0.95, env(0.001, 0.014));
+      mix(o, ring(0.04, [[2200 + rand(-250, 250), 0.22, 0.005]]), 0, 0.38);
+      return norm(o, 0.15);
     });
     reg('knife_deploy', 2, () => {
       const o = new Float32Array(len(0.26));
@@ -508,6 +747,21 @@ const Sound = (() => {
       mix(o, tone(0.08, 240, 95, 0.018), 0, 0.65, env(0.0004, 0.026));
       return norm(o, 0.85);
     });
+    // F01 短促清脆爆头受击/命中反馈（~130ms，瞬态干脆、零拖尾残音）
+    reg('hs_hit_short', 2, () => {
+      const o = new Float32Array(len(0.13));
+      mix(o, click(4950, 3.8, 0.0022, 0.025), 0, 1.2);
+      mix(o, ring(0.12, [[3680, 0.95, 0.042], [5420, 0.62, 0.030]]), 0, 0.95);
+      mix(o, tone(0.055, 260, 105, 0.014), 0, 0.68, env(0.0003, 0.018));
+      return norm(o, 0.84);
+    });
+    reg('hs_victim_short', 2, () => {
+      const o = new Float32Array(len(0.16));
+      mix(o, tone(0.09, 155, 52, 0.022), 0, 1.15, env(0.0004, 0.032));
+      mix(o, click(3150, 2.8, 0.0032, 0.03), 0, 1.1);
+      mix(o, ring(0.14, [[2240, 0.72, 0.045], [3380, 0.42, 0.032]]), 0, 0.82);
+      return norm(o, 0.86);
+    });
     reg('kill_confirm', 1, () => {
       const o = new Float32Array(len(0.22));
       mix(o, tone(0.09, 130, 52, 0.02), 0, 0.75, env(0.0005, 0.035));
@@ -525,14 +779,23 @@ const Sound = (() => {
     reg('hurt', 2, () => { const o = new Float32Array(len(0.35)); mix(o, tone(0.3, 85, 42, 0.05), 0, 1, env(0.002, 0.11)); mix(o, filt(white(len(0.3)), 'lp', 320), 0, 2, env(0.002, 0.09)); return norm(o, 0.8); });
     reg('armor_break', 2, () => {
       const o = new Float32Array(len(0.42));
-      mix(o, filt(white(len(0.035)), 'hp', 3100), 0, 1.7, env(0.0002, 0.008));
-      mix(o, ring(0.36, [[1480, 0.8, 0.07], [2420, 0.7, 0.06], [3960, 0.55, 0.045], [5600, 0.35, 0.03]]), 0, 0.95);
-      mix(o, tone(0.14, 195, 58, 0.025), 0, 1.1, env(0.0006, 0.045));
-      mix(o, filt(white(len(0.16)), 'bp', 1420, 1.3), 0.005, 1.45, env(0.002, 0.042));
-      for (let k = 0; k < 4; k++) mix(o, click(rand(2800, 5600), 3.0, 0.003, 0.025), 0.015 + k * 0.024, 0.55);
-      return norm(o, 0.9);
+      mix(o, filt(white(len(0.032)), 'hp', 3400), 0, 1.85, env(0.0002, 0.007));
+      mix(o, ring(0.36, [[1620, 0.85, 0.075], [2580, 0.72, 0.06], [4200, 0.58, 0.042], [5850, 0.38, 0.028]]), 0, 1.0);
+      mix(o, tone(0.14, 210, 54, 0.024), 0, 1.15, env(0.0006, 0.042));
+      mix(o, filt(white(len(0.18)), 'bp', 1480, 1.4), 0.005, 1.5, env(0.002, 0.045));
+      for (let k = 0; k < 5; k++) mix(o, click(rand(2900, 6200), 3.4, 0.0026, 0.024), 0.012 + k * 0.021, 0.6);
+      return norm(o, 0.90);
     });
-    reg('whiz', 3, () => { const n = len(0.22); const s = sweepBP(n, rand(2600, 3400), rand(900, 1300), 3); for (let i = 0; i < n; i++) { const t = i / n; s[i] *= Math.pow(Math.sin(Math.PI * Math.pow(t, 0.7)), 2); } return norm(s, 0.6); });
+    reg('whiz', 3, () => {
+      const n = len(0.20);
+      const o = new Float32Array(n);
+      const crack = filt(white(len(0.028)), 'bp', rand(2800, 4200), 2.1);
+      mix(o, crack, 0.012, 1.35, env(0.0004, 0.009));
+      const s = sweepBP(n, rand(3200, 4200), rand(820, 1220), 2.8);
+      for (let i = 0; i < n; i++) { const t = i / n; s[i] *= Math.pow(Math.sin(Math.PI * Math.pow(t, 0.65)), 2); }
+      mix(o, s, 0, 1.0);
+      return norm(o, 0.62);
+    });
     reg('ricochet', 2, () => { const n = len(0.4); const o = new Float32Array(n); let ph = 0; for (let i = 0; i < n; i++) { const t = i / SR; const f = 1300 + 1300 * Math.exp(-t / 0.12) + 60 * Math.sin(t * 90); ph += 2 * Math.PI * f / SR; o[i] = Math.sin(ph) * Math.exp(-t / 0.13) * (1 - Math.exp(-t / 0.004)); } mix(o, click(3000, 2, 0.003), 0, 0.8); return norm(o, 0.45); });
 
     // 投掷物 / 炸弹
@@ -562,7 +825,13 @@ const Sound = (() => {
     reg('round_start', 1, () => chord([660, 880], 0.14, 0.15));
     reg('round_win', 1, () => chord([523, 659, 784, 1046], 0.12, 0.5));
     reg('round_lose', 1, () => chord([440, 392, 330], 0.2, 0.5));
-    reg('heart', 1, () => { const o = new Float32Array(len(0.5)); mix(o, tone(0.15, 70, 42, 0.03), 0, 1, env(0.003, 0.05)); mix(o, tone(0.15, 62, 40, 0.03), 0.2, 0.7, env(0.003, 0.05)); return norm(o, 0.7); });
+    reg('heart', 1, () => {
+      // G06 柔和低通双搏心跳（不掩盖脚步与拆弹高频信号）
+      const o = new Float32Array(len(0.50));
+      mix(o, tone(0.14, 66, 38, 0.028), 0, 0.95, env(0.006, 0.048));
+      mix(o, tone(0.14, 58, 36, 0.028), 0.21, 0.65, env(0.006, 0.045));
+      return norm(filt(o, 'lp', 180, 0.7), 0.56);
+    });
 
     // v3.0 武器/燃烧弹/标点/模式音效
     reg('burst_toggle', 2, () => {
@@ -768,6 +1037,15 @@ const Sound = (() => {
       mix(o, ring(0.6, [[220, 0.7, 0.22], [311.1, 0.55, 0.20]]), 0.05, 0.85);
       return norm(o, 0.86);
     });
+    // G10 灯具碎裂（灯泡爆裂 + 短促灯丝电火花）
+    reg('lamp_break', 2, () => {
+      const o = new Float32Array(len(0.52));
+      mix(o, filt(white(len(0.04)), 'hp', 3800), 0, 1.8, env(0.0002, 0.012));
+      mix(o, ring(0.24, [[5200, 0.65, 0.028], [6900, 0.45, 0.022], [3200, 0.38, 0.03]]), 0, 0.95);
+      mix(o, filt(white(len(0.16)), 'bp', 2400, 2.2), 0.02, 0.7, env(0.002, 0.055));
+      for (let k = 0; k < 4; k++) mix(o, click(rand(3600, 7400), 4.2, 0.002, 0.02), 0.04 + k * 0.045, 0.45);
+      return norm(o, 0.78);
+    });
     // 钢化战术玻璃迸裂飞溅
     reg('glass_shatter', 3, () => {
       const dur = 0.85, o = new Float32Array(len(dur));
@@ -837,6 +1115,67 @@ const Sound = (() => {
     // 跨模块兼容别名（供 game.js / net.js / killcam-mvp.js 直接调用）
     if (B.glass_shatter) B.glass_break = B.glass_shatter;
     if (B.medal_unlock) B.medal_chime = B.medal_unlock;
+
+    // F04 水面与沙地表面反馈音效（纯程序化合成）
+    reg('imp_water', 3, () => {
+      const o = new Float32Array(len(0.38));
+      // 水柱入水气泡低频扑通 + 高频水花飞溅
+      mix(o, tone(0.11, 210 + rand(-30, 30), 75, 0.028), 0, 1.05, env(0.002, 0.038));
+      mix(o, sweepBP(len(0.24), rand(1400, 1900), rand(3600, 4600), 1.3), 0.006, 1.45, env(0.008, 0.085));
+      mix(o, filt(white(len(0.32)), 'bp', 2400 + rand(-300, 300), 0.9), 0.015, 1.15, env(0.012, 0.11));
+      return norm(o, 0.80);
+    });
+    reg('water_wade', 3, () => {
+      const o = new Float32Array(len(0.34));
+      mix(o, tone(0.10, 145 + rand(-20, 20), 62, 0.03), 0, 0.72, env(0.004, 0.04));
+      mix(o, sweepBP(len(0.26), 950, 2900, 1.1), 0.005, 1.35, env(0.01, 0.095));
+      mix(o, filt(white(len(0.22)), 'bp', 1800 + rand(-250, 250), 1.0), 0.03, 0.88, env(0.012, 0.08));
+      return norm(o, 0.68);
+    });
+    B.step_water = B.water_wade;
+    reg('sand_slide', 2, () => {
+      const o = new Float32Array(len(0.30));
+      const nz = filt(white(o.length), 'bp', 1550 + rand(-180, 180), 0.85);
+      for (let i = 0; i < o.length; i++) {
+        const t = i / SR;
+        const grain = Math.random() < 0.08 ? 1.7 : 0.45;
+        o[i] = nz[i] * grain * (1 - Math.exp(-t / 0.015)) * Math.exp(-t / 0.09);
+      }
+      mix(o, filt(white(len(0.18)), 'lp', 650), 0, 0.75, env(0.005, 0.065));
+      return norm(o, 0.56);
+    });
+
+    // F03 动态门开关音效
+    reg('door_open', 2, () => {
+      const o = new Float32Array(len(0.42));
+      mix(o, click(2500 + rand(-200, 200), 3.4, 0.006, 0.045), 0, 1.15);
+      mix(o, tone(0.09, 170, 92, 0.025), 0.008, 0.65, env(0.002, 0.035));
+      mix(o, sweepBP(len(0.28), 380, 740, 3.2), 0.04, 0.62, env(0.02, 0.11));
+      mix(o, ring(0.22, [[420 + rand(-25, 25), 0.35, 0.06], [890, 0.22, 0.045]]), 0.05, 0.55);
+      return norm(o, 0.74);
+    });
+    reg('door_close', 2, () => {
+      const o = new Float32Array(len(0.44));
+      mix(o, sweepBP(len(0.16), 620, 310, 2.4), 0, 0.55, env(0.01, 0.06));
+      mix(o, tone(0.16, 128, 44, 0.035), 0.12, 1.35, env(0.002, 0.055));
+      mix(o, filt(white(len(0.12)), 'lp', 520), 0.12, 1.65, env(0.001, 0.042));
+      mix(o, click(2100 + rand(-180, 180), 3.2, 0.006, 0.04), 0.135, 0.95);
+      return norm(o, 0.84);
+    });
+
+    // F08 暴雨远雷滚鸣
+    reg('thunder', 2, () => {
+      const dur = 3.6, n = len(dur), o = new Float32Array(n);
+      mix(o, filt(white(len(0.16)), 'bp', 950 + rand(-150, 150), 0.9), 0, 1.1, env(0.008, 0.06));
+      const rum = filt(filt(white(n), 'lp', 185), 'hp', 28);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const roll = (1 - Math.exp(-t / 0.14)) * Math.exp(-t / 1.35) * (0.62 + 0.38 * Math.sin(t * 4.3 + 0.6) * Math.sin(t * 1.9));
+        o[i] += rum[i] * 2.6 * roll;
+      }
+      mix(o, tone(1.8, 72, 29, 0.45), 0.08, 0.68, env(0.04, 0.85));
+      return norm(o, 0.85);
+    });
   }
 
   // 多地图程序化环境循环音（按需惰性合成，避免启动时生成全部 5 张地图 ~2.9M 采样）
@@ -962,6 +1301,76 @@ const Sound = (() => {
       }
       return makeLoop(f, 1.0, 0.46);
     },
+    // F08 6 套气候预设专属环境风/雨/夜底噪
+    noon() {
+      const n = len(11);
+      const air = filt(filt(white(n), 'lp', 480), 'hp', 55);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        f[i] = air[i] * (0.45 + 0.25 * Math.sin(t * 0.52) + 0.15 * Math.sin(t * 1.1 + 0.9));
+      }
+      return makeLoop(f, 1.0, 0.38);
+    },
+    sunset() {
+      const n = len(12);
+      const breeze = filt(filt(white(n), 'lp', 580), 'hp', 45);
+      const warm = filt(white(n), 'bp', 310, 3.2);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const sw = 0.52 + 0.32 * Math.sin(t * 0.48 + 0.3) + 0.16 * Math.sin(t * 0.96);
+        f[i] = breeze[i] * 0.85 * sw + warm[i] * 0.55 * (0.55 + 0.45 * Math.sin(t * 0.31 + 1.5));
+      }
+      return makeLoop(f, 1.0, 0.44);
+    },
+    rainstorm() {
+      const n = len(11);
+      const downpour = filt(filt(white(n), 'lp', 4200), 'hp', 520);
+      const gale = filt(filt(white(n), 'lp', 340), 'hp', 42);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const gust = 0.72 + 0.20 * Math.sin(t * 0.78) + 0.08 * Math.sin(t * 1.65 + 0.4);
+        f[i] = downpour[i] * 1.05 * gust + gale[i] * 1.18 * (0.65 + 0.35 * Math.sin(t * 0.44 + 1.1));
+      }
+      return makeLoop(f, 1.0, 0.52);
+    },
+    night() {
+      const n = len(12);
+      const hush = filt(filt(white(n), 'lp', 320), 'hp', 38);
+      const cricket = filt(white(n), 'bp', 4100, 14.0);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const chirp = Math.max(0, Math.sin(t * 2.4)) * Math.max(0, Math.sin(t * 36.0)) * 0.12;
+        f[i] = hush[i] * (0.62 + 0.28 * Math.sin(t * 0.36)) + cricket[i] * chirp;
+      }
+      return makeLoop(f, 1.0, 0.40);
+    },
+    morning_fog() {
+      const n = len(12);
+      const mist = filt(filt(white(n), 'lp', 420), 'hp', 50);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        f[i] = mist[i] * (0.52 + 0.24 * Math.sin(t * 0.32 + 0.7));
+      }
+      return makeLoop(f, 1.0, 0.38);
+    },
+    sandstorm() {
+      const n = len(12);
+      const gale = filt(filt(white(n), 'lp', 760), 'hp', 55);
+      const grit = filt(white(n), 'bp', 1850, 1.6);
+      const howl = filt(white(n), 'bp', 520, 6.5);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const surge = 0.58 + 0.28 * Math.sin(t * 0.68) + 0.14 * Math.sin(t * 1.48 + 0.9);
+        f[i] = gale[i] * 1.25 * surge + grit[i] * 0.52 * surge + howl[i] * 1.05 * (0.45 + 0.55 * Math.sin(t * 0.41 + 2.0));
+      }
+      return makeLoop(f, 1.0, 0.54);
+    },
   };
   function ensureAmb(kind) {
     const k = AMB_GEN[kind] ? kind : 'dust';
@@ -969,6 +1378,161 @@ const Sound = (() => {
     if (!B[bk] && ctx) {
       reg(bk, 1, AMB_GEN[k]);
       if (k === 'dust') B.wind = B.amb_dust;
+    }
+    return B[bk];
+  }
+
+  // C04 原创程序化 MVP 音乐盒合成器（100% WebAudio 算法生成，零外部音频）
+  function synthWaveVoice(sec, freq, type, detune = 0.003) {
+    const n = len(sec);
+    const o = new Float32Array(n);
+    const f1 = freq * (1 - detune);
+    const f2 = freq * (1 + detune);
+    for (let i = 0; i < n; i++) {
+      const t = i / SR;
+      let s = 0;
+      if (type === 'saw') {
+        const p1 = (f1 * t) % 1;
+        const p2 = (f2 * t) % 1;
+        s = ((2 * p1 - 1) + (2 * p2 - 1)) * 0.5;
+      } else if (type === 'brass') {
+        const p = 2 * Math.PI * freq * t;
+        s = Math.sin(p) * 0.55 + Math.sin(p * 2) * 0.30 + Math.sin(p * 3) * 0.16 + Math.sin(p * 4) * 0.08 + Math.sin(p * 5) * 0.04;
+      } else if (type === 'bell') {
+        const p = 2 * Math.PI * freq * t;
+        const mod = Math.sin(p * 2.0) * 1.4 * Math.exp(-t / 0.25);
+        s = Math.sin(p + mod) * 0.75 + Math.sin(p * 3.0) * 0.18 * Math.exp(-t / 0.14);
+      } else {
+        const p1 = 2 * Math.PI * f1 * t;
+        const p2 = 2 * Math.PI * f2 * t;
+        s = (Math.sin(p1) + Math.sin(p2) + 0.35 * Math.sin(p1 * 2) + 0.15 * Math.sin(p2 * 3)) * 0.42;
+      }
+      o[i] = s;
+    }
+    return o;
+  }
+
+  const MVP_KIT_GEN = {
+    default_sandstorm() {
+      const dur = 3.9, o = new Float32Array(len(dur));
+      // 沙漠低鼓节奏
+      const kicks = [0, 0.32, 0.64, 0.96, 1.28, 1.60, 1.92, 2.24, 2.56];
+      for (const at of kicks) {
+        mix(o, tone(0.18, 118, 42, 0.045), at, 0.72, env(0.002, 0.095));
+      }
+      for (const at of [0.32, 0.96, 1.60, 2.24, 2.56]) {
+        mix(o, filt(white(len(0.12)), 'bp', 1800, 1.1), at, 0.45, env(0.001, 0.045));
+      }
+      // 英雄主旋律（D4 -> F4 -> A4 -> G4 -> A4 -> D5）
+      const melody = [
+        [0.00, 293.66, 0.30], [0.32, 349.23, 0.30], [0.64, 440.00, 0.46],
+        [1.12, 392.00, 0.22], [1.36, 440.00, 0.28], [1.68, 523.25, 0.34],
+        [2.04, 587.33, 1.35],
+      ];
+      for (const [at, f, d] of melody) {
+        mix(o, filt(synthWaveVoice(d, f, 'brass'), 'lp', 2800, 0.8), at, 0.52, env(0.014, d * 0.55));
+        mix(o, ring(d * 0.9, [[f * 2, 0.24, 0.18]]), at, 0.32, env(0.008, d * 0.5));
+      }
+      // 尾音大三和弦收束
+      for (const f of [146.83, 293.66, 369.99, 440.0, 587.33]) {
+        mix(o, filt(synthWaveVoice(1.5, f, 'pad'), 'lp', 2400, 0.7), 2.04, 0.28, env(0.04, 0.65));
+      }
+      return norm(o, 0.78);
+    },
+    synth_overdrive() {
+      const dur = 3.8, o = new Float32Array(len(dur));
+      // 合成波四拍强底鼓 + 门限军鼓
+      for (let k = 0; k < 10; k++) {
+        const at = k * 0.34;
+        mix(o, tone(0.16, 138, 38, 0.036), at, 0.78, env(0.001, 0.08));
+        if (k % 2 === 1) {
+          mix(o, filt(white(len(0.16)), 'hp', 1400), at, 0.52, env(0.001, 0.06));
+        }
+      }
+      // 16 分音符电音贝斯与霓虹琶音
+      const arp = [220, 261.63, 329.63, 440, 329.63, 261.63, 293.66, 349.23, 440, 523.25, 587.33, 659.25, 880, 659.25, 587.33, 880];
+      for (let i = 0; i < arp.length; i++) {
+        const at = i * 0.17;
+        const v = filt(synthWaveVoice(0.22, arp[i], 'saw', 0.005), 'lp', 3400, 1.1);
+        mix(o, v, at, 0.34, env(0.005, 0.11));
+        if (i % 2 === 0) {
+          const bass = filt(synthWaveVoice(0.24, arp[i] * 0.25, 'saw', 0.002), 'lp', 620, 0.9);
+          mix(o, bass, at, 0.44, env(0.004, 0.13));
+        }
+      }
+      for (const f of [220, 329.63, 440, 659.25, 880]) {
+        mix(o, filt(synthWaveVoice(1.2, f, 'saw', 0.006), 'lp', 2600, 0.8), 2.45, 0.24, env(0.03, 0.55));
+      }
+      return norm(o, 0.78);
+    },
+    desert_brass() {
+      const dur = 4.0, o = new Float32Array(len(dur));
+      // 荒漠号角（弗里吉亚调式：E -> F -> G# -> A -> B -> E5）
+      const notes = [
+        [0.00, 164.81, 0.45], [0.46, 174.61, 0.34], [0.82, 207.65, 0.44],
+        [1.28, 220.00, 0.34], [1.64, 246.94, 0.44], [2.10, 329.63, 1.55],
+      ];
+      for (const [at, f, d] of notes) {
+        mix(o, filt(synthWaveVoice(d, f, 'brass'), 'lp', 2200, 0.9), at, 0.58, env(0.025, d * 0.6));
+        mix(o, filt(synthWaveVoice(d, f * 2, 'brass'), 'lp', 3000, 0.8), at, 0.28, env(0.03, d * 0.55));
+      }
+      for (const at of [0.0, 0.82, 1.64, 2.10]) {
+        mix(o, tone(0.32, 92, 46, 0.09), at, 0.85, env(0.004, 0.18));
+      }
+      for (const f of [164.81, 246.94, 329.63, 415.30]) {
+        mix(o, filt(synthWaveVoice(1.6, f, 'brass'), 'lp', 2100, 0.7), 2.10, 0.26, env(0.05, 0.72));
+      }
+      return norm(o, 0.78);
+    },
+    cyber_pulse() {
+      const dur = 3.7, o = new Float32Array(len(dur));
+      // 子弹节拍 + FM 晶铃主音
+      for (let i = 0; i < 16; i++) {
+        const at = i * 0.18;
+        if (i % 4 === 0) mix(o, tone(0.16, 125, 36, 0.04), at, 0.82, env(0.001, 0.09));
+        if (i % 4 === 2) mix(o, click(3600, 2.2, 0.015, 0.06), at, 0.55);
+        mix(o, filt(white(len(0.03)), 'hp', 6200), at, i % 2 === 0 ? 0.22 : 0.14, env(0.0005, 0.012));
+      }
+      const bells = [
+        [0.00, 523.25], [0.18, 659.25], [0.36, 783.99], [0.72, 1046.5],
+        [1.08, 987.77], [1.26, 783.99], [1.44, 880.00], [1.80, 1046.5],
+        [2.16, 1318.5], [2.52, 1567.98],
+      ];
+      for (const [at, f] of bells) {
+        mix(o, synthWaveVoice(0.65, f, 'bell'), at, 0.42, env(0.003, 0.26));
+      }
+      for (const f of [130.81, 261.63, 392.0, 523.25]) {
+        mix(o, filt(synthWaveVoice(1.3, f, 'pad'), 'lp', 1800, 0.8), 2.16, 0.30, env(0.03, 0.58));
+      }
+      return norm(o, 0.78);
+    },
+    orchestral_valor() {
+      const dur = 4.2, o = new Float32Array(len(dur));
+      // 管弦进行：C大调史诗四和弦进行 -> 终章高音齐鸣
+      const chords = [
+        [0.00, 0.78, [130.81, 261.63, 329.63, 392.00]],
+        [0.78, 0.78, [196.00, 246.94, 293.66, 392.00]],
+        [1.56, 0.78, [174.61, 220.00, 261.63, 349.23]],
+        [2.34, 1.70, [130.81, 261.63, 329.63, 392.00, 523.25, 659.25]],
+      ];
+      for (const [at, d, freqs] of chords) {
+        mix(o, tone(0.28, 86, 44, 0.08), at, 0.72, env(0.006, 0.16));
+        for (const f of freqs) {
+          mix(o, filt(synthWaveVoice(d, f, 'pad', 0.004), 'lp', 2600, 0.7), at, 0.22, env(0.045, d * 0.62));
+          mix(o, filt(synthWaveVoice(d * 0.9, f * 2, 'brass'), 'lp', 3100, 0.8), at + 0.02, 0.10, env(0.05, d * 0.45));
+        }
+      }
+      // 终章金钟点睛
+      mix(o, ring(1.3, [[1046.5, 0.8, 0.42], [1567.98, 0.45, 0.32], [2093.0, 0.3, 0.24]]), 2.36, 0.44, env(0.004, 0.65));
+      return norm(o, 0.78);
+    },
+  };
+
+  function ensureMvpKitBuffer(kitId) {
+    const id = MVP_KIT_GEN[kitId] ? kitId : 'default_sandstorm';
+    const bk = 'mvp_kit_' + id;
+    if (!B[bk] && ctx) {
+      reg(bk, 1, MVP_KIT_GEN[id]);
     }
     return B[bk];
   }
@@ -1052,7 +1616,13 @@ const Sound = (() => {
       if (sfxBus) sfxBus.gain.setTargetAtTime(vols.sfx, t, 0.05);
       if (ambBus) ambBus.gain.setTargetAtTime(vols.amb, t, 0.05);
       if (uiBus) uiBus.gain.setTargetAtTime(vols.ui, t, 0.05);
-      if (d && d.tinnitusOff) stopTinnitusNow();
+      if (d && (d.tinnitusOff || d.tinnitus === false || d.muted)) {
+        stopTinnitusNow();
+        if (d.muted) restoreAmbDuckNow();
+      }
+      if (d && (d.muted || (d.mvpMusicMute && !mvpMusicPreview))) {
+        stopMvpMusicNow();
+      }
     },
     has(name) {
       if (B[name]) return true;
@@ -1061,9 +1631,39 @@ const Sound = (() => {
       return false;
     },
 
+    stopHeartbeat: stopHeartbeatNow,
+    setCombatContext(next) {
+      if (!next || typeof next !== 'object') return;
+      combatCtx.alive = next.alive !== false;
+      combatCtx.defusing = !!next.defusing;
+      combatCtx.killcam = !!next.killcam;
+      combatCtx.matchEnded = !!next.matchEnded;
+      combatCtx.paused = !!next.paused;
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      if (!combatCtx.alive || combatCtx.killcam || combatCtx.matchEnded || combatCtx.paused || S.v8Heartbeat === 'off' || S.muted || (typeof document !== 'undefined' && document.hidden)) {
+        stopHeartbeatNow();
+      }
+    },
+
     // o: {pos, vol, rate, delay, lp, ref, roll, rev, noPitch, bus, dist}
     play(name, o = {}) {
       if (!ctx || ctx.state !== 'running') return null;
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      if (name === 'heart') {
+        const hidden = typeof document !== 'undefined' && !!document.hidden;
+        if (hidden || S.muted || S.v8Heartbeat === 'off' || !combatCtx.alive || combatCtx.killcam || combatCtx.matchEnded || combatCtx.paused) {
+          stopHeartbeatNow();
+          return null;
+        }
+        stopHeartbeatNow();
+        o = Object.assign({}, o);
+        let mul = S.v8Heartbeat === 'soft' ? 0.48 : 0.85;
+        if (combatCtx.defusing) mul *= 0.35;
+        if (S.v8LowStimAudio) mul *= 0.55;
+        o.vol = (o.vol == null ? 0.45 : Number(o.vol)) * mul;
+      } else if (S.v8LowStimAudio && (name === 'whiz' || name === 'armor_break' || name === 'hurt')) {
+        o = Object.assign({}, o, { vol: (o.vol == null ? 1 : Number(o.vol)) * 0.58 });
+      }
       if (!B[name]) {
         if (name === 'wind') ensureAmb('dust');
         else if (typeof name === 'string' && name.startsWith('amb_') && AMB_GEN[name.slice(4)]) ensureAmb(name.slice(4));
@@ -1130,7 +1730,9 @@ const Sound = (() => {
       }
       src.start(nowT);
       voices++;
+      if (name === 'heart') { heartSrc = src; heartGain = g; }
       src.onended = () => {
+        if (heartSrc === src) { heartSrc = null; heartGain = null; }
         voices = Math.max(0, voices - 1);
         try { src.disconnect(); } catch (e) { /* noop */ }
         if (lpFilter) try { lpFilter.disconnect(); } catch (e) { /* noop */ }
@@ -1210,13 +1812,178 @@ const Sound = (() => {
       api.setAmbience(ambKind);
     },
 
-    // 闪光弹耳鸣 & 听觉闷响（15ms 顺滑低通斜坡 + 尊重 tinnitusOff + 结束自动停振）
+    // F08 6 套气候预设专属环境风雷音效（切回菜单/切预设自动清理雷声定时器）
+    setWeatherAudio(preset) {
+      stopThunderTimer();
+      if (!preset || preset === 'off' || preset === 'none') {
+        weatherAudioPreset = null;
+        return { preset: null, ambKind, thunderScheduled: false };
+      }
+      const key = String(preset).trim().toLowerCase();
+      weatherAudioPreset = key;
+      const mapped = AMB_GEN[key] ? key : (key === 'default' ? 'dust' : 'dust');
+      api.setAmbience(mapped);
+      let thunderScheduled = false;
+      if (key === 'rainstorm') {
+        thunderScheduled = true;
+        const scheduleNextThunder = () => {
+          if (weatherAudioPreset !== 'rainstorm') return;
+          const delayMs = Math.round(rand(11000, 22000));
+          thunderTimer = setTimeout(() => {
+            thunderTimer = null;
+            if (weatherAudioPreset !== 'rainstorm') return;
+            const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+            const hidden = typeof document !== 'undefined' && !!document.hidden;
+            if (ctx && ctx.state === 'running' && !S.muted && !hidden) {
+              api.play('thunder', { vol: rand(0.38, 0.58), bus: 'amb', rev: 0.12 });
+            }
+            scheduleNextThunder();
+          }, delayMs);
+        };
+        scheduleNextThunder();
+      }
+      return { preset: weatherAudioPreset, ambKind: mapped, thunderScheduled };
+    },
+
+    getWeatherAudioState() {
+      return {
+        preset: weatherAudioPreset,
+        ambKind,
+        thunderActive: !!thunderTimer,
+      };
+    },
+
+    // F01 短促清脆爆头受击/命中反馈（严格尊重静音、低动态/低刺激设置）
+    playHeadshotHit(opts = {}) {
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      if (!ctx || ctx.state !== 'running' || S.muted) return null;
+      if (typeof document !== 'undefined' && document.hidden) return null;
+      const isVictim = !!(opts && opts.isVictim);
+      const reduced = opts && opts.reducedMotion !== undefined
+        ? !!opts.reducedMotion
+        : !!(S.reducedMotion || S.v8ReducedMotion || S.v8LowStimAudio);
+      const name = isVictim ? 'hs_victim_short' : 'hs_hit_short';
+      const baseVol = opts && Number.isFinite(Number(opts.vol))
+        ? clamp(Number(opts.vol), 0, 1.5)
+        : (isVictim ? 0.82 : 0.78);
+      const vol = baseVol * (reduced ? 0.62 : 1.0);
+      return api.play(name, {
+        vol,
+        bus: isVictim ? 'sfx' : 'ui',
+        rev: 0,
+        noPitch: true,
+      });
+    },
+
+    // F01 爆炸近距可选耳鸣 + 环境低通/音量压低（严格尊重 tinnitus === false / tinnitusOff / reducedMotion / muted）
+    triggerExplosionTinnitus(distanceM = 0, intensity = 1) {
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      const hidden = typeof document !== 'undefined' && !!document.hidden;
+      if (!ctx || ctx.state !== 'running' || S.muted || hidden) {
+        stopTinnitusNow();
+        restoreAmbDuckNow();
+        return { triggered: false, ringActive: false, ducked: false, strength: 0, duration: 0 };
+      }
+      const dist = Math.max(0, Number.isFinite(Number(distanceM)) ? Number(distanceM) : 0);
+      const inten = clamp(Number.isFinite(Number(intensity)) ? Number(intensity) : 1, 0, 1.5);
+      // 14m 以外不再触发爆炸耳鸣与环境压低
+      const falloff = clamp(1 - dist / 14, 0, 1);
+      const reduced = !!(S.reducedMotion || S.v8ReducedMotion || S.v8LowStimAudio);
+      const strength = clamp(falloff * inten * (reduced ? 0.55 : 1.0), 0, 1);
+      if (strength <= 0.05) {
+        return { triggered: false, ringActive: false, ducked: false, strength: 0, duration: 0 };
+      }
+      const duration = Math.round(lerp(0.65, 2.4, strength) * 100) / 100;
+      const t = ctx.currentTime;
+      const allowRing = isTinnitusEnabled(S);
+
+      // 1. 可选高频耳鸣（tinnitus === false 或 tinnitusOff === true 时绝对不发声）
+      if (!allowRing) {
+        stopTinnitusNow();
+      } else {
+        if (!tinnitusOsc) {
+          tinnitusOsc = ctx.createOscillator();
+          tinnitusOsc.type = 'sine';
+          tinnitusOsc.frequency.value = 3850;
+          tinnitusGain = ctx.createGain();
+          tinnitusGain.gain.value = 0.0001;
+          tinnitusOsc.connect(tinnitusGain);
+          tinnitusGain.connect(master);
+          tinnitusOsc.start(t);
+        }
+        tinnitusActive = true;
+        const peakGain = (reduced ? 0.032 : 0.068) * strength;
+        const curG = Math.max(tinnitusGain.gain.value || 0.0001, 0.0001);
+        if (tinnitusGain.gain.cancelAndHoldAtTime) tinnitusGain.gain.cancelAndHoldAtTime(t);
+        else { tinnitusGain.gain.cancelScheduledValues(t); tinnitusGain.gain.setValueAtTime(curG, t); }
+        tinnitusGain.gain.linearRampToValueAtTime(Math.max(curG, peakGain), t + 0.04);
+        tinnitusGain.gain.setTargetAtTime(0.0001, t + duration * 0.45, Math.max(0.05, duration * 0.22));
+        if (tinnitusTimer) clearTimeout(tinnitusTimer);
+        const stopDelayMs = Math.round((duration * 0.45 + Math.max(0.05, duration * 0.22) * 6.0 + 0.12) * 1000);
+        tinnitusTimer = setTimeout(() => { stopTinnitusNow(); }, stopDelayMs);
+      }
+
+      // 2. 临时环境低通 + 环境总线压低（静音/关闭耳鸣时仍可轻度低通或当 tinnitus 关闭时不产生耳鸣尖啸）
+      if (muffle) {
+        const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
+        const targetFreq = Math.min(curFreq, lerp(20000, allowRing ? 820 : 1650, strength));
+        const newEnd = Math.max(muffleEndT, t + duration);
+        muffleEndT = newEnd;
+        const effD = Math.max(duration, newEnd - t);
+        if (muffle.frequency.cancelAndHoldAtTime) muffle.frequency.cancelAndHoldAtTime(t);
+        else { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(curFreq, t); }
+        muffle.frequency.linearRampToValueAtTime(targetFreq, t + 0.018);
+        muffle.frequency.setTargetAtTime(20000, t + effD * 0.4, Math.max(0.05, effD * 0.28));
+      }
+      if (ambBus) {
+        const vols = readVols(S);
+        const duckVol = vols.amb * lerp(1.0, 0.22, strength);
+        ambDuckActive = true;
+        if (ambBus.gain.cancelAndHoldAtTime) ambBus.gain.cancelAndHoldAtTime(t);
+        else { ambBus.gain.cancelScheduledValues(t); ambBus.gain.setValueAtTime(clamp(ambBus.gain.value || vols.amb, 0, 1.5), t); }
+        ambBus.gain.linearRampToValueAtTime(duckVol, t + 0.025);
+        ambBus.gain.setTargetAtTime(vols.amb, t + duration * 0.45, Math.max(0.06, duration * 0.26));
+        if (ambDuckTimer) clearTimeout(ambDuckTimer);
+        ambDuckTimer = setTimeout(() => { restoreAmbDuckNow(); }, Math.round((duration + 0.25) * 1000));
+      }
+
+      return {
+        triggered: true,
+        ringActive: allowRing,
+        ducked: !!ambBus,
+        strength: Math.round(strength * 1000) / 1000,
+        duration,
+      };
+    },
+
+    clearTinnitus() {
+      stopTinnitusNow();
+      restoreAmbDuckNow();
+      if (ctx && muffle) {
+        const t = ctx.currentTime;
+        muffleEndT = 0;
+        const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
+        if (muffle.frequency.cancelAndHoldAtTime) muffle.frequency.cancelAndHoldAtTime(t);
+        else { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(curFreq, t); }
+        muffle.frequency.linearRampToValueAtTime(20000, t + 0.015);
+      }
+    },
+
+    getTinnitusState() {
+      return {
+        ringActive: !!(tinnitusActive && tinnitusOsc),
+        ambDuckActive: !!ambDuckActive,
+        muffleFreq: muffle ? muffle.frequency.value : 20000,
+      };
+    },
+
+    // 闪光弹耳鸣 & 听觉闷响（15ms 顺滑低通斜坡 + 尊重 tinnitus/tinnitusOff + 结束自动停振）
     deafen(amount, dur) {
       if (!ctx || ctx.state !== 'running') return;
       const amt = clamp(Number(amount) || 0, 0, 1);
       const d = Math.max(0.15, Number(dur) || 1);
       const t = ctx.currentTime;
-      if (Settings.data && Settings.data.tinnitusOff) {
+      if (!isTinnitusEnabled(Settings.data)) {
         stopTinnitusNow();
       } else if (amt > 0.01) {
         if (!tinnitusOsc) {
@@ -1224,6 +1991,7 @@ const Sound = (() => {
           tinnitusGain = ctx.createGain(); tinnitusGain.gain.value = 0.0001;
           tinnitusOsc.connect(tinnitusGain); tinnitusGain.connect(master); tinnitusOsc.start(t);
         }
+        tinnitusActive = true;
         const curG = Math.max(tinnitusGain.gain.value || 0.0001, 0.0001);
         if (tinnitusGain.gain.cancelAndHoldAtTime) tinnitusGain.gain.cancelAndHoldAtTime(t);
         else { tinnitusGain.gain.cancelScheduledValues(t); tinnitusGain.gain.setValueAtTime(curG, t); }
@@ -1246,16 +2014,109 @@ const Sound = (() => {
       }
     },
     stopAll() {
+      stopHeartbeatNow();
+      stopMvpMusicNow();
+      stopThunderTimer();
+      weatherAudioPreset = null;
       if (!ctx) return;
       const t = ctx.currentTime;
       muffleEndT = 0;
       stopTinnitusNow();
+      restoreAmbDuckNow();
       if (muffle) {
         const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
         if (muffle.frequency.cancelAndHoldAtTime) muffle.frequency.cancelAndHoldAtTime(t);
         else { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(curFreq, t); }
         muffle.frequency.linearRampToValueAtTime(20000, t + 0.015);
       }
+    },
+
+    // C04 原创程序化 MVP 音乐盒 API
+    MVP_MUSIC_KITS,
+    MVP_MUSIC_KIT_MAP,
+    getMvpKitMeta(kitId) {
+      return MVP_MUSIC_KIT_MAP[kitId] || MVP_MUSIC_KIT_MAP.default_sandstorm;
+    },
+    playMvpMusic(kitId, opts = {}) {
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      const id = MVP_MUSIC_KIT_MAP[kitId] ? kitId : 'default_sandstorm';
+      const preview = !!(opts && opts.preview);
+      const matchId = opts && opts.matchId != null ? String(opts.matchId) : '';
+      if (id === 'silent_kit') {
+        stopMvpMusicNow();
+        return { played: false, kitId: id, reason: 'silent_kit' };
+      }
+      if (S.muted) {
+        stopMvpMusicNow();
+        return { played: false, kitId: id, reason: 'muted' };
+      }
+      if (!preview && S.mvpMusicMute) {
+        stopMvpMusicNow();
+        return { played: false, kitId: id, reason: 'mvp_muted' };
+      }
+      if (!preview && matchId) {
+        if (mvpPlayedMatchIds.has(matchId)) {
+          return { played: false, kitId: id, reason: 'duplicate_match' };
+        }
+        mvpPlayedMatchIds.add(matchId);
+        if (mvpPlayedMatchIds.size > 32) {
+          const first = mvpPlayedMatchIds.values().next();
+          if (!first.done) mvpPlayedMatchIds.delete(first.value);
+        }
+      }
+      if (!ctx) api.init();
+      if (!ctx) return { played: false, kitId: id, reason: 'no_audio_ctx' };
+      if (ctx.state === 'suspended') {
+        try { api.resume(); } catch (_) { /* noop */ }
+      }
+      const list = ensureMvpKitBuffer(id);
+      if (!list || !list[0]) return { played: false, kitId: id, reason: 'no_buffer' };
+      stopMvpMusicNow();
+      try {
+        const src = ctx.createBufferSource();
+        src.buffer = list[0];
+        const g = ctx.createGain();
+        const baseVol = opts && Number.isFinite(Number(opts.vol)) ? clamp(Number(opts.vol), 0, 1.5) : 0.72;
+        g.gain.value = baseVol;
+        src.connect(g);
+        g.connect(uiBus || master || ctx.destination);
+        mvpMusicSrc = src;
+        mvpMusicGain = g;
+        mvpMusicKit = id;
+        mvpMusicPreview = preview;
+        src.onended = () => {
+          if (mvpMusicSrc === src) {
+            mvpMusicSrc = null;
+            mvpMusicGain = null;
+            mvpMusicKit = null;
+            mvpMusicPreview = false;
+          }
+          try { src.disconnect(); } catch (_) { /* noop */ }
+          try { g.disconnect(); } catch (_) { /* noop */ }
+        };
+        src.start(ctx.currentTime);
+        return { played: true, kitId: id, preview, matchId };
+      } catch (_) {
+        stopMvpMusicNow();
+        return { played: false, kitId: id, reason: 'start_failed' };
+      }
+    },
+    skipMvpMusic() {
+      return stopMvpMusicNow();
+    },
+    isMvpMusicPlaying() {
+      return !!mvpMusicSrc;
+    },
+    getMvpMusicState() {
+      return {
+        playing: !!mvpMusicSrc,
+        kitId: mvpMusicKit,
+        preview: !!mvpMusicPreview,
+        muted: !!((typeof Settings !== 'undefined' && Settings.data && (Settings.data.muted || Settings.data.mvpMusicMute))),
+      };
+    },
+    resetMvpMusicHistory() {
+      mvpPlayedMatchIds.clear();
     },
   };
   Settings.onChange((d) => api.applySettings(d));

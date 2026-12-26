@@ -1,0 +1,3810 @@
+{
+  "generatedAt": "2026-12-24T06:02:51.121Z",
+  "evidenceTier": "automated_node_physics_and_scene_audit",
+  "noCheatingPolicy": {
+    "arrivalRadiusM": 1.8,
+    "proximityCheatRemoved": true,
+    "emptyPathSkipRemoved": true,
+    "l07UsesFinalThreeMeshWorldBox3": true,
+    "l08UsesRealGameSpawnGrenadePhysics": true,
+    "l10UsesNaturalWalkCmdZeroTeleport": true
+  },
+  "all19Maps": [
+    {
+      "id": "dust",
+      "category": "tactical",
+      "ctSpawns": 31,
+      "tSpawns": 31,
+      "spawnPairs": 961,
+      "spawnSightlines": 26,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 5,
+        "timedOutCount": 3,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": null,
+        "tMidSec": 4.91,
+        "firstContactMidSec": null,
+        "ctASec": 7.3,
+        "tASec": 12.92,
+        "ctBSec": 2.91,
+        "tBSec": 10.08,
+        "ctToTSpawnSec": null,
+        "tToCtSpawnSec": null
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": false,
+          "arrivedViaSiteZone": false,
+          "timedOut": true,
+          "travelDistM": 22.99,
+          "travelTimeSec": null,
+          "finalDistM": 22.48,
+          "endPos": [
+            -0.75,
+            0,
+            -22.47
+          ],
+          "waypoints": 12
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 37.47,
+          "travelTimeSec": 4.91,
+          "finalDistM": 1.77,
+          "endPos": [
+            0.15,
+            0,
+            1.77
+          ],
+          "waypoints": 21
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 58.26,
+          "travelTimeSec": 7.3,
+          "finalDistM": 1.72,
+          "endPos": [
+            34.09,
+            1.1,
+            -33.67
+          ],
+          "waypoints": 33
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 98.37,
+          "travelTimeSec": 12.92,
+          "finalDistM": 1.7,
+          "endPos": [
+            34.2,
+            1.1,
+            -33.8
+          ],
+          "waypoints": 61
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 22.29,
+          "travelTimeSec": 2.91,
+          "finalDistM": 1.72,
+          "endPos": [
+            -28.32,
+            0,
+            -32.39
+          ],
+          "waypoints": 13
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 79.24,
+          "travelTimeSec": 10.08,
+          "finalDistM": 1.79,
+          "endPos": [
+            -29.99,
+            0,
+            -30.21
+          ],
+          "waypoints": 129
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": false,
+          "arrivedViaSiteZone": false,
+          "timedOut": true,
+          "travelDistM": 23.22,
+          "travelTimeSec": null,
+          "finalDistM": 56.7,
+          "endPos": [
+            -1.25,
+            0,
+            -22.47
+          ],
+          "waypoints": 53
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": false,
+          "arrivedViaSiteZone": false,
+          "timedOut": true,
+          "travelDistM": 61.19,
+          "travelTimeSec": null,
+          "finalDistM": 22.72,
+          "endPos": [
+            -1.25,
+            0,
+            -21.53
+          ],
+          "waypoints": 44
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 14,
+          "doors": 3,
+          "coverProps": 2,
+          "decorProps": 3,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "dust_glass_a_short",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [
+          {
+            "id": "dust_door_mid",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": [
+          {
+            "id": "dust_barricade_1",
+            "driftM": 0.0004,
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "frost",
+      "category": "tactical",
+      "ctSpawns": 26,
+      "tSpawns": 35,
+      "spawnPairs": 910,
+      "spawnSightlines": 199,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 5.08,
+        "tMidSec": 5.98,
+        "firstContactMidSec": 5.08,
+        "ctASec": 6.33,
+        "tASec": 12.22,
+        "ctBSec": 3.19,
+        "tBSec": 8.03,
+        "ctToTSpawnSec": 11.27,
+        "tToCtSpawnSec": 10.81
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 40,
+          "travelTimeSec": 5.08,
+          "finalDistM": 1.76,
+          "endPos": [
+            3.01,
+            0,
+            -3.76
+          ],
+          "waypoints": 8
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 46.64,
+          "travelTimeSec": 5.98,
+          "finalDistM": 1.76,
+          "endPos": [
+            2.81,
+            0,
+            -0.25
+          ],
+          "waypoints": 47
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 45.84,
+          "travelTimeSec": 6.33,
+          "finalDistM": 1.69,
+          "endPos": [
+            29.37,
+            0.9,
+            -29.46
+          ],
+          "waypoints": 16
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 93.08,
+          "travelTimeSec": 12.22,
+          "finalDistM": 1.79,
+          "endPos": [
+            29.27,
+            0.9,
+            -29.48
+          ],
+          "waypoints": 72
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 24.96,
+          "travelTimeSec": 3.19,
+          "finalDistM": 1.76,
+          "endPos": [
+            -28.38,
+            0,
+            -27.68
+          ],
+          "waypoints": 11
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 63.91,
+          "travelTimeSec": 8.03,
+          "finalDistM": 1.71,
+          "endPos": [
+            -29.24,
+            0,
+            -25.46
+          ],
+          "waypoints": 72
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 88.13,
+          "travelTimeSec": 11.27,
+          "finalDistM": 1.71,
+          "endPos": [
+            -16.17,
+            0,
+            30.93
+          ],
+          "waypoints": 94
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 87.19,
+          "travelTimeSec": 10.81,
+          "finalDistM": 1.78,
+          "endPos": [
+            -7.65,
+            0,
+            -38.76
+          ],
+          "waypoints": 100
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 11,
+          "doors": 2,
+          "coverProps": 2,
+          "decorProps": 2,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "frost_glass_b_obs",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [
+          {
+            "id": "frost_door_core_n",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": [
+          {
+            "id": "frost_barricade_1",
+            "driftM": 0.0004,
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "harbor",
+      "category": "tactical",
+      "ctSpawns": 30,
+      "tSpawns": 36,
+      "spawnPairs": 1080,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 6.63,
+        "tMidSec": 4.67,
+        "firstContactMidSec": 4.67,
+        "ctASec": 5.22,
+        "tASec": 11.81,
+        "ctBSec": 3.33,
+        "tBSec": 8.44,
+        "ctToTSpawnSec": 11.08,
+        "tToCtSpawnSec": 10.97
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 49.22,
+          "travelTimeSec": 6.63,
+          "finalDistM": 1.74,
+          "endPos": [
+            1.08,
+            0,
+            0.64
+          ],
+          "waypoints": 64
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 37.05,
+          "travelTimeSec": 4.67,
+          "finalDistM": 1.75,
+          "endPos": [
+            -1.56,
+            0,
+            2.8
+          ],
+          "waypoints": 20
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 42.43,
+          "travelTimeSec": 5.22,
+          "finalDistM": 1.69,
+          "endPos": [
+            31.82,
+            0.9,
+            -31.21
+          ],
+          "waypoints": 4
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 90.35,
+          "travelTimeSec": 11.81,
+          "finalDistM": 1.75,
+          "endPos": [
+            33.68,
+            0.9,
+            -28.39
+          ],
+          "waypoints": 38
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 26.21,
+          "travelTimeSec": 3.33,
+          "finalDistM": 1.69,
+          "endPos": [
+            -29.55,
+            0,
+            -29.88
+          ],
+          "waypoints": 20
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 67.32,
+          "travelTimeSec": 8.44,
+          "finalDistM": 1.69,
+          "endPos": [
+            -30.64,
+            0,
+            -27.35
+          ],
+          "waypoints": 64
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 88.12,
+          "travelTimeSec": 11.08,
+          "finalDistM": 1.78,
+          "endPos": [
+            -17.05,
+            0,
+            33.11
+          ],
+          "waypoints": 94
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 87.78,
+          "travelTimeSec": 10.97,
+          "finalDistM": 1.7,
+          "endPos": [
+            -8.7,
+            0,
+            -40.95
+          ],
+          "waypoints": 92
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 9,
+          "doors": 2,
+          "coverProps": 2,
+          "decorProps": 3,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "harbor_wood_b_panel",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [
+          {
+            "id": "harbor_door_b_customs",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": [
+          {
+            "id": "harbor_barricade_1",
+            "driftM": 0.0004,
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "mars",
+      "category": "tactical",
+      "ctSpawns": 30,
+      "tSpawns": 35,
+      "spawnPairs": 1050,
+      "spawnSightlines": 620,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 5.42,
+        "tMidSec": 4.8,
+        "firstContactMidSec": 4.8,
+        "ctASec": 5.45,
+        "tASec": 11.38,
+        "ctBSec": 3.44,
+        "tBSec": 10.05,
+        "ctToTSpawnSec": 10.3,
+        "tToCtSpawnSec": 10.58
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 43.59,
+          "travelTimeSec": 5.42,
+          "finalDistM": 1.77,
+          "endPos": [
+            0.08,
+            0,
+            -1.76
+          ],
+          "waypoints": 19
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 38.08,
+          "travelTimeSec": 4.8,
+          "finalDistM": 1.71,
+          "endPos": [
+            -0.08,
+            0,
+            1.7
+          ],
+          "waypoints": 12
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 44.24,
+          "travelTimeSec": 5.45,
+          "finalDistM": 1.7,
+          "endPos": [
+            30.69,
+            1,
+            -32.08
+          ],
+          "waypoints": 10
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 90.94,
+          "travelTimeSec": 11.38,
+          "finalDistM": 1.75,
+          "endPos": [
+            32.09,
+            1,
+            -29.25
+          ],
+          "waypoints": 28
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 26.46,
+          "travelTimeSec": 3.44,
+          "finalDistM": 1.7,
+          "endPos": [
+            -27.98,
+            0.95,
+            -28.7
+          ],
+          "waypoints": 10
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 79.39,
+          "travelTimeSec": 10.05,
+          "finalDistM": 1.74,
+          "endPos": [
+            -26.81,
+            0.95,
+            -28.27
+          ],
+          "waypoints": 99
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 81.79,
+          "travelTimeSec": 10.3,
+          "finalDistM": 1.74,
+          "endPos": [
+            -12.42,
+            0,
+            32.76
+          ],
+          "waypoints": 82
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 82.14,
+          "travelTimeSec": 10.58,
+          "finalDistM": 1.76,
+          "endPos": [
+            -11.39,
+            0,
+            -40.79
+          ],
+          "waypoints": 102
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 10,
+          "doors": 2,
+          "coverProps": 1,
+          "decorProps": 2,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "mars_wood_mid_panel",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [
+          {
+            "id": "mars_door_b_airlock",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": [
+          {
+            "id": "mars_drum_1",
+            "driftM": 0.0004,
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "ship",
+      "category": "tactical",
+      "ctSpawns": 24,
+      "tSpawns": 24,
+      "spawnPairs": 576,
+      "spawnSightlines": 36,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 4.97,
+        "tMidSec": 4.81,
+        "firstContactMidSec": 4.81,
+        "ctASec": 4.36,
+        "tASec": 7,
+        "ctBSec": 2.89,
+        "tBSec": 6.39,
+        "ctToTSpawnSec": 9.23,
+        "tToCtSpawnSec": 9.25
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 39.71,
+          "travelTimeSec": 4.97,
+          "finalDistM": 1.68,
+          "endPos": [
+            -0.15,
+            0,
+            -1.67
+          ],
+          "waypoints": 9
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 37.07,
+          "travelTimeSec": 4.81,
+          "finalDistM": 1.71,
+          "endPos": [
+            -0.15,
+            0,
+            1.7
+          ],
+          "waypoints": 19
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 33,
+          "travelTimeSec": 4.36,
+          "finalDistM": 1.78,
+          "endPos": [
+            13.71,
+            0,
+            -15.48
+          ],
+          "waypoints": 14
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 55.03,
+          "travelTimeSec": 7,
+          "finalDistM": 1.76,
+          "endPos": [
+            14.67,
+            0,
+            -12.82
+          ],
+          "waypoints": 28
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 22.13,
+          "travelTimeSec": 2.89,
+          "finalDistM": 1.71,
+          "endPos": [
+            -7.18,
+            0,
+            -18.07
+          ],
+          "waypoints": 9
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 50.16,
+          "travelTimeSec": 6.39,
+          "finalDistM": 1.78,
+          "endPos": [
+            -7.23,
+            0,
+            -14.88
+          ],
+          "waypoints": 59
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.28,
+          "travelTimeSec": 9.23,
+          "finalDistM": 1.78,
+          "endPos": [
+            -10.27,
+            0,
+            32.26
+          ],
+          "waypoints": 87
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 72.68,
+          "travelTimeSec": 9.25,
+          "finalDistM": 1.73,
+          "endPos": [
+            -8.87,
+            0,
+            -36.81
+          ],
+          "waypoints": 78
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": false,
+        "counts": {
+          "breakables": 0,
+          "doors": 0,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "parityOk": true,
+        "note": "Static map without breakables/doors/coverProps/gravityZones"
+      }
+    },
+    {
+      "id": "biolab",
+      "category": "tactical",
+      "ctSpawns": 24,
+      "tSpawns": 21,
+      "spawnPairs": 504,
+      "spawnSightlines": 273,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 7,
+        "timedOutCount": 1,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 27.22,
+        "tMidSec": 7.11,
+        "firstContactMidSec": 7.11,
+        "ctASec": 6.05,
+        "tASec": null,
+        "ctBSec": 3.39,
+        "tBSec": 9.25,
+        "ctToTSpawnSec": 9.39,
+        "tToCtSpawnSec": 9.39
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 262.7,
+          "travelTimeSec": 27.22,
+          "finalDistM": 1.71,
+          "endPos": [
+            -1.46,
+            4,
+            -3.39
+          ],
+          "waypoints": 37
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 57.03,
+          "travelTimeSec": 7.11,
+          "finalDistM": 1.79,
+          "endPos": [
+            -1.44,
+            4,
+            -3.25
+          ],
+          "waypoints": 71
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 47.56,
+          "travelTimeSec": 6.05,
+          "finalDistM": 1.72,
+          "endPos": [
+            26.4,
+            0,
+            -16.63
+          ],
+          "waypoints": 4
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": false,
+          "arrivedViaSiteZone": false,
+          "timedOut": true,
+          "travelDistM": 122.31,
+          "travelTimeSec": null,
+          "finalDistM": 42.72,
+          "endPos": [
+            0.25,
+            0,
+            16.47
+          ],
+          "waypoints": 9
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 26.36,
+          "travelTimeSec": 3.39,
+          "finalDistM": 1.72,
+          "endPos": [
+            -26.56,
+            0,
+            -16.94
+          ],
+          "waypoints": 3
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 71.14,
+          "travelTimeSec": 9.25,
+          "finalDistM": 1.74,
+          "endPos": [
+            -28.96,
+            0,
+            -14.55
+          ],
+          "waypoints": 5
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.86,
+          "travelTimeSec": 9.39,
+          "finalDistM": 1.69,
+          "endPos": [
+            -12.57,
+            0,
+            32.41
+          ],
+          "waypoints": 33
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.86,
+          "travelTimeSec": 9.39,
+          "finalDistM": 1.73,
+          "endPos": [
+            -14.48,
+            0,
+            -38.34
+          ],
+          "waypoints": 33
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 8,
+          "doors": 0,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "biolab_obs_g2",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [],
+        "propDetails": []
+      }
+    },
+    {
+      "id": "orbital",
+      "category": "parkour",
+      "ctSpawns": 4,
+      "tSpawns": 4,
+      "spawnPairs": 16,
+      "spawnSightlines": 12,
+      "routeSummary": {
+        "applicable": false,
+        "reason": "Parkour obstacle course (no tactical bomb sites or team rotation lanes)",
+        "parkourCheckpoints": 0
+      },
+      "timings": null,
+      "routes": [],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 2,
+          "doors": 0,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "orbital_glass_2",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [],
+        "propDetails": []
+      }
+    },
+    {
+      "id": "citadel",
+      "category": "tactical",
+      "ctSpawns": 21,
+      "tSpawns": 21,
+      "spawnPairs": 441,
+      "spawnSightlines": 85,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 4.19,
+        "tMidSec": 3.69,
+        "firstContactMidSec": 3.69,
+        "ctASec": 6.06,
+        "tASec": 5.81,
+        "ctBSec": 4.08,
+        "tBSec": 3.52,
+        "ctToTSpawnSec": 7.53,
+        "tToCtSpawnSec": 7.53
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 32.55,
+          "travelTimeSec": 4.19,
+          "finalDistM": 1.75,
+          "endPos": [
+            -0.84,
+            0,
+            -1.54
+          ],
+          "waypoints": 8
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 27.98,
+          "travelTimeSec": 3.69,
+          "finalDistM": 1.69,
+          "endPos": [
+            -0.78,
+            0,
+            1.5
+          ],
+          "waypoints": 3
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 47.65,
+          "travelTimeSec": 6.06,
+          "finalDistM": 2.96,
+          "endPos": [
+            25.31,
+            0,
+            -2.88
+          ],
+          "waypoints": 15
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 45.27,
+          "travelTimeSec": 5.81,
+          "finalDistM": 2.92,
+          "endPos": [
+            25.33,
+            0,
+            2.85
+          ],
+          "waypoints": 13
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 31.94,
+          "travelTimeSec": 4.08,
+          "finalDistM": 2.98,
+          "endPos": [
+            -26.25,
+            0,
+            -2.97
+          ],
+          "waypoints": 6
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 27.37,
+          "travelTimeSec": 3.52,
+          "finalDistM": 2.97,
+          "endPos": [
+            -25.45,
+            0,
+            2.92
+          ],
+          "waypoints": 7
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 58.84,
+          "travelTimeSec": 7.53,
+          "finalDistM": 1.76,
+          "endPos": [
+            -12.08,
+            0,
+            24.74
+          ],
+          "waypoints": 21
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 58.81,
+          "travelTimeSec": 7.53,
+          "finalDistM": 1.8,
+          "endPos": [
+            -12.07,
+            0,
+            -29.7
+          ],
+          "waypoints": 21
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 4,
+          "doors": 0,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "citadel_glass_ne",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [],
+        "propDetails": []
+      }
+    },
+    {
+      "id": "iwanna",
+      "category": "parkour",
+      "ctSpawns": 4,
+      "tSpawns": 4,
+      "spawnPairs": 16,
+      "spawnSightlines": 16,
+      "routeSummary": {
+        "applicable": false,
+        "reason": "Parkour obstacle course (no tactical bomb sites or team rotation lanes)",
+        "parkourCheckpoints": 0
+      },
+      "timings": null,
+      "routes": [],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 0,
+          "doors": 0,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 1
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [],
+        "doorDetails": [],
+        "propDetails": []
+      }
+    },
+    {
+      "id": "neon_harbor",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 5.44,
+        "tMidSec": 5.08,
+        "firstContactMidSec": 5.08,
+        "ctASec": 5.13,
+        "tASec": 9.11,
+        "ctBSec": 3,
+        "tBSec": 7.45,
+        "ctToTSpawnSec": 9.25,
+        "tToCtSpawnSec": 9.31
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 43.05,
+          "travelTimeSec": 5.44,
+          "finalDistM": 1.71,
+          "endPos": [
+            1.05,
+            0,
+            -1.42
+          ],
+          "waypoints": 11
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 40.04,
+          "travelTimeSec": 5.08,
+          "finalDistM": 1.78,
+          "endPos": [
+            1.01,
+            0,
+            1.48
+          ],
+          "waypoints": 11
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 40.41,
+          "travelTimeSec": 5.13,
+          "finalDistM": 1.72,
+          "endPos": [
+            24.61,
+            0,
+            -23.67
+          ],
+          "waypoints": 8
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 72.32,
+          "travelTimeSec": 9.11,
+          "finalDistM": 1.78,
+          "endPos": [
+            23.73,
+            0,
+            -20.75
+          ],
+          "waypoints": 15
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 23.3,
+          "travelTimeSec": 3,
+          "finalDistM": 2.98,
+          "endPos": [
+            -26.64,
+            0,
+            -23.37
+          ],
+          "waypoints": 15
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 58.89,
+          "travelTimeSec": 7.45,
+          "finalDistM": 2.96,
+          "endPos": [
+            -26.73,
+            0,
+            -20.85
+          ],
+          "waypoints": 23
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.97,
+          "travelTimeSec": 9.25,
+          "finalDistM": 1.69,
+          "endPos": [
+            -13.25,
+            0,
+            33.86
+          ],
+          "waypoints": 14
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.86,
+          "travelTimeSec": 9.31,
+          "finalDistM": 1.79,
+          "endPos": [
+            -12.84,
+            0,
+            -36.92
+          ],
+          "waypoints": 14
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 2,
+          "doors": 2,
+          "coverProps": 1,
+          "decorProps": 1,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "nh_shop_glass_2",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [
+          {
+            "id": "nh_alley_door_n",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": [
+          {
+            "id": "nh_barricade_1",
+            "driftM": 0.0004,
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "polar_outpost",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 5.34,
+        "tMidSec": 5.13,
+        "firstContactMidSec": 5.13,
+        "ctASec": 5.13,
+        "tASec": 9.03,
+        "ctBSec": 2.33,
+        "tBSec": 7.63,
+        "ctToTSpawnSec": 9.27,
+        "tToCtSpawnSec": 9.13
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 41.9,
+          "travelTimeSec": 5.34,
+          "finalDistM": 1.69,
+          "endPos": [
+            -0.7,
+            0,
+            -1.54
+          ],
+          "waypoints": 8
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 39.39,
+          "travelTimeSec": 5.13,
+          "finalDistM": 1.73,
+          "endPos": [
+            -0.31,
+            0,
+            1.7
+          ],
+          "waypoints": 9
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 41.05,
+          "travelTimeSec": 5.13,
+          "finalDistM": 1.72,
+          "endPos": [
+            24.3,
+            0,
+            -22.22
+          ],
+          "waypoints": 8
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 72.05,
+          "travelTimeSec": 9.03,
+          "finalDistM": 1.72,
+          "endPos": [
+            25.31,
+            0,
+            -20.42
+          ],
+          "waypoints": 11
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 17.7,
+          "travelTimeSec": 2.33,
+          "finalDistM": 1.75,
+          "endPos": [
+            -24.74,
+            0,
+            -26.21
+          ],
+          "waypoints": 2
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 60.72,
+          "travelTimeSec": 7.63,
+          "finalDistM": 1.69,
+          "endPos": [
+            -25.75,
+            0,
+            -23.33
+          ],
+          "waypoints": 17
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 74.09,
+          "travelTimeSec": 9.27,
+          "finalDistM": 1.75,
+          "endPos": [
+            -13.36,
+            0,
+            33.9
+          ],
+          "waypoints": 15
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 74.08,
+          "travelTimeSec": 9.13,
+          "finalDistM": 1.73,
+          "endPos": [
+            -12.86,
+            0,
+            -37
+          ],
+          "waypoints": 15
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 1,
+          "doors": 2,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [],
+        "doorDetails": [
+          {
+            "id": "polar_flank_door_n",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": []
+      }
+    },
+    {
+      "id": "skyline",
+      "category": "tactical",
+      "ctSpawns": 21,
+      "tSpawns": 21,
+      "spawnPairs": 441,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 6.11,
+        "tMidSec": 3.83,
+        "firstContactMidSec": 3.83,
+        "ctASec": 5.78,
+        "tASec": 9.95,
+        "ctBSec": 3.16,
+        "tBSec": 7.17,
+        "ctToTSpawnSec": 9.28,
+        "tToCtSpawnSec": 9.53
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 48.46,
+          "travelTimeSec": 6.11,
+          "finalDistM": 1.73,
+          "endPos": [
+            -0.99,
+            0,
+            6.58
+          ],
+          "waypoints": 18
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 29.72,
+          "travelTimeSec": 3.83,
+          "finalDistM": 1.7,
+          "endPos": [
+            -0.98,
+            0,
+            9.39
+          ],
+          "waypoints": 8
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 44.23,
+          "travelTimeSec": 5.78,
+          "finalDistM": 1.77,
+          "endPos": [
+            27.13,
+            0,
+            -21.54
+          ],
+          "waypoints": 17
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 74.04,
+          "travelTimeSec": 9.95,
+          "finalDistM": 1.78,
+          "endPos": [
+            26.87,
+            0,
+            -18.63
+          ],
+          "waypoints": 17
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 23.57,
+          "travelTimeSec": 3.16,
+          "finalDistM": 1.76,
+          "endPos": [
+            -27.38,
+            0,
+            -21.65
+          ],
+          "waypoints": 9
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 56.65,
+          "travelTimeSec": 7.17,
+          "finalDistM": 1.76,
+          "endPos": [
+            -27.29,
+            0,
+            -18.39
+          ],
+          "waypoints": 11
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 74.26,
+          "travelTimeSec": 9.28,
+          "finalDistM": 1.77,
+          "endPos": [
+            -13.42,
+            0,
+            32.95
+          ],
+          "waypoints": 11
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 75.86,
+          "travelTimeSec": 9.53,
+          "finalDistM": 1.74,
+          "endPos": [
+            -12.83,
+            0,
+            -37.47
+          ],
+          "waypoints": 17
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 21,
+          "doors": 2,
+          "coverProps": 2,
+          "decorProps": 2,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "skyline_vent_b",
+            "hostStage": 1,
+            "guestStage": 1,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [
+          {
+            "id": "skyline_door_mid_w",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": [
+          {
+            "id": "skyline_barricade_1",
+            "driftM": 0.0004,
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "abandoned_mall",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 6,
+        "tMidSec": 4.06,
+        "firstContactMidSec": 4.06,
+        "ctASec": 5.63,
+        "tASec": 8.69,
+        "ctBSec": 3.17,
+        "tBSec": 7.08,
+        "ctToTSpawnSec": 9.11,
+        "tToCtSpawnSec": 8.97
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 48.25,
+          "travelTimeSec": 6,
+          "finalDistM": 1.79,
+          "endPos": [
+            -1.45,
+            0,
+            5.94
+          ],
+          "waypoints": 24
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 31.79,
+          "travelTimeSec": 4.06,
+          "finalDistM": 1.8,
+          "endPos": [
+            -1.1,
+            0,
+            8.42
+          ],
+          "waypoints": 7
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 44.22,
+          "travelTimeSec": 5.63,
+          "finalDistM": 1.79,
+          "endPos": [
+            25.34,
+            0,
+            -18.68
+          ],
+          "waypoints": 6
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 69.48,
+          "travelTimeSec": 8.69,
+          "finalDistM": 1.72,
+          "endPos": [
+            25.79,
+            0,
+            -16.78
+          ],
+          "waypoints": 22
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 24.47,
+          "travelTimeSec": 3.17,
+          "finalDistM": 1.73,
+          "endPos": [
+            -25.37,
+            0,
+            -18.59
+          ],
+          "waypoints": 9
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 55.8,
+          "travelTimeSec": 7.08,
+          "finalDistM": 1.77,
+          "endPos": [
+            -26.26,
+            0,
+            -16.39
+          ],
+          "waypoints": 10
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 72.87,
+          "travelTimeSec": 9.11,
+          "finalDistM": 1.72,
+          "endPos": [
+            -12.9,
+            0,
+            33.54
+          ],
+          "waypoints": 19
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 72.87,
+          "travelTimeSec": 8.97,
+          "finalDistM": 1.73,
+          "endPos": [
+            -12.64,
+            0,
+            -36.89
+          ],
+          "waypoints": 19
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 2,
+          "doors": 0,
+          "coverProps": 2,
+          "decorProps": 2,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "mall_rail_s",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [],
+        "propDetails": [
+          {
+            "id": "mall_drum_1",
+            "driftM": 0.0004,
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "subway_station",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 6.38,
+        "tMidSec": 6,
+        "firstContactMidSec": 6,
+        "ctASec": 5.28,
+        "tASec": 9.69,
+        "ctBSec": 2.7,
+        "tBSec": 6.67,
+        "ctToTSpawnSec": 9.13,
+        "tToCtSpawnSec": 9.13
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 50.79,
+          "travelTimeSec": 6.38,
+          "finalDistM": 1.71,
+          "endPos": [
+            0.07,
+            -1.2,
+            -1.71
+          ],
+          "waypoints": 29
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 47.46,
+          "travelTimeSec": 6,
+          "finalDistM": 1.72,
+          "endPos": [
+            -0.04,
+            -1.2,
+            1.72
+          ],
+          "waypoints": 27
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 41.58,
+          "travelTimeSec": 5.28,
+          "finalDistM": 2.96,
+          "endPos": [
+            23.64,
+            0,
+            -20.94
+          ],
+          "waypoints": 18
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 76.76,
+          "travelTimeSec": 9.69,
+          "finalDistM": 2.92,
+          "endPos": [
+            24.56,
+            0,
+            -15.13
+          ],
+          "waypoints": 79
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 21.08,
+          "travelTimeSec": 2.7,
+          "finalDistM": 2.9,
+          "endPos": [
+            -21.71,
+            0,
+            -19.79
+          ],
+          "waypoints": 4
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 52.95,
+          "travelTimeSec": 6.67,
+          "finalDistM": 2.93,
+          "endPos": [
+            -21.91,
+            0,
+            -15.94
+          ],
+          "waypoints": 11
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 74.1,
+          "travelTimeSec": 9.13,
+          "finalDistM": 1.75,
+          "endPos": [
+            -13.37,
+            0,
+            33.91
+          ],
+          "waypoints": 15
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 74.08,
+          "travelTimeSec": 9.13,
+          "finalDistM": 1.73,
+          "endPos": [
+            -12.86,
+            0,
+            -37
+          ],
+          "waypoints": 15
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 0,
+          "doors": 2,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [],
+        "doorDetails": [
+          {
+            "id": "sub_svc_w",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": []
+      }
+    },
+    {
+      "id": "island_resort",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 5.44,
+        "tMidSec": 4.06,
+        "firstContactMidSec": 4.06,
+        "ctASec": 5.03,
+        "tASec": 7.83,
+        "ctBSec": 2.33,
+        "tBSec": 6.27,
+        "ctToTSpawnSec": 8.48,
+        "tToCtSpawnSec": 8.48
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 43.7,
+          "travelTimeSec": 5.44,
+          "finalDistM": 1.78,
+          "endPos": [
+            -1.63,
+            0,
+            4.28
+          ],
+          "waypoints": 13
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 31.47,
+          "travelTimeSec": 4.06,
+          "finalDistM": 1.68,
+          "endPos": [
+            -0.98,
+            0,
+            6.36
+          ],
+          "waypoints": 7
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 38.97,
+          "travelTimeSec": 5.03,
+          "finalDistM": 2.91,
+          "endPos": [
+            21.4,
+            0,
+            -20.85
+          ],
+          "waypoints": 40
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 62.28,
+          "travelTimeSec": 7.83,
+          "finalDistM": 2.91,
+          "endPos": [
+            21.12,
+            0,
+            -15.22
+          ],
+          "waypoints": 17
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 17.56,
+          "travelTimeSec": 2.33,
+          "finalDistM": 2.94,
+          "endPos": [
+            -19.58,
+            0,
+            -19.66
+          ],
+          "waypoints": 3
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": true,
+          "timedOut": false,
+          "travelDistM": 49.69,
+          "travelTimeSec": 6.27,
+          "finalDistM": 2.91,
+          "endPos": [
+            -19.97,
+            0,
+            -15.91
+          ],
+          "waypoints": 10
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 67.76,
+          "travelTimeSec": 8.48,
+          "finalDistM": 1.71,
+          "endPos": [
+            -13.23,
+            0,
+            31.32
+          ],
+          "waypoints": 14
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 67.74,
+          "travelTimeSec": 8.48,
+          "finalDistM": 1.74,
+          "endPos": [
+            -12.78,
+            0,
+            -33.95
+          ],
+          "waypoints": 14
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 0,
+          "doors": 0,
+          "coverProps": 1,
+          "decorProps": 1,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [],
+        "doorDetails": [],
+        "propDetails": [
+          {
+            "id": "island_barrel_1",
+            "driftM": 0.0004,
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "foundry_factory",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 5.33,
+        "tMidSec": 4.88,
+        "firstContactMidSec": 4.88,
+        "ctASec": 5.59,
+        "tASec": 9.03,
+        "ctBSec": 2.91,
+        "tBSec": 7.08,
+        "ctToTSpawnSec": 9.25,
+        "tToCtSpawnSec": 9.25
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 41.78,
+          "travelTimeSec": 5.33,
+          "finalDistM": 1.77,
+          "endPos": [
+            -0.98,
+            0,
+            -1.47
+          ],
+          "waypoints": 8
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 38.95,
+          "travelTimeSec": 4.88,
+          "finalDistM": 1.7,
+          "endPos": [
+            -0.57,
+            0,
+            1.6
+          ],
+          "waypoints": 8
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 44.18,
+          "travelTimeSec": 5.59,
+          "finalDistM": 1.76,
+          "endPos": [
+            24.61,
+            0,
+            -21.08
+          ],
+          "waypoints": 41
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 71.85,
+          "travelTimeSec": 9.03,
+          "finalDistM": 1.69,
+          "endPos": [
+            24.7,
+            0,
+            -18.93
+          ],
+          "waypoints": 24
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 22.48,
+          "travelTimeSec": 2.91,
+          "finalDistM": 1.75,
+          "endPos": [
+            -24.54,
+            0,
+            -20.96
+          ],
+          "waypoints": 11
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 55.9,
+          "travelTimeSec": 7.08,
+          "finalDistM": 1.71,
+          "endPos": [
+            -25.81,
+            0,
+            -18.3
+          ],
+          "waypoints": 22
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.97,
+          "travelTimeSec": 9.25,
+          "finalDistM": 1.69,
+          "endPos": [
+            -13.25,
+            0,
+            33.86
+          ],
+          "waypoints": 28
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.94,
+          "travelTimeSec": 9.25,
+          "finalDistM": 1.71,
+          "endPos": [
+            -12.81,
+            0,
+            -36.99
+          ],
+          "waypoints": 28
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": false,
+        "counts": {
+          "breakables": 0,
+          "doors": 0,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "parityOk": true,
+        "note": "Static map without breakables/doors/coverProps/gravityZones"
+      }
+    },
+    {
+      "id": "ancient_courtyard",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 6.66,
+        "tMidSec": 4.47,
+        "firstContactMidSec": 4.47,
+        "ctASec": 5.25,
+        "tASec": 8.7,
+        "ctBSec": 2.75,
+        "tBSec": 6.97,
+        "ctToTSpawnSec": 9.17,
+        "tToCtSpawnSec": 9.05
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 51.83,
+          "travelTimeSec": 6.66,
+          "finalDistM": 1.77,
+          "endPos": [
+            -1.39,
+            0,
+            5.9
+          ],
+          "waypoints": 32
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 33.91,
+          "travelTimeSec": 4.47,
+          "finalDistM": 1.69,
+          "endPos": [
+            -0.55,
+            0,
+            8.6
+          ],
+          "waypoints": 17
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 42.06,
+          "travelTimeSec": 5.25,
+          "finalDistM": 1.78,
+          "endPos": [
+            24.03,
+            0,
+            -21.49
+          ],
+          "waypoints": 39
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 70.21,
+          "travelTimeSec": 8.7,
+          "finalDistM": 1.74,
+          "endPos": [
+            24.95,
+            0,
+            -18.26
+          ],
+          "waypoints": 17
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 21.13,
+          "travelTimeSec": 2.75,
+          "finalDistM": 1.74,
+          "endPos": [
+            -24.87,
+            0,
+            -21.74
+          ],
+          "waypoints": 5
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 55.45,
+          "travelTimeSec": 6.97,
+          "finalDistM": 1.77,
+          "endPos": [
+            -25.09,
+            0,
+            -18.23
+          ],
+          "waypoints": 9
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.36,
+          "travelTimeSec": 9.17,
+          "finalDistM": 1.79,
+          "endPos": [
+            -13.21,
+            0,
+            33.69
+          ],
+          "waypoints": 68
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.48,
+          "travelTimeSec": 9.05,
+          "finalDistM": 1.68,
+          "endPos": [
+            -12.71,
+            0,
+            -36.98
+          ],
+          "waypoints": 68
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": false,
+        "counts": {
+          "breakables": 0,
+          "doors": 0,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "parityOk": true,
+        "note": "Static map without breakables/doors/coverProps/gravityZones"
+      }
+    },
+    {
+      "id": "abyssal_base",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 6.03,
+        "tMidSec": 4.41,
+        "firstContactMidSec": 4.41,
+        "ctASec": 5.19,
+        "tASec": 8.75,
+        "ctBSec": 2.66,
+        "tBSec": 7.06,
+        "ctToTSpawnSec": 9.09,
+        "tToCtSpawnSec": 9.25
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 48.59,
+          "travelTimeSec": 6.03,
+          "finalDistM": 1.8,
+          "endPos": [
+            -1.29,
+            0,
+            4.74
+          ],
+          "waypoints": 13
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 34.39,
+          "travelTimeSec": 4.41,
+          "finalDistM": 1.69,
+          "endPos": [
+            -0.81,
+            0,
+            7.48
+          ],
+          "waypoints": 14
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 41.46,
+          "travelTimeSec": 5.19,
+          "finalDistM": 1.8,
+          "endPos": [
+            22.93,
+            0,
+            -21.45
+          ],
+          "waypoints": 34
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 69.21,
+          "travelTimeSec": 8.75,
+          "finalDistM": 1.71,
+          "endPos": [
+            22.84,
+            0,
+            -18.74
+          ],
+          "waypoints": 15
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 20.37,
+          "travelTimeSec": 2.66,
+          "finalDistM": 1.68,
+          "endPos": [
+            -23.09,
+            0,
+            -21.41
+          ],
+          "waypoints": 2
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 57.05,
+          "travelTimeSec": 7.06,
+          "finalDistM": 1.71,
+          "endPos": [
+            -22.66,
+            0,
+            -18.95
+          ],
+          "waypoints": 9
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.86,
+          "travelTimeSec": 9.09,
+          "finalDistM": 1.78,
+          "endPos": [
+            -13.31,
+            0,
+            33.79
+          ],
+          "waypoints": 14
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.94,
+          "travelTimeSec": 9.25,
+          "finalDistM": 1.71,
+          "endPos": [
+            -12.81,
+            0,
+            -36.99
+          ],
+          "waypoints": 14
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 4,
+          "doors": 2,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 0
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [
+          {
+            "id": "abyss_int_glass_e",
+            "hostStage": 2,
+            "guestStage": 2,
+            "broken": true,
+            "ok": true
+          }
+        ],
+        "doorDetails": [
+          {
+            "id": "abyss_airlock_n",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": []
+      }
+    },
+    {
+      "id": "lost_station",
+      "category": "tactical",
+      "ctSpawns": 14,
+      "tSpawns": 14,
+      "spawnPairs": 196,
+      "spawnSightlines": 0,
+      "routeSummary": {
+        "applicable": true,
+        "totalRoutes": 8,
+        "arrivedCount": 8,
+        "timedOutCount": 0,
+        "unreachableCount": 0
+      },
+      "timings": {
+        "ctMidSec": 6.13,
+        "tMidSec": 4.33,
+        "firstContactMidSec": 4.33,
+        "ctASec": 5.88,
+        "tASec": 8.97,
+        "ctBSec": 3.25,
+        "tBSec": 7.13,
+        "ctToTSpawnSec": 9.33,
+        "tToCtSpawnSec": 9.25
+      },
+      "routes": [
+        {
+          "label": "CT->mid",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 48.24,
+          "travelTimeSec": 6.13,
+          "finalDistM": 1.8,
+          "endPos": [
+            -1.33,
+            0,
+            4.78
+          ],
+          "waypoints": 12
+        },
+        {
+          "label": "T->mid",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 33.86,
+          "travelTimeSec": 4.33,
+          "finalDistM": 1.69,
+          "endPos": [
+            -1.02,
+            0,
+            7.35
+          ],
+          "waypoints": 7
+        },
+        {
+          "label": "CT->A",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 45.89,
+          "travelTimeSec": 5.88,
+          "finalDistM": 1.78,
+          "endPos": [
+            27.5,
+            0,
+            -20.96
+          ],
+          "waypoints": 39
+        },
+        {
+          "label": "T->A",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 72.58,
+          "travelTimeSec": 8.97,
+          "finalDistM": 1.78,
+          "endPos": [
+            25.24,
+            0,
+            -18.4
+          ],
+          "waypoints": 31
+        },
+        {
+          "label": "CT->B",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 23.97,
+          "travelTimeSec": 3.25,
+          "finalDistM": 1.78,
+          "endPos": [
+            -27.36,
+            0,
+            -21.16
+          ],
+          "waypoints": 10
+        },
+        {
+          "label": "T->B",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 56.72,
+          "travelTimeSec": 7.13,
+          "finalDistM": 1.75,
+          "endPos": [
+            -25.23,
+            0,
+            -18.43
+          ],
+          "waypoints": 21
+        },
+        {
+          "label": "CT->T_spawn",
+          "team": "CT",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 74.04,
+          "travelTimeSec": 9.33,
+          "finalDistM": 1.74,
+          "endPos": [
+            -13.3,
+            0,
+            33.85
+          ],
+          "waypoints": 84
+        },
+        {
+          "label": "T->CT_spawn",
+          "team": "T",
+          "pathFound": true,
+          "unreachable": false,
+          "arrived": true,
+          "arrivedViaSiteZone": false,
+          "timedOut": false,
+          "travelDistM": 73.97,
+          "travelTimeSec": 9.25,
+          "finalDistM": 1.79,
+          "endPos": [
+            -12.86,
+            0,
+            -36.93
+          ],
+          "waypoints": 84
+        }
+      ],
+      "reconnect": {
+        "hasVariableObjects": true,
+        "distinctWorlds": true,
+        "counts": {
+          "breakables": 0,
+          "doors": 2,
+          "coverProps": 0,
+          "decorProps": 0,
+          "gravityZones": 1
+        },
+        "breakableParity": true,
+        "doorParity": true,
+        "coverPropParity": true,
+        "gravityZoneParity": true,
+        "parityOk": true,
+        "breakableDetails": [],
+        "doorDetails": [
+          {
+            "id": "lost_bulkhead_w",
+            "rev": 1,
+            "ok": true
+          }
+        ],
+        "propDetails": []
+      }
+    }
+  ],
+  "summary19Maps": {
+    "totalMaps": 19,
+    "tacticalMaps": 17,
+    "parkourMaps": 2,
+    "mapsWithVariableObjectsAudited": 16,
+    "l01ToL10DirectSpawnSightlines": 0,
+    "totalRoutesAudited": 136,
+    "totalArrived": 132,
+    "totalTimedOut": 4,
+    "totalUnreachable": 0
+  },
+  "finding25_L07_finalMesh": {
+    "totalSceneMeshes": 12,
+    "xPipeCount": 2,
+    "zPipeCount": 2,
+    "crossingCount": 4,
+    "minVertGapM": 0.1,
+    "totalOverlapAreaM2": 0,
+    "furnaceMeshCount": 1,
+    "furnaceEmissiveMax": 1.24,
+    "crossings": [
+      {
+        "xPipeIndex": 0,
+        "zPipeIndex": 0,
+        "crossCenterX": -14,
+        "crossCenterZ": -10,
+        "xPipeY": [
+          5.8,
+          6.4
+        ],
+        "zPipeY": [
+          6.5,
+          7.1
+        ],
+        "vertGapM": 0.1,
+        "overlapAreaM2": 0
+      },
+      {
+        "xPipeIndex": 0,
+        "zPipeIndex": 1,
+        "crossCenterX": 14,
+        "crossCenterZ": -10,
+        "xPipeY": [
+          5.8,
+          6.4
+        ],
+        "zPipeY": [
+          6.5,
+          7.1
+        ],
+        "vertGapM": 0.1,
+        "overlapAreaM2": 0
+      },
+      {
+        "xPipeIndex": 1,
+        "zPipeIndex": 0,
+        "crossCenterX": -14,
+        "crossCenterZ": 10,
+        "xPipeY": [
+          5.8,
+          6.4
+        ],
+        "zPipeY": [
+          6.5,
+          7.1
+        ],
+        "vertGapM": 0.1,
+        "overlapAreaM2": 0
+      },
+      {
+        "xPipeIndex": 1,
+        "zPipeIndex": 1,
+        "crossCenterX": 14,
+        "crossCenterZ": 10,
+        "xPipeY": [
+          5.8,
+          6.4
+        ],
+        "zPipeY": [
+          6.5,
+          7.1
+        ],
+        "vertGapM": 0.1,
+        "overlapAreaM2": 0
+      }
+    ]
+  },
+  "finding36_L03_movementAndRadar": {
+    "cols2FCount": 8,
+    "minGap2F": 0.03,
+    "cols3FCount": 6,
+    "minGap3F": 0.02,
+    "path1Fto2FLen": 13,
+    "path2Fto3FLen": 14,
+    "landed2F": {
+      "x": -28,
+      "y": 4.2,
+      "z": -5.66,
+      "floorId": "2F"
+    },
+    "landed1F": {
+      "x": -14.37,
+      "y": 0,
+      "z": -5.66,
+      "floorId": "1F"
+    },
+    "floorTransitions": [
+      {
+        "t": 0,
+        "phase": "3F_to_2F",
+        "from": null,
+        "to": "3F",
+        "label": "3F 楼顶停机坪",
+        "pos": [
+          -28,
+          7.4,
+          -12
+        ]
+      },
+      {
+        "t": 0.766,
+        "phase": "3F_to_2F",
+        "from": "3F",
+        "to": "2F",
+        "label": "2F 玻璃天桥与翼台",
+        "pos": [
+          -28,
+          6.36,
+          -7.09
+        ]
+      },
+      {
+        "t": 4.734,
+        "phase": "2F_to_1F",
+        "from": "2F",
+        "to": "1F",
+        "label": "1F 全息中庭",
+        "pos": [
+          -17.41,
+          3.48,
+          -5.66
+        ]
+      }
+    ],
+    "sampleCount": 41
+  },
+  "l01ToL10Specifics": {
+    "l01": {
+      "hemi": 0.44,
+      "waterZones": 2,
+      "openRoutes": 3
+    },
+    "l02": {
+      "weather": "snow",
+      "fogDensity": 0.0046,
+      "flankOccluded": true
+    },
+    "l04": {
+      "vantagesTested": 8,
+      "movingLanesTested": 6,
+      "timeSamples": 25,
+      "totalObservations": 200,
+      "peakSimultaneousVisible": 5,
+      "meanVisiblePerVantage": 1.6,
+      "laneExposurePct": [
+        15,
+        16.5,
+        21.5,
+        21.5,
+        42.5,
+        42.5
+      ],
+      "antiLockdownVerified": true
+    },
+    "l05": {
+      "serviceCorridorWest": {
+        "arrived": true,
+        "sec": 4.86,
+        "distM": 38.21,
+        "finalDistM": 1.79
+      },
+      "serviceCorridorEast": {
+        "arrived": true,
+        "sec": 4.79,
+        "distM": 38.24,
+        "finalDistM": 1.76
+      },
+      "acoustics": {
+        "openTrackDistM": 20,
+        "openTrackClearLOS": true,
+        "openTrackGain": 0.15,
+        "serviceWallDistM": 10,
+        "serviceWallOccluded": true,
+        "serviceWallGain": 0.105,
+        "occlusionAttenuatesBelowUnoccluded": true
+      }
+    },
+    "l06": {
+      "retakeAtoB": {
+        "arrived": true,
+        "sec": 6.13,
+        "distM": 49.29,
+        "finalDistM": 1.77
+      },
+      "retakeBtoA": {
+        "arrived": true,
+        "sec": 5.52,
+        "distM": 44.88,
+        "finalDistM": 1.77
+      },
+      "asymmetrySec": 0.61
+    },
+    "l08": {
+      "realPhysicsGrenade": {
+        "thrownFrom": [
+          -20,
+          1.62,
+          -10
+        ],
+        "wallXRange": [
+          -14.6,
+          -14
+        ],
+        "wallHeightM": 2.8,
+        "maxApexYM": 7.13,
+        "heightOverWallM": 5.25,
+        "bouncedCount": 0,
+        "detonatedAt": [
+          0.02,
+          6.36,
+          -10
+        ],
+        "landedAcrossWall": true
+      },
+      "eavesCollisionWalk": {
+        "westCorridor": {
+          "startZ": -15.5,
+          "endZ": 14.54,
+          "progressM": 30.04,
+          "reachedEnd": true
+        },
+        "eastCorridor": {
+          "startZ": -15.5,
+          "endZ": 14.54,
+          "progressM": 30.04,
+          "reachedEnd": true
+        },
+        "zeroStuckSpots": true
+      }
+    },
+    "l09": {
+      "l09HullPortholes": 4,
+      "l09BreakableGlass": 4,
+      "l09TransparentMeshes": 15
+    },
+    "l10": {
+      "naturalWalkNoTeleport": true,
+      "startState": {
+        "host": {
+          "x": 20,
+          "mul": 1,
+          "inLow": false
+        },
+        "guest": {
+          "x": 20,
+          "mul": 1,
+          "inLow": false
+        }
+      },
+      "insideState": {
+        "enterTick": 100,
+        "host": {
+          "x": 9.98,
+          "mul": 0.42,
+          "inLow": true,
+          "zoneId": "lost_grav_atrium"
+        },
+        "guest": {
+          "x": 9.98,
+          "mul": 0.42,
+          "inLow": true,
+          "zoneId": "lost_grav_atrium"
+        }
+      },
+      "jumpApexHostM": 3.4479,
+      "jumpApexGuestM": 3.4479,
+      "jumpApexDiffM": 0,
+      "exitedState": {
+        "exitTick": 349,
+        "host": {
+          "x": 20,
+          "mul": 1,
+          "inLow": false,
+          "zoneId": null
+        },
+        "guest": {
+          "x": 20,
+          "mul": 1,
+          "inLow": false,
+          "zoneId": null
+        }
+      },
+      "maxReconciliationDriftM": 0,
+      "firstDriftInfo": null
+    }
+  }
+}

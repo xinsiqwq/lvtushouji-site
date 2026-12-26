@@ -1,0 +1,1567 @@
+{
+  "tool": "v3-weaknet-dbshotgun",
+  "version": 1,
+  "seed": 19542,
+  "generatedAt": "2026-12-24T12:40:00.321Z",
+  "recoilParity": {
+    "deterministicRngValue": 0.5,
+    "singleBarrel": {
+      "host": {
+        "side": "host",
+        "wantDouble": false,
+        "pellets": 9,
+        "magAfter": 1,
+        "intervalSec": 0.28,
+        "punchP": 4.715,
+        "punchY": 0,
+        "punchR": 0.1035,
+        "fireInacc": 42,
+        "recoilIdx": 1,
+        "soundPlayed": null
+      },
+      "client": {
+        "side": "client",
+        "wantDouble": false,
+        "pellets": 9,
+        "magAfter": 1,
+        "intervalSec": 0.28,
+        "punchP": 4.715,
+        "punchY": 0,
+        "punchR": 0.1035,
+        "fireInacc": 42,
+        "recoilIdx": 1,
+        "soundPlayed": {
+          "doubleBarrel": false,
+          "barrels": 1,
+          "pellets": 9,
+          "cooldownSec": 0.28,
+          "soundKey": "db_shotgun"
+        }
+      },
+      "pelletsMatch": true,
+      "intervalMatch": true,
+      "pitchKickRatioHostOverClient": 1,
+      "recoilParityOk": true
+    },
+    "doubleBarrel": {
+      "host": {
+        "side": "host",
+        "wantDouble": true,
+        "pellets": 18,
+        "magAfter": 0,
+        "intervalSec": 0.48,
+        "punchP": 7.30825,
+        "punchY": 0,
+        "punchR": 0.160425,
+        "fireInacc": 42,
+        "recoilIdx": 1,
+        "soundPlayed": null
+      },
+      "client": {
+        "side": "client",
+        "wantDouble": true,
+        "pellets": 18,
+        "magAfter": 0,
+        "intervalSec": 0.48,
+        "punchP": 7.30825,
+        "punchY": 0,
+        "punchR": 0.160425,
+        "fireInacc": 42,
+        "recoilIdx": 1,
+        "soundPlayed": {
+          "doubleBarrel": true,
+          "barrels": 2,
+          "pellets": 18,
+          "cooldownSec": 0.48,
+          "soundKey": "db_shotgun_double",
+          "kickMul": 1.55
+        }
+      },
+      "pelletsMatch": true,
+      "intervalMatch": true,
+      "pitchKickRatioHostOverClient": 1,
+      "recoilParityOk": true,
+      "expectedKickMul": 1.55,
+      "discrepancyNote": "Host and Client double-barrel recoil multipliers match 1:1 (1.55x)"
+    }
+  },
+  "buyAvailability": {
+    "rows": [
+      {
+        "id": "mk14_dmr",
+        "code": "W01",
+        "slot": 1,
+        "type": "rifle",
+        "price": 3650,
+        "regularBuyDefault": false,
+        "entertainmentOnly": false,
+        "isRegularBuyEnabledDefault": false,
+        "canBuyApi": {
+          "compRanked": {
+            "ok": false,
+            "reason": "range_validation_required"
+          },
+          "tdmDefault": {
+            "ok": false,
+            "reason": "regular_buy_disabled"
+          },
+          "tdmEntertainmentOpt": {
+            "ok": true,
+            "reason": "custom_entertainment"
+          },
+          "range": {
+            "ok": true,
+            "reason": "range_bench"
+          }
+        },
+        "inBuyMenuExtrasDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "range": false
+        },
+        "gameBuyStateDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "tdmEntertainmentOpt": false,
+          "range": true
+        }
+      },
+      {
+        "id": "db_shotgun",
+        "code": "W02",
+        "slot": 1,
+        "type": "shotgun",
+        "price": 1450,
+        "regularBuyDefault": false,
+        "entertainmentOnly": false,
+        "isRegularBuyEnabledDefault": false,
+        "canBuyApi": {
+          "compRanked": {
+            "ok": false,
+            "reason": "range_validation_required"
+          },
+          "tdmDefault": {
+            "ok": false,
+            "reason": "regular_buy_disabled"
+          },
+          "tdmEntertainmentOpt": {
+            "ok": true,
+            "reason": "custom_entertainment"
+          },
+          "range": {
+            "ok": true,
+            "reason": "range_bench"
+          }
+        },
+        "inBuyMenuExtrasDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "range": false
+        },
+        "gameBuyStateDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "tdmEntertainmentOpt": false,
+          "range": true
+        }
+      },
+      {
+        "id": "lever_rifle",
+        "code": "W03",
+        "slot": 1,
+        "type": "rifle",
+        "price": 2400,
+        "regularBuyDefault": false,
+        "entertainmentOnly": false,
+        "isRegularBuyEnabledDefault": false,
+        "canBuyApi": {
+          "compRanked": {
+            "ok": false,
+            "reason": "range_validation_required"
+          },
+          "tdmDefault": {
+            "ok": false,
+            "reason": "regular_buy_disabled"
+          },
+          "tdmEntertainmentOpt": {
+            "ok": true,
+            "reason": "custom_entertainment"
+          },
+          "range": {
+            "ok": true,
+            "reason": "range_bench"
+          }
+        },
+        "inBuyMenuExtrasDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "range": false
+        },
+        "gameBuyStateDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "tdmEntertainmentOpt": false,
+          "range": true
+        }
+      },
+      {
+        "id": "mp5sd",
+        "code": "W04",
+        "slot": 1,
+        "type": "smg",
+        "price": 1500,
+        "regularBuyDefault": false,
+        "entertainmentOnly": false,
+        "isRegularBuyEnabledDefault": false,
+        "canBuyApi": {
+          "compRanked": {
+            "ok": false,
+            "reason": "range_validation_required"
+          },
+          "tdmDefault": {
+            "ok": false,
+            "reason": "regular_buy_disabled"
+          },
+          "tdmEntertainmentOpt": {
+            "ok": true,
+            "reason": "custom_entertainment"
+          },
+          "range": {
+            "ok": true,
+            "reason": "range_bench"
+          }
+        },
+        "inBuyMenuExtrasDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "range": false
+        },
+        "gameBuyStateDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "tdmEntertainmentOpt": false,
+          "range": true
+        }
+      },
+      {
+        "id": "riot_shield",
+        "code": "W05",
+        "slot": 1,
+        "type": "shield",
+        "price": 1800,
+        "regularBuyDefault": false,
+        "entertainmentOnly": true,
+        "isRegularBuyEnabledDefault": false,
+        "canBuyApi": {
+          "compRanked": {
+            "ok": false,
+            "reason": "entertainment_only_blocked_in_ranked"
+          },
+          "tdmDefault": {
+            "ok": true,
+            "reason": "entertainment_mode"
+          },
+          "tdmEntertainmentOpt": {
+            "ok": true,
+            "reason": "entertainment_mode"
+          },
+          "range": {
+            "ok": true,
+            "reason": "range_bench"
+          }
+        },
+        "inBuyMenuExtrasDefault": {
+          "compRanked": false,
+          "tdm": true,
+          "range": true
+        },
+        "gameBuyStateDefault": {
+          "compRanked": false,
+          "tdm": true,
+          "tdmEntertainmentOpt": true,
+          "range": true
+        }
+      },
+      {
+        "id": "crossbow",
+        "code": "W06",
+        "slot": 1,
+        "type": "crossbow",
+        "price": 2850,
+        "regularBuyDefault": false,
+        "entertainmentOnly": false,
+        "isRegularBuyEnabledDefault": false,
+        "canBuyApi": {
+          "compRanked": {
+            "ok": false,
+            "reason": "range_validation_required"
+          },
+          "tdmDefault": {
+            "ok": false,
+            "reason": "regular_buy_disabled"
+          },
+          "tdmEntertainmentOpt": {
+            "ok": true,
+            "reason": "custom_entertainment"
+          },
+          "range": {
+            "ok": true,
+            "reason": "range_bench"
+          }
+        },
+        "inBuyMenuExtrasDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "range": false
+        },
+        "gameBuyStateDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "tdmEntertainmentOpt": false,
+          "range": true
+        }
+      },
+      {
+        "id": "flare_gun",
+        "code": "W07",
+        "slot": 2,
+        "type": "flare",
+        "price": 800,
+        "regularBuyDefault": false,
+        "entertainmentOnly": true,
+        "isRegularBuyEnabledDefault": false,
+        "canBuyApi": {
+          "compRanked": {
+            "ok": false,
+            "reason": "entertainment_only_blocked_in_ranked"
+          },
+          "tdmDefault": {
+            "ok": true,
+            "reason": "entertainment_mode"
+          },
+          "tdmEntertainmentOpt": {
+            "ok": true,
+            "reason": "entertainment_mode"
+          },
+          "range": {
+            "ok": true,
+            "reason": "range_bench"
+          }
+        },
+        "inBuyMenuExtrasDefault": {
+          "compRanked": false,
+          "tdm": true,
+          "range": true
+        },
+        "gameBuyStateDefault": {
+          "compRanked": false,
+          "tdm": true,
+          "tdmEntertainmentOpt": true,
+          "range": true
+        }
+      },
+      {
+        "id": "throwing_knife",
+        "code": "W08",
+        "slot": 3,
+        "type": "throwing_knife",
+        "price": 600,
+        "regularBuyDefault": false,
+        "entertainmentOnly": false,
+        "isRegularBuyEnabledDefault": false,
+        "canBuyApi": {
+          "compRanked": {
+            "ok": false,
+            "reason": "range_validation_required"
+          },
+          "tdmDefault": {
+            "ok": false,
+            "reason": "regular_buy_disabled"
+          },
+          "tdmEntertainmentOpt": {
+            "ok": true,
+            "reason": "custom_entertainment"
+          },
+          "range": {
+            "ok": true,
+            "reason": "range_bench"
+          }
+        },
+        "inBuyMenuExtrasDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "range": false
+        },
+        "gameBuyStateDefault": {
+          "compRanked": false,
+          "tdm": false,
+          "tdmEntertainmentOpt": false,
+          "range": true
+        }
+      }
+    ],
+    "enabledCheck": {
+      "mk14_dmr": {
+        "inTdmMenuWhenEnabled": true,
+        "tdmBuyStateWhenEnabled": true
+      },
+      "db_shotgun": {
+        "inTdmMenuWhenEnabled": true,
+        "tdmBuyStateWhenEnabled": true
+      },
+      "lever_rifle": {
+        "inTdmMenuWhenEnabled": true,
+        "tdmBuyStateWhenEnabled": true
+      },
+      "mp5sd": {
+        "inTdmMenuWhenEnabled": true,
+        "tdmBuyStateWhenEnabled": true
+      },
+      "crossbow": {
+        "inTdmMenuWhenEnabled": true,
+        "tdmBuyStateWhenEnabled": true
+      },
+      "throwing_knife": {
+        "inTdmMenuWhenEnabled": true,
+        "tdmBuyStateWhenEnabled": true
+      }
+    }
+  },
+  "presets": [
+    {
+      "preset": "clean",
+      "seed": 19542,
+      "transport": {
+        "upMs": 15,
+        "downMs": 15,
+        "jitterMs": 0,
+        "loss": 0,
+        "reorder": 0,
+        "dup": 0,
+        "disconnectMs": 0,
+        "disconnectDurMs": 0,
+        "measuredRttMs": 31
+      },
+      "phaseEnded": "final_settle",
+      "shots": {
+        "hostCount": 4,
+        "clientCount": 4,
+        "hostSingleCount": 2,
+        "hostDoubleCount": 2,
+        "clientSingleCount": 2,
+        "clientDoubleCount": 2,
+        "hostLog": [
+          {
+            "atMs": 10515.625,
+            "hostTime": 100.5234,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 1,
+            "reserveAfter": 24,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 11687.5,
+            "hostTime": 101.6953,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 23,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 13695.3125,
+            "hostTime": 103.7031,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 21,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 14960.9375,
+            "hostTime": 104.9688,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 20,
+            "intervalSec": 0.28
+          }
+        ],
+        "clientLog": [
+          {
+            "atMs": 10500,
+            "clientTime": 2.5078,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 1,
+            "reserveAfter": 24,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 11671.875,
+            "clientTime": 3.6797,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 23,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 13679.6875,
+            "clientTime": 5.6875,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 21,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 14945.3125,
+            "clientTime": 6.9531,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 20,
+            "intervalSec": 0.28
+          }
+        ]
+      },
+      "reload": {
+        "shellReload0to1": true,
+        "shellReload1to2": true,
+        "hostSteps": [
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 1500,
+            "phase": "reload_before_double"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 2906.25,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 3468.75,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 4914.06,
+            "phase": "wait_shell1_for_interrupt"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 7625,
+            "phase": "final_settle"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 8187.5,
+            "phase": "final_settle"
+          }
+        ],
+        "clientSteps": [
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 1539.06,
+            "phase": "reload_before_double"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 2945.31,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 3507.81,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 7664.06,
+            "phase": "final_settle"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 8226.56,
+            "phase": "final_settle"
+          }
+        ]
+      },
+      "midReloadInterrupt": {
+        "triggered": true,
+        "clientTriggeredAtMs": 4945.31,
+        "hostTriggeredAtMs": 4960.94,
+        "reloadingBefore": true,
+        "reloadingAfter": false,
+        "pellets": 9,
+        "intervalSec": 0.28
+      },
+      "weaponSwitchInterrupt": {
+        "triggered": true,
+        "switchedToSecondary": true,
+        "reloadingCancelledOnSwitch": true,
+        "switchedBackToPrimary": true,
+        "hostSwitchedSecondary": true,
+        "hostSwitchedBackPrimary": true
+      },
+      "sounds": {
+        "totalCount": 27,
+        "uniqueNames": [
+          "shot_db_shotgun",
+          "step_sand",
+          "shot_db_shotgun_double",
+          "deploy"
+        ],
+        "hasSingleSound": true,
+        "hasDoubleSound": true,
+        "hasDeploySound": true
+      },
+      "finalAmmo": {
+        "hostMag": 2,
+        "clientMag": 2,
+        "magDiff": 0,
+        "hostReserve": 18,
+        "clientReserve": 18,
+        "reserveDiff": 0
+      },
+      "positionCorrection": {
+        "count": 0,
+        "avgMeters": 0,
+        "maxMeters": 0,
+        "finalDriftMeters": 0.0005
+      },
+      "packets": {
+        "sent": 1719,
+        "delivered": 1716,
+        "dropped": 0,
+        "reordered": 0,
+        "duplicated": 0,
+        "blackoutDropped": 0,
+        "reliableRetransmits": 0
+      },
+      "assertions": {
+        "singleBarrel9Pellets028s": true,
+        "doubleBarrel18Pellets048s": true,
+        "shellByShell0To1To2": true,
+        "midReloadFireInterruptOk": true,
+        "weaponSwitchInterruptOk": true,
+        "soundCuesEmitted": true,
+        "finalMagAndReserveMatch": true,
+        "positionCorrectionBounded": true,
+        "reconnectRecovered": true
+      },
+      "pass": true
+    },
+    {
+      "preset": "wifi-jitter",
+      "seed": 19542,
+      "transport": {
+        "upMs": 32,
+        "downMs": 24,
+        "jitterMs": 18,
+        "loss": 0.02,
+        "reorder": 0.03,
+        "dup": 0.02,
+        "disconnectMs": 0,
+        "disconnectDurMs": 0,
+        "measuredRttMs": 91
+      },
+      "phaseEnded": "final_settle",
+      "shots": {
+        "hostCount": 4,
+        "clientCount": 4,
+        "hostSingleCount": 2,
+        "hostDoubleCount": 2,
+        "clientSingleCount": 2,
+        "clientDoubleCount": 2,
+        "hostLog": [
+          {
+            "atMs": 10531.25,
+            "hostTime": 100.5391,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 1,
+            "reserveAfter": 24,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 11718.75,
+            "hostTime": 101.7266,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 23,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 13710.9375,
+            "hostTime": 103.7188,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 21,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 14976.5625,
+            "hostTime": 104.9844,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 20,
+            "intervalSec": 0.28
+          }
+        ],
+        "clientLog": [
+          {
+            "atMs": 10500,
+            "clientTime": 2.5078,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 1,
+            "reserveAfter": 24,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 11671.875,
+            "clientTime": 3.6797,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 23,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 13679.6875,
+            "clientTime": 5.6875,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 21,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 14937.5,
+            "clientTime": 6.9453,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 20,
+            "intervalSec": 0.28
+          }
+        ]
+      },
+      "reload": {
+        "shellReload0to1": true,
+        "shellReload1to2": true,
+        "hostSteps": [
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 1507.81,
+            "phase": "reload_before_double"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 2914.06,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 3476.56,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 4921.88,
+            "phase": "wait_shell1_for_interrupt"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 7640.63,
+            "phase": "final_settle"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 8203.13,
+            "phase": "final_settle"
+          }
+        ],
+        "clientSteps": [
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 1546.88,
+            "phase": "reload_before_double"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 3007.81,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 3507.81,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 7687.5,
+            "phase": "final_settle"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 8242.19,
+            "phase": "final_settle"
+          }
+        ]
+      },
+      "midReloadInterrupt": {
+        "triggered": true,
+        "clientTriggeredAtMs": 4937.5,
+        "hostTriggeredAtMs": 4976.56,
+        "reloadingBefore": true,
+        "reloadingAfter": false,
+        "pellets": 9,
+        "intervalSec": 0.28
+      },
+      "weaponSwitchInterrupt": {
+        "triggered": true,
+        "switchedToSecondary": true,
+        "reloadingCancelledOnSwitch": true,
+        "switchedBackToPrimary": true,
+        "hostSwitchedSecondary": true,
+        "hostSwitchedBackPrimary": true
+      },
+      "sounds": {
+        "totalCount": 27,
+        "uniqueNames": [
+          "shot_db_shotgun",
+          "step_sand",
+          "shot_db_shotgun_double",
+          "deploy"
+        ],
+        "hasSingleSound": true,
+        "hasDoubleSound": true,
+        "hasDeploySound": true
+      },
+      "finalAmmo": {
+        "hostMag": 2,
+        "clientMag": 2,
+        "magDiff": 0,
+        "hostReserve": 18,
+        "clientReserve": 18,
+        "reserveDiff": 0
+      },
+      "positionCorrection": {
+        "count": 0,
+        "avgMeters": 0,
+        "maxMeters": 0,
+        "finalDriftMeters": 0.0005
+      },
+      "packets": {
+        "sent": 1941,
+        "delivered": 1945,
+        "dropped": 36,
+        "reordered": 556,
+        "duplicated": 47,
+        "blackoutDropped": 0,
+        "reliableRetransmits": 5
+      },
+      "assertions": {
+        "singleBarrel9Pellets028s": true,
+        "doubleBarrel18Pellets048s": true,
+        "shellByShell0To1To2": true,
+        "midReloadFireInterruptOk": true,
+        "weaponSwitchInterruptOk": true,
+        "soundCuesEmitted": true,
+        "finalMagAndReserveMatch": true,
+        "positionCorrectionBounded": true,
+        "reconnectRecovered": true
+      },
+      "pass": true
+    },
+    {
+      "preset": "cellular",
+      "seed": 19542,
+      "transport": {
+        "upMs": 75,
+        "downMs": 45,
+        "jitterMs": 35,
+        "loss": 0.06,
+        "reorder": 0.08,
+        "dup": 0.05,
+        "disconnectMs": 2300,
+        "disconnectDurMs": 650,
+        "measuredRttMs": 133
+      },
+      "phaseEnded": "final_settle",
+      "shots": {
+        "hostCount": 5,
+        "clientCount": 6,
+        "hostSingleCount": 2,
+        "hostDoubleCount": 3,
+        "clientSingleCount": 3,
+        "clientDoubleCount": 3,
+        "hostLog": [
+          {
+            "atMs": 10562.5,
+            "hostTime": 100.5703,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 1,
+            "reserveAfter": 24,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 11734.375,
+            "hostTime": 101.7422,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 23,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 14781.25,
+            "hostTime": 104.7891,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 21,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 16695.3125,
+            "hostTime": 106.7031,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 19,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 18085.9375,
+            "hostTime": 108.0938,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 18,
+            "intervalSec": 0.28
+          }
+        ],
+        "clientLog": [
+          {
+            "atMs": 10500,
+            "clientTime": 2.5078,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 1,
+            "reserveAfter": 24,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 11671.875,
+            "clientTime": 3.6797,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 23,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 14726.5625,
+            "clientTime": 6.7344,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 21,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 16070.3125,
+            "clientTime": 8.0781,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 20,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 16648.4375,
+            "clientTime": 8.6563,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 19,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 18015.625,
+            "clientTime": 10.0234,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 18,
+            "intervalSec": 0.28
+          }
+        ]
+      },
+      "reload": {
+        "shellReload0to1": true,
+        "shellReload1to2": true,
+        "hostSteps": [
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 1554.69,
+            "phase": "reload_before_double"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 4015.63,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 4578.13,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 6000,
+            "phase": "wait_shell1_for_interrupt"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 6562.5,
+            "phase": "after_mid_reload_interrupt"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 7945.31,
+            "phase": "wait_shell1_for_interrupt"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 11117.19,
+            "phase": "final_settle"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 11679.69,
+            "phase": "final_settle"
+          }
+        ],
+        "clientSteps": [
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 1632.81,
+            "phase": "reload_before_double"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 4164.06,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 4710.94,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 6359.38,
+            "phase": "after_mid_reload_interrupt"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 11171.88,
+            "phase": "final_settle"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 11757.81,
+            "phase": "final_settle"
+          }
+        ]
+      },
+      "midReloadInterrupt": {
+        "triggered": true,
+        "clientTriggeredAtMs": 8015.63,
+        "hostTriggeredAtMs": 8085.94,
+        "reloadingBefore": true,
+        "reloadingAfter": false,
+        "pellets": 9,
+        "intervalSec": 0.28
+      },
+      "weaponSwitchInterrupt": {
+        "triggered": true,
+        "switchedToSecondary": true,
+        "reloadingCancelledOnSwitch": true,
+        "switchedBackToPrimary": true,
+        "hostSwitchedSecondary": true,
+        "hostSwitchedBackPrimary": true
+      },
+      "sounds": {
+        "totalCount": 29,
+        "uniqueNames": [
+          "shot_db_shotgun",
+          "step_sand",
+          "shot_db_shotgun_double",
+          "deploy"
+        ],
+        "hasSingleSound": true,
+        "hasDoubleSound": true,
+        "hasDeploySound": true
+      },
+      "finalAmmo": {
+        "hostMag": 2,
+        "clientMag": 2,
+        "magDiff": 0,
+        "hostReserve": 16,
+        "clientReserve": 16,
+        "reserveDiff": 0
+      },
+      "positionCorrection": {
+        "count": 3,
+        "avgMeters": 3.1864,
+        "maxMeters": 4.7501,
+        "finalDriftMeters": 0.0004
+      },
+      "packets": {
+        "sent": 1967,
+        "delivered": 1849,
+        "dropped": 197,
+        "reordered": 1024,
+        "duplicated": 88,
+        "blackoutDropped": 84,
+        "reliableRetransmits": 16
+      },
+      "assertions": {
+        "singleBarrel9Pellets028s": true,
+        "doubleBarrel18Pellets048s": true,
+        "shellByShell0To1To2": true,
+        "midReloadFireInterruptOk": true,
+        "weaponSwitchInterruptOk": true,
+        "soundCuesEmitted": true,
+        "finalMagAndReserveMatch": true,
+        "positionCorrectionBounded": true,
+        "reconnectRecovered": true
+      },
+      "pass": true
+    },
+    {
+      "preset": "harsh-loss",
+      "seed": 19542,
+      "transport": {
+        "upMs": 110,
+        "downMs": 65,
+        "jitterMs": 55,
+        "loss": 0.15,
+        "reorder": 0.18,
+        "dup": 0.15,
+        "disconnectMs": 2200,
+        "disconnectDurMs": 900,
+        "measuredRttMs": 224
+      },
+      "phaseEnded": "final_settle",
+      "shots": {
+        "hostCount": 5,
+        "clientCount": 6,
+        "hostSingleCount": 2,
+        "hostDoubleCount": 3,
+        "clientSingleCount": 3,
+        "clientDoubleCount": 3,
+        "hostLog": [
+          {
+            "atMs": 10625,
+            "hostTime": 100.6328,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 1,
+            "reserveAfter": 24,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 11757.8125,
+            "hostTime": 101.7656,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 23,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 15000,
+            "hostTime": 105.0078,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 21,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 17062.5,
+            "hostTime": 107.0703,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 19,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 18445.3125,
+            "hostTime": 108.4531,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 18,
+            "intervalSec": 0.28
+          }
+        ],
+        "clientLog": [
+          {
+            "atMs": 10500,
+            "clientTime": 2.5078,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 1,
+            "reserveAfter": 24,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 11671.875,
+            "clientTime": 3.6797,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 23,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 14898.4375,
+            "clientTime": 6.9063,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 21,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 16265.625,
+            "clientTime": 8.2734,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 20,
+            "intervalSec": 0.28
+          },
+          {
+            "atMs": 16968.75,
+            "clientTime": 8.9766,
+            "pellets": 18,
+            "doubleBarrel": true,
+            "barrels": 2,
+            "soundKey": "db_shotgun_double",
+            "magAfter": 0,
+            "reserveAfter": 19,
+            "intervalSec": 0.48
+          },
+          {
+            "atMs": 18335.9375,
+            "clientTime": 10.3438,
+            "pellets": 9,
+            "doubleBarrel": false,
+            "barrels": 1,
+            "soundKey": "db_shotgun",
+            "magAfter": 0,
+            "reserveAfter": 18,
+            "intervalSec": 0.28
+          }
+        ]
+      },
+      "reload": {
+        "shellReload0to1": true,
+        "shellReload1to2": true,
+        "hostSteps": [
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 1554.69,
+            "phase": "reload_before_double"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 4179.69,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 4742.19,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 6242.19,
+            "phase": "wait_shell1_for_interrupt"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 6804.69,
+            "phase": "after_mid_reload_interrupt"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 8281.25,
+            "phase": "wait_shell1_for_interrupt"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 9468.75,
+            "phase": "on_secondary"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 11398.44,
+            "phase": "final_settle"
+          }
+        ],
+        "clientSteps": [
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 1640.63,
+            "phase": "reload_before_double"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 4250,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 4500,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 4757.81,
+            "phase": "shell_reload_0_to_2"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 6585.94,
+            "phase": "after_mid_reload_interrupt"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 6851.56,
+            "phase": "after_mid_reload_interrupt"
+          },
+          {
+            "from": 0,
+            "to": 1,
+            "atMs": 9585.94,
+            "phase": "on_secondary"
+          },
+          {
+            "from": 1,
+            "to": 2,
+            "atMs": 11593.75,
+            "phase": "final_settle"
+          }
+        ]
+      },
+      "midReloadInterrupt": {
+        "triggered": true,
+        "clientTriggeredAtMs": 8335.94,
+        "hostTriggeredAtMs": 8445.31,
+        "reloadingBefore": true,
+        "reloadingAfter": false,
+        "pellets": 9,
+        "intervalSec": 0.28
+      },
+      "weaponSwitchInterrupt": {
+        "triggered": true,
+        "switchedToSecondary": true,
+        "reloadingCancelledOnSwitch": true,
+        "switchedBackToPrimary": true,
+        "hostSwitchedSecondary": true,
+        "hostSwitchedBackPrimary": true
+      },
+      "sounds": {
+        "totalCount": 29,
+        "uniqueNames": [
+          "shot_db_shotgun",
+          "step_sand",
+          "shot_db_shotgun_double",
+          "deploy"
+        ],
+        "hasSingleSound": true,
+        "hasDoubleSound": true,
+        "hasDeploySound": true
+      },
+      "finalAmmo": {
+        "hostMag": 2,
+        "clientMag": 2,
+        "magDiff": 0,
+        "hostReserve": 16,
+        "clientReserve": 16,
+        "reserveDiff": 0
+      },
+      "positionCorrection": {
+        "count": 20,
+        "avgMeters": 1.0421,
+        "maxMeters": 6.515,
+        "finalDriftMeters": 0.0004
+      },
+      "packets": {
+        "sent": 1927,
+        "delivered": 1815,
+        "dropped": 335,
+        "reordered": 1287,
+        "duplicated": 239,
+        "blackoutDropped": 117,
+        "reliableRetransmits": 57
+      },
+      "assertions": {
+        "singleBarrel9Pellets028s": true,
+        "doubleBarrel18Pellets048s": true,
+        "shellByShell0To1To2": true,
+        "midReloadFireInterruptOk": true,
+        "weaponSwitchInterruptOk": true,
+        "soundCuesEmitted": true,
+        "finalMagAndReserveMatch": true,
+        "positionCorrectionBounded": true,
+        "reconnectRecovered": true
+      },
+      "pass": true
+    }
+  ],
+  "summary": {
+    "allPresetsPass": true,
+    "recoilParityOk": true,
+    "overallPass": true
+  }
+}

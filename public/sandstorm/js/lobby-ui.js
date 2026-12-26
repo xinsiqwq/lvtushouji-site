@@ -18,13 +18,18 @@ const LobbyUI = (() => {
     { id: 'comp',        onlineId: 'elimination', group: 'tactical', name: '5v5 爆破竞技', short: '5v5 爆破', desc: '经典 C4 安放与拆除 · 完整经济与回合战术博弈 · 先胜 9 局', accent: '#f97316', defaultMap: 'dust' },
     { id: 'wingman',     onlineId: 'wingman',     group: 'tactical', name: '2v2 搭档',     short: '2v2 搭档', desc: '双人单包点快节奏 · 紧凑经济攻防 · 先胜 5 局', accent: '#38bdf8', defaultMap: 'frost' },
     { id: 'retake',      onlineId: 'retake',      group: 'tactical', name: '残局回防',     short: '残局回防', desc: '40s 已下包高强度瞬时攻防 · 开局即战', accent: '#f59e0b', defaultMap: 'skyline' },
+    { id: 'heist',       onlineId: 'heist',       group: 'tactical', name: '战术夺金 (M01)', short: '战术夺金', desc: '5v5 争夺保险箱与高价值物资 · 携带减速 · 阵亡掉落 · 护送撤离', accent: '#fbbf24', defaultMap: 'harbor', isNew: true },
+    { id: 'sniper_duel', onlineId: 'sniper_duel', group: 'tactical', name: '狙击对决 (M02)', short: '狙击对决', desc: '1v1/2v2/5v5 狙击与近战限定 · 对称无直视出生 · 可选仅盲狙/一击决胜', accent: '#38bdf8', defaultMap: 'dust', isNew: true },
+    { id: 'domination',  onlineId: 'domination',  group: 'arcade',   name: '三点占领 (M03)', short: '三点占领', desc: 'A/B/C 三据点争夺 · 争夺暂停进度 · 多点加速得分 · 安全复活', accent: '#22d3ee', defaultMap: 'dust', isNew: true },
+    { id: 'escape',      onlineId: 'escape',      group: 'arcade',   name: '感染逃生 (M04)', short: '感染逃生', desc: '开启机关守电梯防线 · 分阶段撤离安全区 · 感染体绕后追击', accent: '#10b981', defaultMap: 'biolab', isNew: true },
+    { id: 'prophunt',    onlineId: 'prophunt',    group: 'arcade',   name: '捉迷藏 (M05)',   short: '捉迷藏',   desc: '箱桶桌椅伪装 · 锁定朝向 · 定时提示音 · 猎手误击扣血 · 终段加速', accent: '#c084fc', defaultMap: 'dust', isNew: true },
     { id: 'zombie',      onlineId: 'zombie',      group: 'arcade',   name: '异变生化',     short: '异变生化', desc: '12s 抢占高台 · 枪械击退母体 · 空投重火箱 · 赤霄剑圣觉醒', accent: '#22c55e', defaultMap: 'biolab', isNew: true },
     { id: 'tdm',         onlineId: 'deathmatch',  group: 'arcade',   name: '团队死斗',     short: '团队死斗', desc: '全武器自由配装 · 即时复活畅爽刚枪 · 先达 50 杀', accent: '#ef4444', defaultMap: 'ship' },
     { id: 'ffa',         onlineId: 'ffa',         group: 'arcade',   name: '自由混战',     short: '自由混战', desc: '全员皆敌 · 动态安全复活 · 击杀回血补弹极速热手', accent: '#ec4899', defaultMap: 'citadel' },
     { id: 'armsrace',    onlineId: 'armsrace',    group: 'arcade',   name: '军备竞赛',     short: '军备竞赛', desc: '全武器阶梯逐级晋升 · 终极冷兵器绝杀夺冠', accent: '#eab308', defaultMap: 'harbor' },
     { id: 'knife_arena', onlineId: 'knife_arena', group: 'arcade',   name: '刀锋竞技场',   short: '刀锋竞技', desc: '纯冷兵器身法擂台 · 6 把近战 1-6 瞬切 · 移速 +8% 击杀回满血', accent: '#f43f5e', defaultMap: 'citadel', isNew: true },
     { id: 'parkour',     onlineId: 'parkour',     group: 'training', name: '星际跑酷 KZ·Surf', short: '星际跑酷', desc: '真斜面 Surf 滑翔 · 连跳浮台 · 精密身法 · 云端竞速榜', accent: '#a855f7', defaultMap: 'orbital', isNew: true },
-    { id: 'range',       onlineId: null,          group: 'training', name: '靶场 3.0',     short: '靶场 3.0', desc: '弹道压枪图谱 · 3D 抛物线复投 · 30s 定位与跟枪测试', accent: '#14b8a6', defaultMap: 'mars' },
+    { id: 'range',       onlineId: null,          group: 'training', name: '靶场 3.0',     short: '靶场 3.0', desc: '弹道压枪图谱 · 3D 抛物线复投 · 30s 定位与跟枪 · W01–W08 候选验证', accent: '#14b8a6', defaultMap: 'mars' },
   ];
   const MODE_BY_ID = Object.fromEntries(MODES.map((m) => [m.id, m]));
   const ONLINE_MODE_LABELS = {
@@ -32,6 +37,11 @@ const LobbyUI = (() => {
     comp: '5v5 爆破竞技',
     wingman: '2v2 搭档',
     retake: '残局回防',
+    heist: '战术夺金',
+    sniper_duel: '狙击对决',
+    domination: '三点占领',
+    escape: '感染逃生',
+    prophunt: '捉迷藏',
     zombie: '异变生化',
     deathmatch: '团队死斗',
     tdm: '团队死斗',
@@ -42,18 +52,53 @@ const LobbyUI = (() => {
   };
 
   const MAPS = [
-    { id: 'dust',    name: '炽沙小镇',     en: 'DUST TOWN',        sub: '经典沙漠双包点',       tag: '经典', accent: '#d4a359', modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'] },
-    { id: 'frost',   name: '极地科研站',   en: 'FROST STATION',    sub: '冰面滑行双通道',       tag: '雪地', accent: '#7aa7c7', modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'] },
-    { id: 'harbor',  name: '黄昏货运港',   en: 'SUNSET HARBOR',    sub: '集装箱群巷战',         tag: '港口', accent: '#c98a5b', modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'] },
-    { id: 'mars',    name: '赤岩前哨',     en: 'MARS OUTPOST',     sub: '火星科研穹顶',         tag: '火星', accent: '#b86b5e', modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'range'] },
-    { id: 'ship',    name: '运输船',       en: 'CARGO SHIP',       sub: '快节奏对称甲板',       tag: '刚枪', accent: '#6d94b8', modes: ['tdm', 'ffa', 'armsrace', 'wingman', 'knife_arena'] },
-    { id: 'skyline', name: '霓虹天际塔',   en: 'NEON SKYLINE',     sub: '雨夜 3 层玻璃天桥',    tag: 'NEW',  accent: '#5ea3b5', isNew: true, modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'] },
-    { id: 'biolab',  name: '深渊生化所',   en: 'ABYSS BIOLAB',     sub: '反应釜高台断桥',       tag: '生化', accent: '#5fa382', isNew: true, modes: ['zombie', 'comp', 'tdm', 'ffa', 'armsrace'] },
+    { id: 'dust',    name: '炽沙小镇',     en: 'DUST TOWN',        sub: '经典沙漠双包点',       tag: '经典', accent: '#d4a359', modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'frost',   name: '极地科研站',   en: 'FROST STATION',    sub: '冰面滑行双通道',       tag: '雪地', accent: '#7aa7c7', modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'harbor',  name: '黄昏货运港',   en: 'SUNSET HARBOR',    sub: '集装箱群巷战',         tag: '港口', accent: '#c98a5b', modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'mars',    name: '赤岩前哨',     en: 'MARS OUTPOST',     sub: '火星科研穹顶',         tag: '火星', accent: '#b86b5e', modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie', 'range'] },
+    { id: 'ship',    name: '运输船',       en: 'CARGO SHIP',       sub: '快节奏对称甲板',       tag: '刚枪', accent: '#6d94b8', modes: ['tdm', 'ffa', 'armsrace', 'wingman', 'sniper_duel', 'domination', 'knife_arena'] },
+    { id: 'skyline', name: '霓虹天际塔',   en: 'NEON SKYLINE',     sub: '雨夜 3 层玻璃天桥',    tag: 'NEW',  accent: '#5ea3b5', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'biolab',  name: '深渊生化所',   en: 'ABYSS BIOLAB',     sub: '反应釜高台断桥',       tag: '生化', accent: '#5fa382', isNew: true, modes: ['zombie', 'escape', 'prophunt', 'comp', 'tdm', 'ffa', 'armsrace'] },
     { id: 'orbital', name: '星环身法圣殿', en: 'ORBITAL SANCTUARY', sub: '6 阶 16 点 KZ·Surf·跳跳乐', tag: '跑酷', accent: '#8e82b8', isNew: true, modes: ['parkour'] },
-    { id: 'citadel', name: '黑曜角斗场',   en: 'OBSIDIAN CITADEL', sub: '双层跳台冷兵器擂台',   tag: '刀锋', accent: '#b56e7a', isNew: true, modes: ['knife_arena', 'wingman', 'tdm', 'ffa'] },
+    { id: 'citadel', name: '黑曜角斗场',   en: 'OBSIDIAN CITADEL', sub: '双层跳台冷兵器擂台',   tag: '刀锋', accent: '#b56e7a', isNew: true, modes: ['knife_arena', 'wingman', 'sniper_duel', 'tdm', 'ffa'] },
     { id: 'iwanna',  name: '异星坑爹塔',   en: 'I WANNA 3D',       sub: '7 阶 16 点 · 无提示硬核整蛊', tag: '整蛊', accent: '#ff3b5c', isNew: true, modes: ['parkour'] },
+    // Batch 6 L01–L10 新增 9 张独立战术地图（L03 天际危机原位升级 skyline，零重复别名）
+    { id: 'neon_harbor',       name: '霓虹港湾',   en: 'NEON HARBOR',       sub: 'L01 雨夜码头室内外双通路',     tag: 'L01', accent: '#38bdf8', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'polar_outpost',     name: '极地前哨',   en: 'POLAR OUTPOST',     sub: 'L02 暴风雪科研区与近路绕行',   tag: 'L02', accent: '#7dd3fc', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'abandoned_mall',    name: '废弃商场',   en: 'ABANDONED MALL',    sub: 'L04 多层中庭扶梯与停车场',     tag: 'L04', accent: '#f59e0b', isNew: true, modes: ['domination', 'prophunt', 'comp', 'wingman', 'retake', 'heist', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'subway_station',    name: '地下铁',     en: 'SUBWAY STATION',    sub: 'L05 站台隧道废弃列车快速转点', tag: 'L05', accent: '#a78bfa', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'island_resort',     name: '海上孤岛',   en: 'ISLAND RESORT',     sub: 'L06 度假村别墅浅水沙滩快节奏', tag: 'L06', accent: '#34d399', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'tdm', 'ffa', 'armsrace'] },
+    { id: 'foundry_factory',   name: '熔炉工厂',   en: 'FOUNDRY FACTORY',   sub: 'L07 钢铁炉区工业管道多层平台', tag: 'L07', accent: '#fb923c', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'domination', 'escape', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'ancient_courtyard', name: '古城迷踪',   en: 'ANCIENT COURTYARD', sub: 'L08 中式庭院青石巷回廊越墙点', tag: 'L08', accent: '#f87171', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'prophunt', 'tdm', 'ffa', 'armsrace'] },
+    { id: 'abyssal_base',      name: '深海基地',   en: 'ABYSSAL BASE',      sub: 'L09 海底观察舱与密闭连廊',     tag: 'L09', accent: '#22d3ee', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'lost_station',      name: '失落空间站', en: 'LOST STATION',      sub: 'L10 深空舰内走廊与局部失重区', tag: 'L10', accent: '#818cf8', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'tdm', 'ffa', 'armsrace'] },
   ];
   const MAP_BY_ID = Object.fromEntries(MAPS.map((m) => [m.id, m]));
+
+  function getAllMaps() {
+    if (typeof MapsV9 !== 'undefined' && typeof MapsV9.listMaps === 'function') {
+      const v9List = MapsV9.listMaps();
+      if (Array.isArray(v9List) && v9List.length) {
+        return v9List.map((m) => {
+          const base = MAP_BY_ID[m.id] || {};
+          return Object.assign({
+            id: m.id,
+            name: m.name || base.name || m.id,
+            en: m.en || base.en || String(m.id).toUpperCase(),
+            sub: m.sub || m.desc || base.sub || '',
+            tag: m.conceptCode || base.tag || '战术',
+            accent: m.accent || base.accent || '#38bdf8',
+            isNew: !!(m.conceptCode || base.isNew),
+            modes: Array.isArray(base.modes) ? base.modes : ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'],
+          }, base, { name: m.name || base.name || m.id });
+        });
+      }
+    }
+    return MAPS;
+  }
+  function getMapMeta(id) {
+    return getAllMaps().find((m) => m.id === id) || MAP_BY_ID[id] || MAPS[0];
+  }
 
   const MUTATORS = [
     { id: '',          name: '标准武器',   group: 'weapon', desc: '默认完整武器库' },
@@ -106,6 +151,43 @@ const LobbyUI = (() => {
     { id: 'charm_crown',  kind: 'charm', name: '统帅皇冠 (3D 挂件)',     req: '火星元帅 (35,000 XP) 或管理员专属授予', color: '#fbbf24' },
   ];
 
+  const WEATHER_PRESET_FALLBACK = [
+    { id: 'default',     name: '默认',     desc: '地图原厂预设光照与氛围' },
+    { id: 'noon',        name: '正午',     desc: '烈日高照 · 高对比清晰视野' },
+    { id: 'sunset',      name: '金色黄昏', desc: '低角度暖金余晖与长影' },
+    { id: 'rainstorm',   name: '暴雨',     desc: '雷雨闪电 · 湿地反射与雨声' },
+    { id: 'night',       name: '夜间',     desc: '月夜冷光 · 战术环境灯照明' },
+    { id: 'morning_fog', name: '晨雾',     desc: '薄雾氤氲 · 统一中远距雾效' },
+    { id: 'sandstorm',   name: '沙尘',     desc: '风沙呼啸 · 沙暴氛围与风声' },
+  ];
+  const WEATHER_RANKED_LOCK_TIP = '标准排位竞技模式固定为默认天气以确保双方绝对公平；勾选自定义词条、同装对决、好友协作或切换非竞技模式后可自由选择 6 套天气预设';
+
+  function getWeatherPresetList() {
+    if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.getPresetList === 'function') {
+      const list = WeatherPresets.getPresetList();
+      if (Array.isArray(list) && list.length) return list;
+    }
+    return WEATHER_PRESET_FALLBACK;
+  }
+
+  function isWeatherLockedFor(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.isRankedLocked === 'function') {
+      return !!WeatherPresets.isRankedLocked(o);
+    }
+    const mapId = typeof o.map === 'string' ? o.map.trim().toLowerCase() : (typeof o.mapId === 'string' ? o.mapId.trim().toLowerCase() : '');
+    const mode = typeof o.mode === 'string' ? o.mode.trim().toLowerCase() : '';
+    if (mapId === 'orbital' || mapId === 'iwanna' || mapId === 'lost_station' || mode === 'parkour') return true;
+    const isCompMode = mode === 'comp' || mode === 'wingman' || mode === 'elimination';
+    if (o.isRankedStandard === true || o.ranked === true) return isCompMode || !mode;
+    if (o.isRankedStandard === false) return false;
+    if ((o.online || o.isRoom) && isCompMode) {
+      const muts = Array.isArray(o.mutators) ? o.mutators : [];
+      return !o.sameLoadout && !o.extendedKits && !o.infiniteNades && !o.presetId && !o.coopMode && !o.lowGrav && muts.length === 0;
+    }
+    return false;
+  }
+
   let activeTab = 'deploy';
   let activeGroup = 'tactical';
   let cloudPollTimer = null;
@@ -114,6 +196,7 @@ const LobbyUI = (() => {
   let cloudDraft = {
     mode: 'comp',
     map: 'dust',
+    weatherPreset: 'default',
     diff: 'normal',
     size: 5,
     region: 'apac',
@@ -121,6 +204,10 @@ const LobbyUI = (() => {
     coopMode: false,
     presetId: '',
     mutators: [],
+    sameLoadout: false,
+    extendedKits: false,
+    infiniteNades: false,
+    sniperDuel: { teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' },
   };
   let cloudPresets = [];
   let hallBoard = 'online'; // 'online' | 'xp' | 'parkour' | 'weekly'
@@ -131,6 +218,115 @@ const LobbyUI = (() => {
   let hallHistory = [];
   let hallLoading = false;
   let initialized = false;
+  const friendToasts = [];
+  const dismissedToastKeys = new Set();
+
+  // C07 好友上线与邀请侧边提示（可关闭、去重）
+  function renderFriendToasts() {
+    const stack = $('friendToastStack');
+    if (!stack) return;
+    if (!friendToasts.length) {
+      stack.innerHTML = '';
+      return;
+    }
+    stack.innerHTML = friendToasts.slice(0, 4).map((t) => {
+      const cls = t.kind === 'invite' ? 'friend-toast invite' : 'friend-toast online';
+      const actions = t.roomCode
+        ? `<div class="ft-actions">` +
+          `<button type="button" class="mini primary" data-ft-join="${esc(t.roomCode)}" data-ft-id="${esc(t.id)}">加入房间</button>` +
+          `<button type="button" class="mini" data-ft-spec="${esc(t.roomCode)}" data-ft-id="${esc(t.id)}">观战</button>` +
+          `</div>`
+        : '';
+      return `<div class="${cls}" data-toast-id="${esc(t.id)}">` +
+        `<div class="ft-head"><span class="ft-title">${esc(t.title)}</span><button type="button" class="mini ft-close" data-ft-dismiss="${esc(t.id)}" aria-label="关闭提示">×</button></div>` +
+        `<div class="ft-body">${esc(t.body)}</div>` +
+        `${actions}` +
+        `</div>`;
+    }).join('');
+  }
+
+  function pushFriendToast(toast) {
+    if (!toast || typeof toast !== 'object') return false;
+    const key = String(toast.key || toast.id || `${toast.kind || 'online'}:${toast.userId || toast.from || ''}:${toast.roomCode || ''}`).trim();
+    if (!key) return false;
+    if (dismissedToastKeys.has(key)) return false;
+    if (friendToasts.some((x) => x.key === key)) return false;
+    const entry = {
+      id: key,
+      key,
+      kind: toast.kind === 'invite' ? 'invite' : 'online',
+      title: String(toast.title || (toast.kind === 'invite' ? '好友战局邀请' : '好友上线')),
+      body: String(toast.body || ''),
+      roomCode: toast.roomCode ? String(toast.roomCode).toUpperCase().slice(0, 6) : '',
+      createdAt: Date.now(),
+    };
+    friendToasts.unshift(entry);
+    if (friendToasts.length > 6) friendToasts.pop();
+    renderFriendToasts();
+    return true;
+  }
+
+  function dismissFriendToast(id) {
+    const k = String(id || '');
+    if (!k) return false;
+    dismissedToastKeys.add(k);
+    const idx = friendToasts.findIndex((x) => x.id === k || x.key === k);
+    if (idx >= 0) {
+      friendToasts.splice(idx, 1);
+      renderFriendToasts();
+      return true;
+    }
+    return false;
+  }
+
+  function clearFriendToasts(resetDismissed) {
+    friendToasts.length = 0;
+    if (resetDismissed) dismissedToastKeys.clear();
+    renderFriendToasts();
+  }
+
+  function receiveRoomInvite(inv) {
+    if (!inv || typeof inv !== 'object') return false;
+    const fromName = String(inv.fromName || inv.displayName || inv.username || '好友');
+    const code = String(inv.roomCode || inv.code || '').toUpperCase().slice(0, 6);
+    const mp = getMapMeta(inv.mapId || 'dust');
+    return pushFriendToast({
+      key: `invite:${code}:${inv.fromUserId || fromName}`,
+      kind: 'invite',
+      title: `${fromName} 邀请你加入战局`,
+      body: `房间 ${code || '------'} · ${mp.name}`,
+      roomCode: code,
+    });
+  }
+
+  function renderLobbyDashboardSummary() {
+    const el = $('lobbyDashboardSummary');
+    if (!el || typeof Engine === 'undefined') return;
+    const team = Engine.opts.team === 'T' ? 'T' : 'CT';
+    const ld = (Settings && Settings.data && Settings.data.loadout && Settings.data.loadout[team]) || {};
+    const primId = ld.rifle || (team === 'T' ? 'ak47' : 'm4a4');
+    const secId = ld.pistol || (team === 'T' ? 'glock' : 'usp');
+    const primName = (typeof WEAPONS !== 'undefined' && WEAPONS[primId] && WEAPONS[primId].name) || primId.toUpperCase();
+    const secName = (typeof WEAPONS !== 'undefined' && WEAPONS[secId] && WEAPONS[secId].name) || secId.toUpperCase();
+    const nt = (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.getWeaponNameTag) ? CosmeticsV9.getWeaponNameTag(primId) : '';
+    const gl = (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.getEquippedGlove)
+      ? CosmeticsV9.getEquippedGlove(team, CosmeticsV9.modeToGroup ? CosmeticsV9.modeToGroup(Engine.opts.mode) : 'default')
+      : null;
+    const glMeta = (gl && typeof CosmeticsV9 !== 'undefined' && Array.isArray(CosmeticsV9.GLOVE_CATALOG))
+      ? CosmeticsV9.GLOVE_CATALOG.find((x) => x.id === gl.id)
+      : null;
+    const rankProg = (typeof SandstormAccount !== 'undefined' && SandstormAccount.getMyRankProgress)
+      ? SandstormAccount.getMyRankProgress()
+      : { rank: { name: '列兵', color: '#94a3b8' }, currentXp: 0 };
+    const lastMatch = Array.isArray(hallHistory) && hallHistory.length ? hallHistory[0] : null;
+    const recentTxt = lastMatch
+      ? `${lastMatch.won ? '胜' : '负'} ${lastMatch.scoreBlue ?? 0}:${lastMatch.scoreRed ?? 0} (${lastMatch.kills}/${lastMatch.deaths})`
+      : '暂无近期战报';
+    el.innerHTML =
+      `<div class="lds-cell"><span class="lds-lbl">当前 ${team} 装备</span><span class="lds-val">${esc(primName)}${nt ? ` 「${esc(nt)}」` : ''}</span><span class="lds-sub">副武 ${esc(secName)} · ${esc((glMeta && glMeta.name) || '战术手套')}</span></div>` +
+      `<div class="lds-cell"><span class="lds-lbl">军衔与等级</span><span class="lds-val" style="color:${esc(rankProg.rank.color || '#cbd5e1')}">${esc(rankProg.rank.name)}</span><span class="lds-sub">${Number(rankProg.currentXp) || 0} XP</span></div>` +
+      `<div class="lds-cell"><span class="lds-lbl">近期战绩</span><span class="lds-val">${esc(recentTxt)}</span><span class="lds-sub">${esc(getMapMeta(Engine.opts.map).name)}</span></div>`;
+  }
 
   function esc(s) {
     return typeof escHtml === 'function'
@@ -226,6 +422,193 @@ const LobbyUI = (() => {
   }
 
   // ---------------- Tab 1: 作战部署 ----------------
+  // G11 同装对决（Same-Loadout Duel）规则与互斥工具（客户端绝不抽签，只配置房间规则并由权威端发装）
+  const V8_SL_MODES = new Set(['comp', 'wingman', 'retake']);
+  const V8_SL_EXCL_MUTS = new Set(['randomgun', 'pistol', 'sniper', 'scout']);
+  function ensureDeploySameLoadoutRow() {
+    const mutRow = $('optMutRow');
+    if (!mutRow || !mutRow.parentNode || $('optSameLoadoutRow')) return;
+    const row = document.createElement('div');
+    row.id = 'optSameLoadoutRow';
+    row.className = 'v8-same-loadout-row';
+    const lbl = document.createElement('label');
+    lbl.className = 'lbchk';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.id = 'optSameLoadoutChk';
+    const txt = document.createElement('span');
+    txt.textContent = '同装对决（每回合双方统一发装，禁止购买）';
+    lbl.appendChild(chk); lbl.appendChild(txt);
+    const note = document.createElement('span');
+    note.id = 'optSameLoadoutNote';
+    note.className = 'v8-sl-note';
+    row.appendChild(lbl); row.appendChild(note);
+    mutRow.parentNode.insertBefore(row, mutRow.nextSibling);
+    chk.addEventListener('change', () => {
+      if (typeof Engine === 'undefined') return;
+      if (!V8_SL_MODES.has(Engine.opts.mode)) { chk.checked = false; return; }
+      Engine.opts.sameLoadout = !!chk.checked;
+      if (Engine.opts.sameLoadout) {
+        const cur = new Set(Engine.opts.mutators || []);
+        for (const ex of V8_SL_EXCL_MUTS) cur.delete(ex);
+        Engine.opts.mutators = normMutators(Array.from(cur));
+        Settings.data.mutators = Engine.opts.mutators.slice();
+      }
+      Settings.data.sameLoadout = !!Engine.opts.sameLoadout;
+      Settings.save();
+      renderDeployTab();
+      if (typeof Sound !== 'undefined' && Sound.play) { Sound.init(); Sound.play('ui_click'); }
+    });
+  }
+  function ensureCloudSameLoadoutRow() {
+    const mutBox = $('cloudCreateMuts');
+    if (!mutBox || !mutBox.parentNode || $('cloudSameLoadoutRow')) return;
+    const row = document.createElement('div');
+    row.id = 'cloudSameLoadoutRow';
+    row.className = 'v8-same-loadout-row';
+    const lbl = document.createElement('label');
+    lbl.className = 'lbchk';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.id = 'cloudSameLoadoutChk';
+    const txt = document.createElement('span');
+    txt.textContent = '同装对决（回合制自定义）';
+    lbl.appendChild(chk); lbl.appendChild(txt);
+    const note = document.createElement('span');
+    note.id = 'cloudSameLoadoutNote';
+    note.className = 'v8-sl-note';
+    row.appendChild(lbl); row.appendChild(note);
+    mutBox.parentNode.appendChild(row);
+    chk.addEventListener('change', () => {
+      if (!V8_SL_MODES.has(cloudDraft.mode)) { chk.checked = false; return; }
+      cloudDraft.sameLoadout = !!chk.checked;
+      if (cloudDraft.sameLoadout) {
+        cloudDraft.mutators = normMutators((cloudDraft.mutators || []).filter((x) => !V8_SL_EXCL_MUTS.has(x)));
+      }
+      renderCloudTab();
+      if (typeof Sound !== 'undefined') Sound.play('ui_click');
+    });
+  }
+
+  function ensureDeployM2M6Rows() {
+    const slRow = $('optSameLoadoutRow');
+    if (slRow && slRow.parentNode && !$('optM6SubRow')) {
+      const m6 = document.createElement('div');
+      m6.id = 'optM6SubRow';
+      m6.className = 'm6-subcontrols';
+      m6.innerHTML =
+        `<label class="lbchk" for="optExtendedKitsChk"><input type="checkbox" id="optExtendedKitsChk"><span>M06 扩展娱乐套装（双持加烟 / 近战电击 / 投掷狂欢 · v2）</span></label>` +
+        `<label class="lbchk" for="optInfiniteNadesChk"><input type="checkbox" id="optInfiniteNadesChk"><span>无限投掷(娱乐 · 同屏上限12)</span></label>`;
+      slRow.parentNode.insertBefore(m6, slRow.nextSibling);
+      const ek = $('optExtendedKitsChk');
+      const inf = $('optInfiniteNadesChk');
+      if (ek) {
+        ek.addEventListener('change', () => {
+          if (typeof Engine === 'undefined') return;
+          Engine.opts.extendedKits = !!ek.checked;
+          if (Engine.opts.extendedKits) Engine.opts.kitVersion = 2;
+          else Engine.opts.kitVersion = Engine.opts.infiniteNades ? 2 : 1;
+          renderDeployTab();
+          if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click');
+        });
+      }
+      if (inf) {
+        inf.addEventListener('change', () => {
+          if (typeof Engine === 'undefined') return;
+          Engine.opts.infiniteNades = !!inf.checked;
+          Engine.opts.maxActiveNades = 12;
+          if (Engine.opts.sameLoadout) Engine.opts.kitVersion = (Engine.opts.extendedKits || Engine.opts.infiniteNades) ? 2 : 1;
+          renderDeployTab();
+          if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click');
+        });
+      }
+    }
+    const modeCards = $('modeCards');
+    if (modeCards && modeCards.parentNode && !$('optSniperDuelRow')) {
+      const m2 = document.createElement('div');
+      m2.id = 'optSniperDuelRow';
+      m2.className = 'm2-subcontrols hidden';
+      m2.innerHTML =
+        `<span>M02 狙击对决规则：</span>` +
+        `<div class="seg" id="optSdSize"><button type="button" data-sd-size="1" class="on">1v1</button><button type="button" data-sd-size="2">2v2</button><button type="button" data-sd-size="5">5v5</button></div>` +
+        `<label class="lbchk" for="optSdNoscope"><input type="checkbox" id="optSdNoscope"><span>仅盲狙</span></label>` +
+        `<label class="lbchk" for="optSdOneShot"><input type="checkbox" id="optSdOneShot"><span>一击决胜</span></label>` +
+        `<div class="m2-rule-tags" id="optSdRuleTags"></div>`;
+      modeCards.parentNode.appendChild(m2);
+      m2.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-sd-size]');
+        if (!b || typeof Engine === 'undefined') return;
+        const sz = Number(b.dataset.sdSize) === 2 ? 2 : (Number(b.dataset.sdSize) === 5 ? 5 : 1);
+        Engine.opts.sniperDuel = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, Engine.opts.sniperDuel || null, { teamSize: sz });
+        Engine.opts.size = sz;
+        renderDeployTab();
+        if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click');
+      });
+      const ns = $('optSdNoscope');
+      const os = $('optSdOneShot');
+      if (ns) ns.addEventListener('change', () => {
+        if (typeof Engine === 'undefined') return;
+        Engine.opts.sniperDuel = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, Engine.opts.sniperDuel || null, { noscopeOnly: !!ns.checked });
+        renderDeployTab();
+      });
+      if (os) os.addEventListener('change', () => {
+        if (typeof Engine === 'undefined') return;
+        Engine.opts.sniperDuel = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, Engine.opts.sniperDuel || null, { oneShotKill: !!os.checked });
+        renderDeployTab();
+      });
+    }
+  }
+  function ensureCloudM2M6Rows() {
+    const slRow = $('cloudSameLoadoutRow');
+    if (slRow && slRow.parentNode && !$('cloudM6SubRow')) {
+      const m6 = document.createElement('div');
+      m6.id = 'cloudM6SubRow';
+      m6.className = 'm6-subcontrols';
+      m6.innerHTML =
+        `<label class="lbchk" for="cloudExtendedKitsChk"><input type="checkbox" id="cloudExtendedKitsChk"><span>M06 扩展套装(v2)</span></label>` +
+        `<label class="lbchk" for="cloudInfiniteNadesChk"><input type="checkbox" id="cloudInfiniteNadesChk"><span>无限投掷(娱乐 · ≤12)</span></label>`;
+      slRow.parentNode.appendChild(m6);
+      const ek = $('cloudExtendedKitsChk');
+      const inf = $('cloudInfiniteNadesChk');
+      if (ek) ek.addEventListener('change', () => { cloudDraft.extendedKits = !!ek.checked; renderCloudTab(); });
+      if (inf) inf.addEventListener('change', () => { cloudDraft.infiniteNades = !!inf.checked; renderCloudTab(); });
+    }
+    const modeBox = $('cloudCreateModes');
+    if (modeBox && modeBox.parentNode && !$('cloudSniperDuelRow')) {
+      const m2 = document.createElement('div');
+      m2.id = 'cloudSniperDuelRow';
+      m2.className = 'm2-subcontrols hidden';
+      m2.innerHTML =
+        `<span>M02 狙击对决：</span>` +
+        `<div class="seg" id="cloudSdSize"><button type="button" data-csd-size="1" class="on">1v1</button><button type="button" data-csd-size="2">2v2</button><button type="button" data-csd-size="5">5v5</button></div>` +
+        `<label class="lbchk" for="cloudSdNoscope"><input type="checkbox" id="cloudSdNoscope"><span>仅盲狙</span></label>` +
+        `<label class="lbchk" for="cloudSdOneShot"><input type="checkbox" id="cloudSdOneShot"><span>一击决胜</span></label>`;
+      modeBox.parentNode.appendChild(m2);
+      m2.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-csd-size]');
+        if (!b) return;
+        const sz = Number(b.dataset.csdSize) === 2 ? 2 : (Number(b.dataset.csdSize) === 5 ? 5 : 1);
+        cloudDraft.sniperDuel = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, cloudDraft.sniperDuel || null, { teamSize: sz });
+        renderCloudTab();
+      });
+      const ns = $('cloudSdNoscope');
+      const os = $('cloudSdOneShot');
+      if (ns) ns.addEventListener('change', () => { cloudDraft.sniperDuel.noscopeOnly = !!ns.checked; renderCloudTab(); });
+      if (os) os.addEventListener('change', () => { cloudDraft.sniperDuel.oneShotKill = !!os.checked; renderCloudTab(); });
+    }
+  }
+  function formatSdRuleTags(sd) {
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.formatSniperDuelRuleTags === 'function') {
+      return ModesV9.formatSniperDuelRuleTags(sd);
+    }
+    const r = sd || {};
+    const sz = r.teamSize === 2 ? '2v2' : (r.teamSize === 5 ? '5v5' : '1v1');
+    const out = [sz, '仅狙击+近战'];
+    if (r.noscopeOnly) out.push('仅盲狙');
+    if (r.oneShotKill) out.push('一击决胜');
+    return out;
+  }
+
   function renderDeployTab() {
     if (typeof Engine === 'undefined') return;
     const O = Engine.opts;
@@ -255,10 +638,11 @@ const LobbyUI = (() => {
       }).join('');
     }
 
-    // 3. 10 Visual Map Cards（统一深黑曜石玻璃表面 + 极克制微弱环境氛围光带）
+    // 3. 19 Visual Map Cards（含 Batch 6 L01–L10 全图）
     const mapGrid = $('optMap');
+    const allMaps = getAllMaps();
     if (mapGrid) {
-      mapGrid.innerHTML = MAPS.map((mp) => {
+      mapGrid.innerHTML = allMaps.map((mp) => {
         const on = O.map === mp.id;
         const suited = mp.modes.includes(O.mode) || O.mode === 'range';
         const badge = mp.isNew ? `<span class="mc-tag new">${esc(mp.tag)}</span>` : `<span class="mc-tag">${esc(mp.tag)}</span>`;
@@ -287,10 +671,118 @@ const LobbyUI = (() => {
     const isParkour = O.mode === 'parkour';
     const isWingman = O.mode === 'wingman';
     const isZombie = O.mode === 'zombie';
+    const isRetake = O.mode === 'retake';
     if ($('optDiffRow')) $('optDiffRow').classList.toggle('hidden', isRange || isParkour);
     if ($('optSizeRow')) $('optSizeRow').classList.toggle('hidden', isRange || isParkour || isWingman);
     if ($('optTeamRow')) $('optTeamRow').classList.toggle('hidden', isParkour || isZombie);
     if ($('optMutRow')) $('optMutRow').classList.toggle('hidden', isRange || isParkour);
+    // T01 回防训练编辑器入口条（选中残局回防模式时显示）
+    let rtRow = $('optRetakeEditorRow');
+    const mutRowRef = $('optMutRow');
+    if (!rtRow && mutRowRef && mutRowRef.parentNode) {
+      rtRow = document.createElement('div');
+      rtRow.id = 'optRetakeEditorRow';
+      rtRow.className = 'v8-same-loadout-row retake-ed-row';
+      rtRow.innerHTML =
+        `<span class="rte-row-lbl" id="optRetakeSummary">回防训练编辑器 (T01)：可自定义 A/B 点、1v2/1v3、剩余时间、拆弹器与复现种子</span>` +
+        `<button type="button" class="mini primary" id="btnDeployRetakeEditor">打开回防编辑器</button>`;
+      mutRowRef.parentNode.insertBefore(rtRow, mutRowRef.nextSibling);
+      const btn = $('btnDeployRetakeEditor');
+      if (btn) {
+        btn.addEventListener('click', () => {
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          if (typeof Engine !== 'undefined' && typeof Engine.openRetakeEditor === 'function') {
+            Engine.openRetakeEditor();
+          }
+        });
+      }
+    }
+    if (rtRow) {
+      rtRow.classList.toggle('hidden', !isRetake);
+      const sumEl = $('optRetakeSummary');
+      if (sumEl && typeof RetakeEditor !== 'undefined' && RetakeEditor.getConfig) {
+        const rc = RetakeEditor.getConfig();
+        const activeTag = (RetakeEditor.isActive && RetakeEditor.isActive()) ? '已启用' : '未启用';
+        sumEl.textContent = `回防训练 (T01 · ${activeTag})：${rc.site || 'A'}点 · ${rc.playerSide || 'CT'} ${rc.scenario || '1v2'} · ${rc.timeLeftSec || 28}s · 种子 #${rc.seed || 202601}`;
+      }
+    }
+    ensureDeploySameLoadoutRow();
+    ensureDeployM2M6Rows();
+    const isSniperDuel = O.mode === 'sniper_duel';
+    const sdRow = $('optSniperDuelRow');
+    if (sdRow) {
+      sdRow.classList.toggle('hidden', !isSniperDuel);
+      const sd = O.sniperDuel || (O.sniperDuel = { teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' });
+      const szBox = $('optSdSize');
+      if (szBox) szBox.querySelectorAll('[data-sd-size]').forEach((b) => b.classList.toggle('on', Number(b.dataset.sdSize) === (sd.teamSize || 1)));
+      if ($('optSdNoscope')) $('optSdNoscope').checked = !!sd.noscopeOnly;
+      if ($('optSdOneShot')) $('optSdOneShot').checked = !!sd.oneShotKill;
+      if ($('optSdRuleTags')) $('optSdRuleTags').innerHTML = formatSdRuleTags(sd).map((t) => `<span class="m2-rtag">${esc(t)}</span>`).join('');
+    }
+    const m6Row = $('optM6SubRow');
+    if (m6Row) {
+      m6Row.classList.toggle('hidden', isRange || isParkour);
+      if ($('optExtendedKitsChk')) {
+        $('optExtendedKitsChk').disabled = !(V8_SL_MODES.has(O.mode) && O.sameLoadout);
+        $('optExtendedKitsChk').checked = !!(V8_SL_MODES.has(O.mode) && O.sameLoadout && O.extendedKits);
+      }
+      if ($('optInfiniteNadesChk')) {
+        $('optInfiniteNadesChk').checked = !!O.infiniteNades;
+      }
+    }
+    // F08 6 套天气预设选择器（标准竞技模式锁定默认天气并提示原因）
+    const weatherRow = $('optWeatherRow');
+    const weatherEl = $('optWeatherPresets');
+    const weatherHint = $('optWeatherHint');
+    if (weatherRow && weatherEl) {
+      const isSpaceMap = O.map === 'orbital' || O.map === 'iwanna' || O.map === 'lost_station';
+      weatherRow.classList.toggle('hidden', isSpaceMap);
+      const locked = isWeatherLockedFor({
+        mode: O.mode,
+        map: O.map,
+        mutators: O.mutators,
+        sameLoadout: O.sameLoadout,
+        extendedKits: O.extendedKits,
+        infiniteNades: O.infiniteNades,
+        lowGrav: O.lowGrav,
+        online: false,
+        isRoom: false,
+      });
+      if (locked && O.weatherPreset && O.weatherPreset !== 'default') {
+        O.weatherPreset = 'default';
+      }
+      const curW = locked ? 'default' : (O.weatherPreset || 'default');
+      if (weatherHint) {
+        weatherHint.textContent = locked ? '标准竞技已锁定默认天气' : '支持 6 套天气与环境光影';
+        weatherHint.classList.toggle('locked', locked);
+        weatherHint.title = locked ? WEATHER_RANKED_LOCK_TIP : '自定义对局可实时切换 6 套天气预设';
+      }
+      const list = getWeatherPresetList();
+      weatherEl.innerHTML = list.map((w) => {
+        const on = curW === w.id;
+        const dis = locked && w.id !== 'default';
+        const tip = dis ? WEATHER_RANKED_LOCK_TIP : (w.desc || w.name);
+        return `<button type="button" class="weather-pill${on ? ' on' : ''}${dis ? ' locked' : ''}" data-weather="${esc(w.id)}" title="${esc(tip)}" aria-pressed="${on ? 'true' : 'false'}"${dis ? ' disabled aria-disabled="true"' : ''}>${esc(w.name)}</button>`;
+      }).join('');
+    }
+    const slRow = $('optSameLoadoutRow');
+    const slChk = $('optSameLoadoutChk');
+    const slNote = $('optSameLoadoutNote');
+    if (slRow && slChk && slNote) {
+      const allowed = V8_SL_MODES.has(O.mode);
+      if (!allowed && O.sameLoadout) O.sameLoadout = false;
+      slRow.classList.toggle('hidden', isRange || isParkour);
+      slChk.disabled = !allowed;
+      slChk.checked = !!(allowed && O.sameLoadout);
+      const hasExcl = (O.mutators || []).some((x) => V8_SL_EXCL_MUTS.has(x));
+      slNote.textContent = !allowed
+        ? '仅回合制模式（竞技/搭档/回防）支持同装对决'
+        : slChk.checked
+          ? '已启用：自动禁用随机枪/手枪/狙击/鸟狙修改器，本回合禁购'
+          : hasExcl
+            ? '提示：开启后将自动取消互斥的武器修改器'
+            : '可选：每回合双方统一发装（6 套标准配装）';
+    }
 
     const syncSeg = (id, val) => {
       const el = $(id);
@@ -306,15 +798,16 @@ const LobbyUI = (() => {
     syncSeg('optSize', O.size);
     syncSeg('optGrav', O.lowGrav ? '1' : '0');
 
-    // Deploy CTA summary
+    // Deploy CTA summary + C07 Integrated Dashboard Summary
     const sum = $('deploySummary');
     if (sum) {
       const mMeta = MODE_BY_ID[O.mode] || MODES[0];
-      const mpMeta = MAP_BY_ID[O.map] || MAPS[0];
+      const mpMeta = getMapMeta(O.map);
       const mutCount = (O.mutators || []).length;
       const trackTxt = '';
       sum.textContent = `${mMeta.short} · ${mpMeta.name}${trackTxt}${O.lowGrav ? ' · 0.48g' : ''}${mutCount ? ` · ${mutCount} 项词条` : ''}`;
     }
+    renderLobbyDashboardSummary();
   }
 
   // ---------------- Tab 3: 云端战局 ----------------
@@ -348,7 +841,8 @@ const LobbyUI = (() => {
       const roomBadges = (r.hasPassword ? '<span class="lbpub-state pass">🔒 密码</span>' : '') +
         (r.locked ? '<span class="lbpub-state lock">已锁</span>' : '') +
         (r.coopMode ? '<span class="lbpub-state">好友协作</span>' : '') +
-        (r.isRankedStandard === false && !r.coopMode ? '<span class="lbpub-state">自定义</span>' : '');
+        (r.isRankedStandard === false && !r.coopMode ? '<span class="lbpub-state">自定义</span>' : '') +
+        (Array.isArray(r.activeRuleTags) ? r.activeRuleTags.slice(0, 4).map((tg) => `<span class="m2-rtag">${esc(tg)}</span>`).join('') : '');
       const actions = full
         ? `<button type="button" class="mini primary" data-cloud-spec="${esc(r.code)}">观战</button>`
         : (isLive
@@ -375,7 +869,7 @@ const LobbyUI = (() => {
     }
     const mapBox = $('cloudCreateMaps');
     if (mapBox) {
-      mapBox.innerHTML = MAPS.map((mp) => {
+      mapBox.innerHTML = getAllMaps().map((mp) => {
         const on = cloudDraft.map === mp.id;
         return `<button type="button" class="cc-pill${on ? ' on' : ''}" data-cmap="${mp.id}" aria-pressed="${on ? 'true' : 'false'}">${esc(mp.name)}</button>`;
       }).join('');
@@ -386,6 +880,39 @@ const LobbyUI = (() => {
       mutBox.innerHTML = MUTATORS.map((m) => {
         const on = m.group === 'weapon' ? m.id === wepMut : cloudDraft.mutators.includes(m.id);
         return `<button type="button" class="cc-pill${on ? ' on' : ''}" data-cmut="${m.id}" aria-pressed="${on ? 'true' : 'false'}">${esc(m.name)}</button>`;
+      }).join('');
+    }
+    const cWeatherBox = $('cloudCreateWeather');
+    const cWeatherHint = $('cloudWeatherHint');
+    if (cWeatherBox) {
+      const isCloudSpaceOrParkour = cloudDraft.map === 'orbital' || cloudDraft.map === 'iwanna' || cloudDraft.map === 'lost_station' || cloudDraft.mode === 'parkour';
+      const locked = isWeatherLockedFor({
+        mode: cloudDraft.mode,
+        map: cloudDraft.map,
+        mutators: cloudDraft.mutators,
+        sameLoadout: cloudDraft.sameLoadout,
+        extendedKits: cloudDraft.extendedKits,
+        infiniteNades: cloudDraft.infiniteNades,
+        coopMode: cloudDraft.coopMode,
+        presetId: cloudDraft.presetId || '',
+        online: true,
+        isRoom: true,
+      });
+      if (locked && cloudDraft.weatherPreset !== 'default') {
+        cloudDraft.weatherPreset = 'default';
+      }
+      const curW = locked ? 'default' : (cloudDraft.weatherPreset || 'default');
+      if (cWeatherHint) {
+        cWeatherHint.textContent = locked ? (isCloudSpaceOrParkour ? '深空/跑酷锁定默认' : '标准竞技锁定默认') : '房主同步至全员';
+        cWeatherHint.classList.toggle('locked', locked);
+        cWeatherHint.title = locked ? WEATHER_RANKED_LOCK_TIP : '所有加入房间的玩家将同步应用此天气预设';
+      }
+      const list = getWeatherPresetList();
+      cWeatherBox.innerHTML = list.map((w) => {
+        const on = curW === w.id;
+        const dis = locked && w.id !== 'default';
+        const tip = dis ? WEATHER_RANKED_LOCK_TIP : (w.desc || w.name);
+        return `<button type="button" class="cc-pill weather-pill${on ? ' on' : ''}${dis ? ' locked' : ''}" data-cweather="${esc(w.id)}" title="${esc(tip)}" aria-pressed="${on ? 'true' : 'false'}"${dis ? ' disabled aria-disabled="true"' : ''}>${esc(w.name)}</button>`;
       }).join('');
     }
     const regBox = $('cloudCreateRegion');
@@ -400,6 +927,35 @@ const LobbyUI = (() => {
     if (pubChk) pubChk.checked = !!cloudDraft.isPublic;
     const coopChk = $('cloudCoopChk');
     if (coopChk) coopChk.checked = !!cloudDraft.coopMode;
+    ensureCloudSameLoadoutRow();
+    ensureCloudM2M6Rows();
+    const cSdRow = $('cloudSniperDuelRow');
+    if (cSdRow) {
+      cSdRow.classList.toggle('hidden', cloudDraft.mode !== 'sniper_duel');
+      const csd = cloudDraft.sniperDuel || (cloudDraft.sniperDuel = { teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' });
+      const cSzBox = $('cloudSdSize');
+      if (cSzBox) cSzBox.querySelectorAll('[data-csd-size]').forEach((b) => b.classList.toggle('on', Number(b.dataset.csdSize) === (csd.teamSize || 1)));
+      if ($('cloudSdNoscope')) $('cloudSdNoscope').checked = !!csd.noscopeOnly;
+      if ($('cloudSdOneShot')) $('cloudSdOneShot').checked = !!csd.oneShotKill;
+    }
+    if ($('cloudExtendedKitsChk')) {
+      $('cloudExtendedKitsChk').disabled = !(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout);
+      $('cloudExtendedKitsChk').checked = !!(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout && cloudDraft.extendedKits);
+    }
+    if ($('cloudInfiniteNadesChk')) $('cloudInfiniteNadesChk').checked = !!cloudDraft.infiniteNades;
+    const cSlChk = $('cloudSameLoadoutChk');
+    const cSlNote = $('cloudSameLoadoutNote');
+    if (cSlChk && cSlNote) {
+      const allowed = V8_SL_MODES.has(cloudDraft.mode);
+      if (!allowed && cloudDraft.sameLoadout) cloudDraft.sameLoadout = false;
+      cSlChk.disabled = !allowed;
+      cSlChk.checked = !!(allowed && cloudDraft.sameLoadout);
+      cSlNote.textContent = !allowed
+        ? '仅回合制（竞技/搭档/回防）可用'
+        : cSlChk.checked
+          ? '已互斥清理武器修改器，由房主/权威端每回合发装'
+          : '每回合双方同装对决，禁购';
+    }
     renderCloudPresets();
     renderCloudRoomList();
   }
@@ -425,6 +981,19 @@ const LobbyUI = (() => {
         : `<button type="button" class="mini primary" data-friend-join="${code}">加入</button><button type="button" class="mini" data-friend-spec="${code}">观战</button>`;
       return `<div class="fa-chip"><strong class="fa-name">${name}${lockBadge}</strong><span class="fa-meta">${esc(mp.name)} · ${Number(f.humanCount) || 0}/${Number(f.maxHumans) || 10}${f.locked ? ' · 已锁' : ''}</span>${btn}</div>`;
     }).join('');
+    // C07: 好友上线侧边提示（按 userId + roomCode 去重，可关闭）
+    for (const f of rows.slice(0, 3)) {
+      const uid = f.userId || f.username || f.displayName || '';
+      const code = f.roomCode || f.code || '';
+      const mp = getMapMeta(f.mapId || 'dust');
+      pushFriendToast({
+        key: `online:${uid}:${code}`,
+        kind: 'online',
+        title: `${f.displayName || f.username || '好友'} 正在线`,
+        body: code ? `正在「${mp.name}」战局中 (${code})` : `当前在线 · ${mp.name}`,
+        roomCode: code,
+      });
+    }
   }
 
   async function refreshCloudFriendsAndPing() {
@@ -664,6 +1233,95 @@ const LobbyUI = (() => {
         `</div>`;
     }).join('');
 
+    // R05 持久军牌与 V9 特殊成就收藏（区分「单局五杀 (5K)」与「全员灭队 (敌方全歼)」，游客与登录均可查看）
+    const v9Col = (typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.getCareerCollection === 'function')
+      ? AchievementsV9.getCareerCollection()
+      : null;
+    const v9Catalog = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.CATALOG)
+      ? (Array.isArray(AchievementsV9.CATALOG) ? AchievementsV9.CATALOG : Object.values(AchievementsV9.CATALOG))
+      : [
+          { id: 'one_vs_three', name: '一夫当关', desc: '1v3 及以上残局获胜' },
+          { id: 'clutch_win', name: '绝境翻盘', desc: '作为最后生还者赢下回合' },
+          { id: 'deadeye_triple', name: '弹无虚发', desc: '单回合三杀且满足命中门槛' },
+          { id: 'lightning_first_blood', name: '闪电突袭', desc: '开局限时内拿下首杀' },
+          { id: 'afterlife_util', name: '同归于尽', desc: '阵亡后以投掷物完成击杀' },
+          { id: 'art_of_death', name: '死亡艺术', desc: '单局达成三次爆头击杀' },
+          { id: 'last_bullet', name: '最后一发', desc: '弹匣最后一发子弹完成击杀' },
+          { id: 'clutch_defuse', name: '极限拆除', desc: '引爆前不足 1 秒完成拆弹' },
+          { id: 'pentakill_5k', name: '单局五杀 (5K)', desc: '单回合内个人击杀 5 名敌方目标' },
+          { id: 'team_wipe', name: '全员灭队 (敌方全歼)', desc: '单回合内独力全歼敌方全部存活成员' },
+        ];
+    const achMap = {};
+    if (v9Col && Array.isArray(v9Col.achievements)) {
+      for (const rec of v9Col.achievements) {
+        if (rec && rec.id) achMap[rec.id] = rec;
+      }
+    } else if (v9Col && v9Col.achievements && typeof v9Col.achievements === 'object') {
+      Object.assign(achMap, v9Col.achievements);
+    }
+    const countsMap = (v9Col && v9Col.counts && typeof v9Col.counts === 'object') ? v9Col.counts : {};
+    let v9UnlockedCount = 0;
+    const v9AchHtml = v9Catalog.map((a) => {
+      const rec = achMap[a.id] || null;
+      const cnt = Number((rec && rec.count) != null ? rec.count : (countsMap[a.id] || 0));
+      const unlocked = !!(rec ? (rec.unlocked || cnt > 0) : cnt > 0);
+      if (unlocked) v9UnlockedCount++;
+      const statusTxt = unlocked ? `已解锁 ×${Math.max(1, cnt)}` : '未解锁';
+      return `<div class="v9-ach-tile${unlocked ? ' earned' : ''}" title="${esc(a.desc || '')}">` +
+        `<div class="v9-ach-top"><strong>${esc(a.name || a.id)}</strong><span class="v9-ach-cnt">${esc(statusTxt)}</span></div>` +
+        `<div class="v9-ach-desc">${esc(a.desc || '')}</div>` +
+        `</div>`;
+    }).join('');
+
+    // C04 军牌样式选择器
+    const dtStyles = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.DOGTAG_STYLES)
+      ? (Array.isArray(AchievementsV9.DOGTAG_STYLES) ? AchievementsV9.DOGTAG_STYLES : Object.values(AchievementsV9.DOGTAG_STYLES))
+      : [
+          { id: 'tactical_steel', name: '战术精钢', desc: '默认拉丝军牌外观', accent: '#94a3b8' },
+          { id: 'obsidian_gold', name: '黑曜鎏金', desc: '暗金边框与浮雕铭文', accent: '#f59e0b' },
+          { id: 'crimson_carbon', name: '绯红碳纤', desc: '碳纤维纹路与赤红高光', accent: '#ef4444' },
+          { id: 'arctic_titanium', name: '极地钛银', desc: '冷冽冰蓝与钛合金光泽', accent: '#38bdf8' },
+          { id: 'neon_pulse', name: '霓虹脉冲', desc: '赛博紫青渐变流光', accent: '#a855f7' },
+        ];
+    const eqDtStyle = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.getEquippedDogtagStyle)
+      ? AchievementsV9.getEquippedDogtagStyle()
+      : ((Settings.data && Settings.data.dogtagStyle) || 'tactical_steel');
+    const dtStylesHtml = dtStyles.map((st) => {
+      const on = eqDtStyle === st.id;
+      const unlocked = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.isCosmeticUnlocked)
+        ? AchievementsV9.isCosmeticUnlocked('dogtag', st.id)
+        : true;
+      return `<button type="button" class="c04-pill${on ? ' on' : ''}${unlocked ? '' : ' locked'}" data-equip-dt="${esc(st.id)}" style="--c04-acc:${esc(st.accent || '#f59e0b')}" ${unlocked ? '' : 'disabled'} title="${esc(st.desc || '')}">` +
+        `<b>${esc(st.name || st.id)}</b><span>${on ? '已装备' : (unlocked ? '点击装备' : '未解锁')}</span>` +
+        `</button>`;
+    }).join('');
+
+    // C04 原创 MVP 音乐盒选择器 + 试听 + 个人静音开关
+    const mvpKits = (typeof Sound !== 'undefined' && Array.isArray(Sound.MVP_MUSIC_KITS))
+      ? Sound.MVP_MUSIC_KITS
+      : ((typeof AchievementsV9 !== 'undefined' && AchievementsV9.MVP_MUSIC_KITS)
+        ? (Array.isArray(AchievementsV9.MVP_MUSIC_KITS) ? AchievementsV9.MVP_MUSIC_KITS : Object.values(AchievementsV9.MVP_MUSIC_KITS))
+        : []);
+    const eqKit = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.getEquippedMvpMusicKit)
+      ? AchievementsV9.getEquippedMvpMusicKit()
+      : ((Settings.data && Settings.data.mvpMusicKit) || 'default_sandstorm');
+    const mvpMuted = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.isMvpMusicMuted)
+      ? AchievementsV9.isMvpMusicMuted()
+      : !!(Settings.data && Settings.data.mvpMusicMute);
+    const kitsHtml = mvpKits.map((k) => {
+      const on = eqKit === k.id;
+      const unlocked = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.isCosmeticUnlocked)
+        ? AchievementsV9.isCosmeticUnlocked('music', k.id)
+        : true;
+      const canPreview = k.id !== 'silent_kit';
+      return `<div class="c04-kit-row${on ? ' on' : ''}${unlocked ? '' : ' locked'}" style="--c04-acc:${esc(k.accent || '#f59e0b')}">` +
+        `<div class="c04-kit-info"><strong>${esc(k.name || k.id)}</strong><span>${esc(k.desc || '')}</span></div>` +
+        `<div class="c04-kit-acts">` +
+        (canPreview ? `<button type="button" class="mini" data-preview-kit="${esc(k.id)}">试听</button>` : '') +
+        `<button type="button" class="mini${on ? ' primary' : ''}" data-equip-kit="${esc(k.id)}" ${unlocked ? '' : 'disabled'}>${on ? '已装备' : (unlocked ? '装备' : '未解锁')}</button>` +
+        `</div></div>`;
+    }).join('');
+
     // Leaderboard rows
     let lbRowsHtml = '';
     if (hallLoading && !hallEntries.length) {
@@ -732,6 +1390,10 @@ const LobbyUI = (() => {
       `</div></div>${parkourTrackPills}<div class="lb-table">${lbRowsHtml}</div></section>` +
       `</div>` +
       `<section class="hall-card hall-medals"><div class="hc-head"><h3>战术荣誉勋章墙</h3><span>已点亮 ${earnedSet.size} / ${MEDALS_16.length}</span></div><div class="medal-grid">${medalsHtml}</div></section>` +
+      `<section class="hall-card hall-v9-ach"><div class="hc-head"><h3>生涯军牌与特殊成就收藏 (R05)</h3><span>${isAuth ? '云端同步' : '游客本地持久'} · 已解锁 ${v9UnlockedCount} / ${v9Catalog.length}</span></div><div class="v9-ach-grid">${v9AchHtml}</div></section>` +
+      `<section class="hall-card hall-c04"><div class="hc-head"><h3>军牌样式与 MVP 音乐盒 (C04)</h3><label class="lbchk" for="chkHallMvpMute"><input type="checkbox" id="chkHallMvpMute" ${mvpMuted ? 'checked' : ''}><span>屏蔽 MVP 音乐</span></label></div>` +
+      `<div class="c04-sec-lbl">军牌样式收藏</div><div class="c04-dt-grid">${dtStylesHtml}</div>` +
+      `<div class="c04-sec-lbl">原创程序化 MVP 音乐盒（100% WebAudio 合成）<button type="button" class="mini" data-stop-kit="1" style="margin-left:8px">停止试听</button></div><div class="c04-kit-list">${kitsHtml}</div></section>` +
       `<section class="hall-card hall-history"><div class="hc-head"><h3>近期战报复盘</h3></div><div class="hist-list">${histHtml}</div></section>`;
   }
 
@@ -852,7 +1514,7 @@ const LobbyUI = (() => {
         const b = e.target && e.target.closest && e.target.closest('[data-v]');
         if (!b || typeof Engine === 'undefined') return;
         const mapId = b.dataset.v;
-        const mpMeta = MAP_BY_ID[mapId];
+        const mpMeta = getMapMeta(mapId);
         Engine.opts.map = mapId;
         Settings.data.map = mapId;
         // 跑酷专属地图（星环身法圣殿 / 异星坑爹塔）自动切换至星际跑酷模式
@@ -863,6 +1525,7 @@ const LobbyUI = (() => {
         }
         Settings.save();
         renderDeployTab();
+        if (typeof Engine.setLobbyMapBackdrop === 'function') Engine.setLobbyMapBackdrop(mapId);
         if (typeof Sound !== 'undefined' && Sound.play) { Sound.init(); Sound.play('ui_click'); }
         if (!Engine.game) await Engine.ensureMap(mapId, false);
       });
@@ -881,6 +1544,10 @@ const LobbyUI = (() => {
         } else {
           if (cur.has(v)) cur.delete(v); else cur.add(v);
         }
+        if (V8_SL_EXCL_MUTS.has(v) && cur.has(v) && Engine.opts.sameLoadout) {
+          Engine.opts.sameLoadout = false;
+          Settings.data.sameLoadout = false;
+        }
         Engine.opts.mutators = normMutators(Array.from(cur));
         Settings.data.mutators = Engine.opts.mutators.slice();
         if (Engine.opts.mutators.includes('scout')) {
@@ -888,6 +1555,34 @@ const LobbyUI = (() => {
           Settings.data.lowGrav = true;
         }
         Settings.save();
+        renderDeployTab();
+        if (typeof Sound !== 'undefined' && Sound.play) { Sound.init(); Sound.play('ui_click'); }
+      });
+    }
+
+    const weatherEl = $('optWeatherPresets');
+    if (weatherEl) {
+      weatherEl.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest ? e.target.closest('[data-weather]') : null;
+        if (!b || b.disabled || typeof Engine === 'undefined') return;
+        const locked = isWeatherLockedFor({
+          mode: Engine.opts.mode,
+          map: Engine.opts.map,
+          mutators: Engine.opts.mutators,
+          sameLoadout: Engine.opts.sameLoadout,
+          extendedKits: Engine.opts.extendedKits,
+          infiniteNades: Engine.opts.infiniteNades,
+          lowGrav: Engine.opts.lowGrav,
+          online: false,
+          isRoom: false,
+        });
+        const nextW = locked ? 'default' : (b.dataset.weather || 'default');
+        Engine.opts.weatherPreset = nextW;
+        Settings.data.weatherPreset = nextW;
+        Settings.save();
+        if (typeof Engine.applyWeatherPreset === 'function') {
+          Engine.applyWeatherPreset(nextW, Engine.opts);
+        }
         renderDeployTab();
         if (typeof Sound !== 'undefined' && Sound.play) { Sound.init(); Sound.play('ui_click'); }
       });
@@ -955,7 +1650,29 @@ const LobbyUI = (() => {
           } else {
             if (cur.has(v)) cur.delete(v); else cur.add(v);
           }
+          if (V8_SL_EXCL_MUTS.has(v) && cur.has(v) && cloudDraft.sameLoadout) {
+            cloudDraft.sameLoadout = false;
+          }
           cloudDraft.mutators = normMutators(Array.from(cur));
+          renderCloudTab();
+          if (typeof Sound !== 'undefined') Sound.play('ui_click');
+          return;
+        }
+        const cw = t.closest('[data-cweather]');
+        if (cw && !cw.disabled) {
+          const locked = isWeatherLockedFor({
+            mode: cloudDraft.mode,
+            map: cloudDraft.map,
+            mutators: cloudDraft.mutators,
+            sameLoadout: cloudDraft.sameLoadout,
+            extendedKits: cloudDraft.extendedKits,
+            infiniteNades: cloudDraft.infiniteNades,
+            coopMode: cloudDraft.coopMode,
+            presetId: cloudDraft.presetId || '',
+            online: true,
+            isRoom: true,
+          });
+          cloudDraft.weatherPreset = locked ? 'default' : (cw.dataset.cweather || 'default');
           renderCloudTab();
           if (typeof Sound !== 'undefined') Sound.play('ui_click');
           return;
@@ -1052,10 +1769,28 @@ const LobbyUI = (() => {
           Lobby.opts = Object.assign({}, Lobby.opts, {
             mode: cloudDraft.mode,
             map: cloudDraft.map,
+            weatherPreset: isWeatherLockedFor({
+              mode: cloudDraft.mode,
+              map: cloudDraft.map,
+              mutators: cloudDraft.mutators,
+              sameLoadout: cloudDraft.sameLoadout,
+              extendedKits: cloudDraft.extendedKits,
+              infiniteNades: cloudDraft.infiniteNades,
+              coopMode: cloudDraft.coopMode,
+              presetId: cloudDraft.presetId || '',
+              online: true,
+              isRoom: true,
+            }) ? 'default' : (cloudDraft.weatherPreset || 'default'),
             mutators: cloudDraft.mutators.slice(),
+            sameLoadout: !!(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout),
+            extendedKits: !!(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout && cloudDraft.extendedKits),
+            infiniteNades: !!cloudDraft.infiniteNades,
+            maxActiveNades: cloudDraft.infiniteNades ? 12 : undefined,
+            kitVersion: (V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout) ? ((cloudDraft.extendedKits || cloudDraft.infiniteNades) ? 2 : 1) : undefined,
+            ...(cloudDraft.mode === 'sniper_duel' ? { sniperDuel: Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, cloudDraft.sniperDuel || null) } : {}),
             coopMode: !!cloudDraft.coopMode,
             presetId: cloudDraft.presetId || '',
-            size: cloudDraft.mode === 'wingman' ? 2 : (Engine.opts.size || 5),
+            size: cloudDraft.mode === 'wingman' ? 2 : (cloudDraft.mode === 'sniper_duel' ? ((cloudDraft.sniperDuel && cloudDraft.sniperDuel.teamSize) || 1) : (Engine.opts.size || 5)),
             diff: Engine.opts.diff || 'normal',
             lowGrav: Engine.opts.lowGrav || cloudDraft.mutators.includes('scout'),
           });
@@ -1136,7 +1871,60 @@ const LobbyUI = (() => {
     // Tab 5: Hall of Fame events
     const hallBody = $('tabHallBody');
     if (hallBody) {
+      hallBody.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'chkHallMvpMute') {
+          const muted = !!e.target.checked;
+          if (typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.setMvpMusicMuted === 'function') {
+            AchievementsV9.setMvpMusicMuted(muted);
+          } else if (typeof Settings !== 'undefined' && Settings.data) {
+            Settings.data.mvpMusicMute = muted;
+            Settings.save();
+          }
+          if (muted && typeof Sound !== 'undefined' && typeof Sound.skipMvpMusic === 'function') Sound.skipMvpMusic();
+        }
+      });
       hallBody.addEventListener('click', (e) => {
+        const dtBtn = e.target && e.target.closest && e.target.closest('[data-equip-dt]');
+        if (dtBtn) {
+          const sid = dtBtn.dataset.equipDt;
+          if (typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.setEquippedDogtagStyle === 'function') {
+            AchievementsV9.setEquippedDogtagStyle(sid);
+          } else if (typeof Settings !== 'undefined' && Settings.data) {
+            Settings.data.dogtagStyle = sid;
+            Settings.save();
+          }
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          renderHallTab();
+          return;
+        }
+        const pvKit = e.target && e.target.closest && e.target.closest('[data-preview-kit]');
+        if (pvKit) {
+          const kid = pvKit.dataset.previewKit;
+          if (typeof Sound !== 'undefined' && typeof Sound.playMvpMusic === 'function') {
+            Sound.init();
+            Sound.resume();
+            Sound.playMvpMusic(kid, { preview: true });
+          }
+          return;
+        }
+        const stopKit = e.target && e.target.closest && e.target.closest('[data-stop-kit]');
+        if (stopKit) {
+          if (typeof Sound !== 'undefined' && typeof Sound.skipMvpMusic === 'function') Sound.skipMvpMusic();
+          return;
+        }
+        const eqKitBtn = e.target && e.target.closest && e.target.closest('[data-equip-kit]');
+        if (eqKitBtn) {
+          const kid = eqKitBtn.dataset.equipKit;
+          if (typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.setEquippedMvpMusicKit === 'function') {
+            AchievementsV9.setEquippedMvpMusicKit(kid);
+          } else if (typeof Settings !== 'undefined' && Settings.data) {
+            Settings.data.mvpMusicKit = kid;
+            Settings.save();
+          }
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          renderHallTab();
+          return;
+        }
         const hb = e.target && e.target.closest && e.target.closest('[data-hboard]');
         if (hb) {
           hallBoard = hb.dataset.hboard;
@@ -1191,6 +1979,37 @@ const LobbyUI = (() => {
           renderDeployTab();
           if (Engine.rebuildLobbyShowcase) Engine.rebuildLobbyShowcase();
           if (typeof Sound !== 'undefined') Sound.play('ui_click');
+        }
+      });
+    }
+    if ($('btnShowcaseInspect')) {
+      $('btnShowcaseInspect').addEventListener('click', () => {
+        if (typeof Engine !== 'undefined' && Engine.inspectLobbyShowcase) Engine.inspectLobbyShowcase();
+      });
+    }
+    if ($('showcaseSquadStrip')) {
+      $('showcaseSquadStrip').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-sq-idx]');
+        if (!b || typeof Engine === 'undefined' || !Engine.inspectLobbyShowcase) return;
+        Engine.inspectLobbyShowcase(Number(b.dataset.sqIdx) || 0);
+      });
+    }
+    if ($('friendToastStack')) {
+      $('friendToastStack').addEventListener('click', (e) => {
+        const t = e.target;
+        if (!t || !t.closest) return;
+        const dis = t.closest('[data-ft-dismiss]');
+        if (dis) { dismissFriendToast(dis.dataset.ftDismiss); return; }
+        const jn = t.closest('[data-ft-join]');
+        if (jn && typeof Lobby !== 'undefined') {
+          dismissFriendToast(jn.dataset.ftId);
+          Lobby.openWithRoom(jn.dataset.ftJoin, 'guest');
+          return;
+        }
+        const sp = t.closest('[data-ft-spec]');
+        if (sp && typeof Lobby !== 'undefined') {
+          dismissFriendToast(sp.dataset.ftId);
+          Lobby.openWithRoom(sp.dataset.ftSpec, 'spec');
         }
       });
     }
@@ -1284,6 +2103,16 @@ const LobbyUI = (() => {
     refreshCloudRooms,
     syncFullscreenButtons,
     updateTopBadges,
+    isWeatherLockedFor,
+    getWeatherPresetList,
+    getAllMaps,
+    getMapMeta,
+    pushFriendToast,
+    dismissFriendToast,
+    clearFriendToasts,
+    receiveRoomInvite,
+    getFriendToasts() { return friendToasts.slice(); },
+    renderLobbyDashboardSummary,
 
     onMenuShown() {
       syncFullscreenButtons();

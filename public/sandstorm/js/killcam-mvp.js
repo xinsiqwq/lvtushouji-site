@@ -76,6 +76,9 @@ const KillcamMVP = (() => {
         Models.disposeObject(mvpState.group);
       }
     }
+    if (typeof Sound !== 'undefined' && typeof Sound.skipMvpMusic === 'function') {
+      Sound.skipMvpMusic();
+    }
     mvpState.active = false;
     mvpState.t = 0;
     mvpState.data = null;
@@ -206,19 +209,332 @@ const KillcamMVP = (() => {
     return { pos, yaw: 0 };
   }
 
+  function safeMvpMusicKit(rawId, isPlayer) {
+    const id = String(rawId || 'default_sandstorm');
+    const valid = (typeof Sound !== 'undefined' && Sound.MVP_MUSIC_KIT_MAP && Sound.MVP_MUSIC_KIT_MAP[id])
+      ? id
+      : 'default_sandstorm';
+    if (isPlayer && typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.isCosmeticUnlocked === 'function') {
+      if (!AchievementsV9.isCosmeticUnlocked('music', valid)) return 'default_sandstorm';
+    }
+    return valid;
+  }
+
+  function safeDogtagStyle(rawId, isPlayer) {
+    const id = String(rawId || 'tactical_steel');
+    if (isPlayer && typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.isCosmeticUnlocked === 'function') {
+      if (!AchievementsV9.isCosmeticUnlocked('dogtag', id)) return 'tactical_steel';
+    }
+    return id;
+  }
+
+  // R06 (#14): 与 game.js & sandstorm.ts 严格同源的规范 MVP 排序器
+  // 降序：mvps -> kills -> damage -> -deaths -> userId/actorId/name 稳定字典序
+  function compareCanonicalMvp(a, b) {
+    if (typeof Game !== 'undefined' && typeof Game.compareMvpCandidates === 'function') {
+      return Game.compareMvpCandidates(a, b);
+    }
+    const mvpsA = Math.max(0, Math.round(Number(a && (a.mvps != null ? a.mvps : a.mvp)) || 0));
+    const mvpsB = Math.max(0, Math.round(Number(b && (b.mvps != null ? b.mvps : b.mvp)) || 0));
+    if (mvpsB !== mvpsA) return mvpsB - mvpsA;
+
+    const killsA = Math.max(0, Math.round(Number(a && a.kills) || 0));
+    const killsB = Math.max(0, Math.round(Number(b && b.kills) || 0));
+    if (killsB !== killsA) return killsB - killsA;
+
+    const dmgA = Math.max(0, Math.round(Number(a && (a.damage != null ? a.damage : a.damageDealt)) || 0));
+    const dmgB = Math.max(0, Math.round(Number(b && (b.damage != null ? b.damage : b.damageDealt)) || 0));
+    if (dmgB !== dmgA) return dmgB - dmgA;
+
+    const deathsA = Math.max(0, Math.round(Number(a && a.deaths) || 0));
+    const deathsB = Math.max(0, Math.round(Number(b && b.deaths) || 0));
+    if (deathsA !== deathsB) return deathsA - deathsB;
+
+    const idA = `${String((a && a.userId) || '').trim()}\0${String((a && (a.actorId != null ? a.actorId : a.id)) || '').trim()}\0${String((a && a.name) || '')}`;
+    const idB = `${String((b && b.userId) || '').trim()}\0${String((b && (b.actorId != null ? b.actorId : b.id)) || '').trim()}\0${String((b && b.name) || '')}`;
+    return idA < idB ? -1 : (idA > idB ? 1 : 0);
+  }
+
+  function resolveCanonicalMvp(rows, opts) {
+    if (typeof Game !== 'undefined' && typeof Game.resolveCanonicalMvp === 'function') {
+      return Game.resolveCanonicalMvp(rows, opts);
+    }
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const ranked = rows.slice().sort(compareCanonicalMvp);
+    const top = ranked[0] || null;
+    if (!top) return null;
+    const isDraw = !!(opts && (opts.draw || opts.winnerTeam === 'draw'));
+    const topKills = Math.max(0, Math.round(Number(top.kills) || 0));
+    const topMvps = Math.max(0, Math.round(Number(top.mvps != null ? top.mvps : top.mvp) || 0));
+    const topDmg = Math.max(0, Math.round(Number(top.damage != null ? top.damage : top.damageDealt) || 0));
+    if (isDraw && topKills <= 0 && topMvps <= 0 && topDmg <= 0) {
+      return null;
+    }
+    return top;
+  }
+
+  function matchMvpActor(actors, mvpCard, summary) {
+    if (!mvpCard) return null;
+    const list = Array.isArray(actors) ? actors.filter(Boolean) : [];
+    const targetUid = String(
+      (summary && summary.mvpUserId) || (mvpCard && mvpCard.userId) || '',
+    ).trim();
+    const rawAid = (summary && summary.mvpActorId != null)
+      ? summary.mvpActorId
+      : (mvpCard.actorId != null ? mvpCard.actorId : (mvpCard.id != null ? mvpCard.id : null));
+    const targetAid = rawAid != null && String(rawAid).trim() !== '' ? String(rawAid).trim() : '';
+
+    // 1. 优先按认证 userId 精确匹配（同名玩家不歧义）
+    if (targetUid) {
+      const byUid = list.find((a) => !a.isBot && a.userId && String(a.userId).trim() === targetUid);
+      if (byUid) return byUid;
+    }
+    // 2. 次优按稳定 actorId / id / pid 精确匹配
+    if (targetAid) {
+      const byAid = list.find((a) => {
+        if (a.id != null && String(a.id).trim() === targetAid) return true;
+        if (a.actorId != null && String(a.actorId).trim() === targetAid) return true;
+        if (a.pid != null && (`pid_${a.pid}` === targetAid || String(a.pid) === targetAid)) return true;
+        if (a.id != null && `p_${a.id}` === targetAid) return true;
+        return false;
+      });
+      if (byAid) return byAid;
+    }
+    // 3. 兜底按名称与统计匹配（绝不改用偏离规范的比较器重排！）
+    if (mvpCard.name) {
+      const nameMatches = list.filter((a) => a.name === mvpCard.name);
+      if (nameMatches.length === 1) return nameMatches[0];
+      if (nameMatches.length > 1) {
+        const cardMvps = Number(mvpCard.mvps != null ? mvpCard.mvps : (mvpCard.mvp || 0));
+        const exact = nameMatches.find((a) =>
+          (!mvpCard.team || a.team === mvpCard.team) &&
+          Number(a.kills || 0) === Number(mvpCard.kills || 0) &&
+          Number(a.mvp || 0) === cardMvps &&
+          Number(a.deaths || 0) === Number(mvpCard.deaths || 0),
+        );
+        if (exact) return exact;
+        return nameMatches.slice().sort(compareCanonicalMvp)[0];
+      }
+    }
+    // 4. 若 MVP 玩家已掉线离开 actors 列表，使用 summary.mvp 构造只读展示替身，严禁替换成其他角色
+    return {
+      id: rawAid != null ? rawAid : 0,
+      userId: targetUid || null,
+      name: mvpCard.name || '特勤干员',
+      team: mvpCard.team || 'CT',
+      kills: Number(mvpCard.kills || 0),
+      deaths: Number(mvpCard.deaths || 0),
+      assists: Number(mvpCard.assists || 0),
+      headshots: Number(mvpCard.headshots || 0),
+      damageDealt: Number(mvpCard.damage != null ? mvpCard.damage : (mvpCard.damageDealt || 0)),
+      mvp: Number(mvpCard.mvps != null ? mvpCard.mvps : (mvpCard.mvp || 0)),
+      isBot: !!mvpCard.isBot,
+      disconnected: !!mvpCard.disconnected,
+      isPlayer: !!mvpCard.isPlayer,
+      mvpMusicKit: mvpCard.mvpMusicKit || 'default_sandstorm',
+      dogtagStyle: mvpCard.dogtagStyle || 'tactical_steel',
+    };
+  }
+
+  function buildPostMatchSummary(game) {
+    if (!game) return null;
+    const raw = (typeof game.getMatchSummary === 'function' ? game.getMatchSummary() : null) || game.matchSummary || null;
+    const actors = Array.isArray(game.actors) ? game.actors.filter(Boolean) : [];
+    const md = game.mode || {};
+    const scoreCT = raw && raw.score ? Number(raw.score.CT || 0) : Number((md.score && md.score.CT) || 0);
+    const scoreT = raw && raw.score ? Number(raw.score.T || 0) : Number((md.score && md.score.T) || 0);
+    const draw = raw && raw.draw != null ? !!raw.draw : (scoreCT === scoreT);
+    const winnerTeam = (raw && raw.winnerTeam) || (draw ? 'draw' : (scoreCT > scoreT ? 'CT' : 'T'));
+
+    const mapActorCard = (a) => {
+      if (!a) return null;
+      const k = Number(a.kills || 0), d = Number(a.deaths || 0), ast = Number(a.assists || 0);
+      const dmg = Math.round(Number(a.damageDealt != null ? a.damageDealt : (a.damage || 0)));
+      const hs = Number(a.headshots || 0);
+      const mvpCount = Number(a.mvps != null ? a.mvps : (a.mvp || 0));
+      const idVal = a.id != null ? a.id : (a.pid || a.name || '');
+      return {
+        id: idVal,
+        actorId: a.actorId != null ? a.actorId : idVal,
+        userId: (a.userId && !a.isBot) ? String(a.userId) : null,
+        name: String(a.name || (a.isBot ? '机器人' : '特勤干员')),
+        team: a.team || 'CT',
+        kills: k,
+        deaths: d,
+        assists: ast,
+        damage: dmg,
+        headshots: hs,
+        mvp: mvpCount,
+        mvps: mvpCount,
+        isBot: !!a.isBot,
+        disconnected: !!a.disconnected,
+        isPlayer: !!a.isPlayer,
+        dogtagStyle: safeDogtagStyle(a.dogtagStyle || (a.isPlayer && typeof AchievementsV9 !== 'undefined' && AchievementsV9.getEquippedDogtagStyle ? AchievementsV9.getEquippedDogtagStyle() : 'tactical_steel'), !!a.isPlayer),
+        mvpMusicKit: safeMvpMusicKit(a.mvpMusicKit || (a.isPlayer && typeof AchievementsV9 !== 'undefined' && AchievementsV9.getEquippedMvpMusicKit ? AchievementsV9.getEquippedMvpMusicKit() : 'default_sandstorm'), !!a.isPlayer),
+      };
+    };
+
+    const teams = raw && raw.teams && (Array.isArray(raw.teams.CT) || Array.isArray(raw.teams.T))
+      ? {
+          CT: (raw.teams.CT || []).map(mapActorCard).filter(Boolean),
+          T: (raw.teams.T || []).map(mapActorCard).filter(Boolean),
+        }
+      : {
+          CT: actors.filter((a) => a.team === 'CT').map(mapActorCard).sort(compareCanonicalMvp),
+          T: actors.filter((a) => a.team === 'T').map(mapActorCard).sort(compareCanonicalMvp),
+        };
+
+    const allCards = [...teams.CT, ...teams.T];
+    const pickBest = (existing, field) => {
+      if (existing && existing.name) {
+        const val = existing.value != null ? Number(existing.value) : Number(existing[field] || 0);
+        return Object.assign({}, existing, { value: Number.isFinite(val) ? val : 0 });
+      }
+      if (!allCards.length) return null;
+      const top = allCards.slice().sort((a, b) => (b[field] - a[field]) || (b.kills - a.kills))[0];
+      return top && top[field] > 0 ? { name: top.name, team: top.team, value: top[field], isBot: top.isBot, disconnected: top.disconnected } : null;
+    };
+
+    // V4 #14: 若上游摘要显式携带 mvp 属性（含 mvp: null 零贡献平局），必须严格保留，严禁伪造 "你" 或 actors[0]！
+    const hasExplicitMvp = Boolean(raw && Object.prototype.hasOwnProperty.call(raw, 'mvp'));
+    let mvpCard = null;
+    if (hasExplicitMvp) {
+      if (raw.mvp) {
+        const mvpCount = Number(raw.mvp.mvps != null ? raw.mvp.mvps : (raw.mvp.mvp || 0));
+        mvpCard = Object.assign({}, raw.mvp, {
+          mvp: mvpCount,
+          mvps: mvpCount,
+          mvpMusicKit: safeMvpMusicKit(raw.mvp.mvpMusicKit || raw.mvpMusicKit, !!raw.mvp.isPlayer),
+          dogtagStyle: safeDogtagStyle(raw.mvp.dogtagStyle, !!raw.mvp.isPlayer),
+        });
+      } else {
+        mvpCard = null;
+      }
+    } else {
+      const resolved = resolveCanonicalMvp(allCards, { draw, winnerTeam });
+      if (resolved) {
+        mvpCard = Object.assign({}, resolved, {
+          mvpMusicKit: safeMvpMusicKit(resolved.mvpMusicKit, !!resolved.isPlayer),
+          dogtagStyle: safeDogtagStyle(resolved.dogtagStyle, !!resolved.isPlayer),
+        });
+      }
+    }
+
+    const mvpActorId = mvpCard
+      ? (raw && raw.mvpActorId != null
+          ? String(raw.mvpActorId)
+          : (mvpCard.actorId != null ? String(mvpCard.actorId) : (mvpCard.id != null ? String(mvpCard.id) : null)))
+      : null;
+    const mvpUserId = mvpCard
+      ? ((raw && raw.mvpUserId) ? String(raw.mvpUserId) : (mvpCard.userId ? String(mvpCard.userId) : null))
+      : null;
+    const mvpName = mvpCard ? String(mvpCard.name || '') : null;
+    const mvpMusicKit = mvpCard
+      ? safeMvpMusicKit(
+          (raw && (raw.mvpMusicKit || (raw.mvp && raw.mvp.mvpMusicKit))) || mvpCard.mvpMusicKit || 'default_sandstorm',
+          !!mvpCard.isPlayer,
+        )
+      : null;
+    const perRoundHistory = Array.isArray(raw && raw.perRoundHistory)
+      ? raw.perRoundHistory
+      : (Array.isArray(md.roundHistory) ? md.roundHistory : []);
+
+    const utilityStats = (raw && raw.utilityStats)
+      || (typeof RoundReplay !== 'undefined' && RoundReplay.Utility && typeof RoundReplay.Utility.getAllStats === 'function'
+        ? RoundReplay.Utility.getAllStats()
+        : null);
+
+    const isSpectator = Boolean(game && (game.spectatorOnly || (game.net && game.net.isSpectator)));
+    const isTraining = Boolean(
+      (raw && raw.isTraining) ||
+      (game && typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats(game)),
+    );
+    const usePersonalFromRaw = Boolean(raw && raw._personalComputed && !isSpectator && !isTraining);
+    let xpGain = usePersonalFromRaw ? Number(raw.xpGain || 0) : 0;
+    let levelBefore = usePersonalFromRaw ? (raw.levelBefore || null) : null;
+    let levelAfter = usePersonalFromRaw ? (raw.levelAfter || null) : null;
+    let unlocks = usePersonalFromRaw && Array.isArray(raw.unlocks) ? raw.unlocks : [];
+
+    if (!isSpectator && !isTraining && !usePersonalFromRaw && game && typeof game.computePersonalSummary === 'function') {
+      const pers = game.computePersonalSummary({
+        modeId: String((raw && raw.modeId) || md.id || 'comp'),
+        winnerTeam,
+        draw,
+        teams,
+        mvp: mvpCard,
+        isTraining,
+      });
+      if (pers) {
+        xpGain = Number(pers.xpGain || 0);
+        levelBefore = pers.levelBefore || null;
+        levelAfter = pers.levelAfter || null;
+        unlocks = Array.isArray(pers.unlocks) ? pers.unlocks : [];
+      }
+    }
+
+    return {
+      matchId: String((raw && raw.matchId) || game.matchId || (game.net && game.net.roomCode) || 'local'),
+      matchGen: Number((raw && raw.matchGen) || game.matchGen || 1),
+      modeId: String((raw && raw.modeId) || md.id || 'comp'),
+      mapId: String((raw && raw.mapId) || (game.map && game.map.id) || 'dust'),
+      score: { CT: scoreCT, T: scoreT },
+      winnerTeam,
+      draw,
+      perRoundHistory,
+      teams,
+      topKills: pickBest(raw && raw.topKills, 'kills'),
+      topAssists: pickBest(raw && raw.topAssists, 'assists'),
+      topDamage: pickBest(raw && raw.topDamage, 'damage'),
+      mvp: mvpCard,
+      mvpActorId,
+      mvpUserId,
+      mvpName,
+      mvpMusicKit,
+      xpGain,
+      levelBefore,
+      levelAfter,
+      unlocks,
+      isSpectator,
+      isTraining,
+      _personalComputed: true,
+      utilityStats,
+      partyPreserved: raw && raw.partyPreserved != null ? !!raw.partyPreserved : !!game.net,
+    };
+  }
+
+  // 与 src/shared/sandstorm-ranks.ts:432-450 严格同源的赛后经验公式（联机 0 贡献败局 = 90，单人 = 50）
+  function computeMatchXp(source, won, stats, isMvp) {
+    const s = stats && typeof stats === 'object' ? stats : {};
+    const kills = Math.max(0, Math.min(60, Math.round(Number(s.kills) || 0)));
+    const headshots = Math.max(0, Math.min(kills, Math.round(Number(s.headshots) || 0)));
+    const assists = Math.max(0, Math.min(40, Math.round(Number(s.assists) || 0)));
+    const isOnline = source === 'online';
+    const base = isOnline ? 80 : 40;
+    const outcome = won ? (isOnline ? 70 : 30) : 10;
+    const combat =
+      kills * (isOnline ? 10 : 5) +
+      headshots * (isOnline ? 4 : 2) +
+      assists * (isOnline ? 3 : 1);
+    const mvpBonus = isMvp ? (isOnline ? 50 : 20) : 0;
+    return Math.min(1200, Math.max(10, base + outcome + combat + mvpBonus));
+  }
+
   function startMvpPodium(game) {
     clearMvpStage();
     if (!game || !Array.isArray(game.actors) || !game.actors.length) return null;
     if (game.mode && (game.mode.id === 'range' || game.mode.id === 'parkour')) return null;
 
-    const sorted = game.actors.slice().sort((a, b) =>
-      ((b.kills || 0) - (a.kills || 0)) ||
-      ((b.damageDealt || 0) - (a.damageDealt || 0)) ||
-      ((b.mvp || 0) - (a.mvp || 0)) ||
-      ((a.deaths || 0) - (b.deaths || 0)),
-    );
-    const winner = sorted[0];
-    if (!winner) return null;
+    const summary = buildPostMatchSummary(game);
+    // V4 #14: 若结算摘要明确无 MVP（如全零贡献平局 mvp: null），严格保持无 MVP 舞台且不播放 MVP 音乐或错配军牌
+    if (!summary || !summary.mvp) {
+      resetKillcam();
+      return null;
+    }
+    const winner = matchMvpActor(game.actors, summary.mvp, summary);
+    if (!winner) {
+      resetKillcam();
+      return null;
+    }
 
     // 选择 MVP 展示武器（优先击杀最多或主武器）
     let favWid = (winner.inv && winner.inv.primary && winner.inv.primary.id) ||
@@ -333,6 +649,16 @@ const KillcamMVP = (() => {
 
     const title = computeMvpTitle(game, winner);
     const hsRate = winner.kills > 0 ? Math.round(((winner.headshots || 0) / winner.kills) * 100) : 0;
+    const mvpMusicKit = (summary && summary.mvpMusicKit) || safeMvpMusicKit(
+      winner.mvpMusicKit || (winner.isPlayer && typeof AchievementsV9 !== 'undefined' && AchievementsV9.getEquippedMvpMusicKit ? AchievementsV9.getEquippedMvpMusicKit() : 'default_sandstorm'),
+      !!winner.isPlayer,
+    );
+    const dogtagStyle = (summary && summary.mvp && summary.mvp.dogtagStyle) || safeDogtagStyle(
+      winner.dogtagStyle || (winner.isPlayer && typeof AchievementsV9 !== 'undefined' && AchievementsV9.getEquippedDogtagStyle ? AchievementsV9.getEquippedDogtagStyle() : 'tactical_steel'),
+      !!winner.isPlayer,
+    );
+    const kitMeta = (typeof Sound !== 'undefined' && Sound.getMvpKitMeta) ? Sound.getMvpKitMeta(mvpMusicKit) : { id: mvpMusicKit, name: '沙暴凯旋' };
+    const victoryPose = winner.team === 'T' ? 'champion_raise' : 'tactical_salute';
     mvpState.active = true;
     mvpState.t = 0;
     mvpState.group = group;
@@ -344,6 +670,8 @@ const KillcamMVP = (() => {
     mvpState.baseYaw = spot.yaw;
     mvpState.data = {
       active: true,
+      actorId: summary.mvpActorId != null ? summary.mvpActorId : (winner.id != null ? String(winner.id) : null),
+      userId: summary.mvpUserId || (winner.userId && !winner.isBot ? String(winner.userId) : null),
       name: winner.name || '特勤干员',
       team: winner.team || 'CT',
       title,
@@ -353,17 +681,77 @@ const KillcamMVP = (() => {
       skinId,
       skinName: skinMeta ? skinMeta.name : skinId,
       charmId,
+      dogtagStyle,
       kills: winner.kills || 0,
       deaths: winner.deaths || 0,
       assists: winner.assists || 0,
       headshots: winner.headshots || 0,
       damage: Math.round(winner.damageDealt || 0),
-      mvpCount: winner.mvp || 0,
+      mvpCount: Number(winner.mvps != null ? winner.mvps : (winner.mvp || 0)),
+      isBot: !!winner.isBot,
+      disconnected: !!winner.disconnected,
+      victoryPose,
+      mvpMusicKit,
+      mvpMusicKitName: kitMeta ? kitMeta.name : mvpMusicKit,
+      summary,
     };
+    // C04 赛后 MVP 音乐盒（按 matchId 去重，多人结算只播放一次，尊重个人静音设置）
+    if (typeof Sound !== 'undefined' && typeof Sound.playMvpMusic === 'function') {
+      const mId = (summary && summary.matchId) || game.matchId || (game.net && game.net.roomCode) || 'local';
+      Sound.playMvpMusic(mvpMusicKit, { matchId: mId, preview: false });
+    }
     return mvpState.data;
   }
 
   return {
+    isPlaying() { return kc.active; },
+    clutchDefuse(seconds) { return Number.isFinite(seconds) && seconds >= 0 && seconds < 1; },
+
+    // Event IDs are shared by kills and medals. A reconnect snapshot closes the
+    // prefix; retain holes above it because interpolated remote kills arrive later.
+    acceptCombat(game, ev) {
+      if (ev.isReplay) return false;
+      if (ev.eventId == null) return true; // v7 killfeed
+      if (!Number.isSafeInteger(ev.eventId) || ev.eventId <= (game.combatFloor || 0) ||
+          typeof ev.matchId !== 'string' || !ev.matchId ||
+          (game.matchId && ev.matchId !== game.matchId) ||
+          ev.round !== (game.mode.round || 0)) return false;
+      game.matchId = ev.matchId;
+      const seen = game.combatSeen || (game.combatSeen = new Set());
+      if (seen.has(ev.eventId)) return false;
+      seen.add(ev.eventId);
+      return true;
+    },
+
+    // Submit the authoritative flags first. Neon uses the same key in killfeed,
+    // so its compatibility fallback cannot infer a medal from the current gun.
+    confirmKill(game, data) {
+      if (kc.active || !data.killer || data.killer !== game.player || !HUD.onKillConfirm) return;
+      if (game && (game.spectating || game.spectatorOnly || game.isReplay)) return;
+      const flags = [];
+      if (data.hs) flags.push('headshot');
+      if (data.wallbang) flags.push('wallbang');
+      if (data.smoke || data.throughSmoke) flags.push('throughSmoke');
+      if (data.blind || data.flashed || data.flashedKill) flags.push('flashedKill');
+      if (data.air || data.jumpShot) flags.push('jumpShot');
+      if (data.noscope) flags.push('noscope');
+      if (data.knife || data.isMelee || data.knifeKill) flags.push('knifeKill');
+      if (data.grenade || data.isHE || data.grenadeKill) flags.push('grenadeKill');
+      if (data.lastRound) flags.push('lastRound');
+      HUD.onKillConfirm({
+        matchId: game.matchId || game.net?.roomCode || 'local', round: game.mode.round || 0,
+        eventId: data.eventId, killerId: data.killer.id, victimId: data.victim.id,
+        victimName: data.victim.name, wid: data.wid || data.weapon, flags,
+      });
+    },
+
+    confirmDefuse(ev) {
+      if (kc.active || ev.isReplay || !this.clutchDefuse(ev.remaining)) return;
+      const desc = '距引爆剩余 ' + ev.remaining.toFixed(3) + ' 秒';
+      if (HUD.onAchievement) HUD.onAchievement({ ...ev, type: 'clutch_defuse', desc });
+      else emitMedal('clutch_defuse', '极限拆除', desc, '#22d3ee', 2);
+    },
+
     reset(game) {
       buffers.clear();
       sampleAcc = 0;
@@ -497,6 +885,8 @@ const KillcamMVP = (() => {
 
     emitMedal,
     startMvpPodium,
+    buildPostMatchSummary,
+    computeMatchXp,
 
     update(game, dt) {
       // 更新勋章横幅计时
@@ -529,12 +919,22 @@ const KillcamMVP = (() => {
         }
       }
 
-      // 更新 3D MVP 舞台动画
+      // 更新 3D MVP 舞台动画（含 R06 MVP 专属胜利动作/举枪敬礼姿态）
       if (mvpState.active) {
         mvpState.t += dt;
         if (mvpState.human) {
-          mvpState.human.update(dt, { speed: 0, crouch: false, pitch: 0.04, reloading: false, flinch: 0 });
-          mvpState.human.root.rotation.y = Math.sin(mvpState.t * 0.55) * 0.22;
+          const posePhase = Math.min(1, mvpState.t / 1.15);
+          const ease = 1 - Math.pow(1 - posePhase, 3);
+          const salutePitch = 0.08 + ease * 0.16 + Math.sin(mvpState.t * 1.4) * 0.03;
+          mvpState.human.update(dt, { speed: 0, crouch: false, pitch: salutePitch, reloading: false, flinch: 0 });
+          mvpState.human.root.rotation.y = Math.sin(mvpState.t * 0.55) * 0.28 + ease * 0.14;
+          mvpState.human.root.position.y = 0.12 + Math.sin(mvpState.t * 2.2) * 0.015;
+          if (mvpState.human.weapon && mvpState.human.weapon.group) {
+            mvpState.human.weapon.group.rotation.x = -ease * 0.24 + Math.sin(mvpState.t * 1.8) * 0.04;
+          }
+        }
+        if (mvpState.spot) {
+          mvpState.spot.intensity = 6.2 + Math.sin(mvpState.t * 2.4) * 0.9;
         }
         if (mvpState.particles) {
           mvpState.particles.rotation.y += dt * 0.45;

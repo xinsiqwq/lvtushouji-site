@@ -1,0 +1,256 @@
+{
+  "finding": "#17",
+  "tickRateHz": 128,
+  "seed": 19542,
+  "heist": {
+    "phases": [
+      {
+        "phase": "a_normal_pre_carry",
+        "hostSpeedMul": 1,
+        "clientSpeedMul": 1,
+        "hostDisplacementM": 5.648,
+        "clientDisplacementM": 5.6492,
+        "displacementDiffM": 0.0012,
+        "correctionCount": 1,
+        "maxCorrectionM": 0.0342,
+        "maxInPhaseDriftM": 0.5329,
+        "recoveryToUnder01mMs": 0,
+        "finalDriftM": 0.0012
+      },
+      {
+        "phase": "b_carrying_gold",
+        "hostSpeedMul": 0.82,
+        "clientSpeedMul": 0.82,
+        "hostDisplacementM": 5.83,
+        "clientDisplacementM": 5.8302,
+        "displacementDiffM": 0.0002,
+        "correctionCount": 0,
+        "maxCorrectionM": 0,
+        "maxInPhaseDriftM": 0.0712,
+        "recoveryToUnder01mMs": 0,
+        "finalDriftM": 0.0004,
+        "carryingAfter": true
+      },
+      {
+        "phase": "c_gold_dropped_restored",
+        "hostSpeedMul": 1,
+        "clientSpeedMul": 1,
+        "hostDisplacementM": 5.614,
+        "clientDisplacementM": 5.615,
+        "displacementDiffM": 0.001,
+        "correctionCount": 0,
+        "maxCorrectionM": 0,
+        "maxInPhaseDriftM": 0.0859,
+        "recoveryToUnder01mMs": 0,
+        "finalDriftM": 0.0013,
+        "carryingAfter": false
+      },
+      {
+        "phase": "d_pickup_and_extract",
+        "hostSpeedMul": 1,
+        "clientSpeedMul": 1,
+        "hostDisplacementM": 11.061,
+        "clientDisplacementM": 11.1566,
+        "displacementDiffM": 0.0956,
+        "correctionCount": 0,
+        "maxCorrectionM": 0,
+        "maxInPhaseDriftM": 0.0874,
+        "recoveryToUnder01mMs": 0,
+        "finalDriftM": 0.0002,
+        "scoreBefore": 0,
+        "scoreAfter": 6000,
+        "extractedCash": 6000,
+        "carryingAfterExtract": false
+      },
+      {
+        "phase": "e_loss15_jitter80_carrying",
+        "hostSpeedMul": 0.82,
+        "clientSpeedMul": 0.82,
+        "hostDisplacementM": 9.71,
+        "clientDisplacementM": 9.6182,
+        "displacementDiffM": 0.0918,
+        "correctionCount": 0,
+        "maxCorrectionM": 0,
+        "maxInPhaseDriftM": 0.4551,
+        "recoveryToUnder01mMs": 31.25,
+        "finalDriftM": 0.0003,
+        "carryingDuringBurst": true
+      },
+      {
+        "phase": "f_disconnect_reconnect_mid_carry",
+        "hostSpeedMul": 0.82,
+        "clientSpeedMul": 0.82,
+        "hostDisplacementM": 2.551,
+        "clientDisplacementM": 2.5515,
+        "displacementDiffM": 0.0005,
+        "correctionCount": 3,
+        "maxCorrectionM": 0.9093,
+        "maxInPhaseDriftM": 2.5981,
+        "recoveryToUnder01mMs": 46.88,
+        "finalDriftM": 0.0003,
+        "carryingBeforeDisconnect": true,
+        "bagDroppedSafelyOnDisconnect": true,
+        "driftAtReconnectM": 2.5323,
+        "bagReacquiredAfterReconnect": true
+      }
+    ],
+    "pipeStats": {
+      "sent": 1559,
+      "delivered": 1458,
+      "dropped": 99,
+      "blackoutDropped": 76,
+      "reordered": 32,
+      "retransmits": 6
+    }
+  },
+  "prophunt": {
+    "hunter": {
+      "role": "hunter",
+      "expectedFinalMul": 1.2,
+      "phases": [
+        {
+          "phase": "a_normal_pre_final",
+          "hostSpeedMul": 1,
+          "clientSpeedMul": 1,
+          "hostDisplacementM": 5.583,
+          "clientDisplacementM": 5.5946,
+          "displacementDiffM": 0.0116,
+          "correctionCount": 0,
+          "maxCorrectionM": 0,
+          "maxInPhaseDriftM": 0.0857,
+          "recoveryToUnder01mMs": 0,
+          "finalDriftM": 0.0116,
+          "modeTimeLeftSec": 30.53,
+          "finalPhaseActive": false
+        },
+        {
+          "phase": "b_final_phase_speedup",
+          "hostSpeedMul": 1.2,
+          "clientSpeedMul": 1.2,
+          "hostDisplacementM": 12.893,
+          "clientDisplacementM": 12.8879,
+          "displacementDiffM": 0.0051,
+          "correctionCount": 0,
+          "maxCorrectionM": 0,
+          "maxInPhaseDriftM": 0.1029,
+          "recoveryToUnder01mMs": 7.81,
+          "finalDriftM": 0.0065,
+          "modeTimeLeftSec": 28.16,
+          "finalPhaseActive": true,
+          "expectedFinalMul": 1.2
+        },
+        {
+          "phase": "c_loss15_jitter80_final",
+          "hostSpeedMul": 1.2,
+          "clientSpeedMul": 1.2,
+          "hostDisplacementM": 13.012,
+          "clientDisplacementM": 13.0121,
+          "displacementDiffM": 0.0001,
+          "correctionCount": 2,
+          "maxCorrectionM": 0.0256,
+          "maxInPhaseDriftM": 0.7166,
+          "recoveryToUnder01mMs": 7.81,
+          "finalDriftM": 0.0002,
+          "modeTimeLeftSec": 25.03
+        },
+        {
+          "phase": "d_disconnect_reconnect_final",
+          "hostSpeedMul": 1.2,
+          "clientSpeedMul": 1.2,
+          "hostDisplacementM": 4.045,
+          "clientDisplacementM": 4.0449,
+          "displacementDiffM": 0.0001,
+          "correctionCount": 4,
+          "maxCorrectionM": 3.421,
+          "maxInPhaseDriftM": 3.4644,
+          "recoveryToUnder01mMs": 117.19,
+          "finalDriftM": 0.0002,
+          "driftAtReconnectM": 3.2359,
+          "modeTimeLeftSec": 23.13
+        }
+      ],
+      "pipeStats": {
+        "sent": 1117,
+        "delivered": 1002,
+        "dropped": 113,
+        "blackoutDropped": 76,
+        "reordered": 23,
+        "retransmits": 6
+      }
+    },
+    "hider": {
+      "role": "hider",
+      "expectedFinalMul": 1.15,
+      "phases": [
+        {
+          "phase": "a_normal_pre_final",
+          "hostSpeedMul": 1,
+          "clientSpeedMul": 1,
+          "hostDisplacementM": 5.583,
+          "clientDisplacementM": 5.5946,
+          "displacementDiffM": 0.0116,
+          "correctionCount": 0,
+          "maxCorrectionM": 0,
+          "maxInPhaseDriftM": 0.0857,
+          "recoveryToUnder01mMs": 0,
+          "finalDriftM": 0.0116,
+          "modeTimeLeftSec": 30.53,
+          "finalPhaseActive": false
+        },
+        {
+          "phase": "b_final_phase_speedup",
+          "hostSpeedMul": 1.15,
+          "clientSpeedMul": 1.15,
+          "hostDisplacementM": 12.488,
+          "clientDisplacementM": 12.4816,
+          "displacementDiffM": 0.0064,
+          "correctionCount": 0,
+          "maxCorrectionM": 0,
+          "maxInPhaseDriftM": 0.0986,
+          "recoveryToUnder01mMs": 0,
+          "finalDriftM": 0.0052,
+          "modeTimeLeftSec": 28.16,
+          "finalPhaseActive": true,
+          "expectedFinalMul": 1.15
+        },
+        {
+          "phase": "c_loss15_jitter80_final",
+          "hostSpeedMul": 1.15,
+          "clientSpeedMul": 1.15,
+          "hostDisplacementM": 11.914,
+          "clientDisplacementM": 11.9139,
+          "displacementDiffM": 0.0001,
+          "correctionCount": 2,
+          "maxCorrectionM": 0.3092,
+          "maxInPhaseDriftM": 0.7364,
+          "recoveryToUnder01mMs": 0,
+          "finalDriftM": 0.0002,
+          "modeTimeLeftSec": 25.03
+        },
+        {
+          "phase": "d_disconnect_reconnect_final",
+          "hostSpeedMul": 1.15,
+          "clientSpeedMul": 1.15,
+          "hostDisplacementM": 3.885,
+          "clientDisplacementM": 3.8848,
+          "displacementDiffM": 0.0002,
+          "correctionCount": 4,
+          "maxCorrectionM": 3.2992,
+          "maxInPhaseDriftM": 3.3406,
+          "recoveryToUnder01mMs": 117.19,
+          "finalDriftM": 0.0003,
+          "driftAtReconnectM": 3.1221,
+          "modeTimeLeftSec": 23.13
+        }
+      ],
+      "pipeStats": {
+        "sent": 1115,
+        "delivered": 1005,
+        "dropped": 108,
+        "blackoutDropped": 76,
+        "reordered": 24,
+        "retransmits": 7
+      }
+    }
+  }
+}

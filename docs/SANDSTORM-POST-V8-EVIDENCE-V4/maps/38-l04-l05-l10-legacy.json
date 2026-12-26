@@ -1,0 +1,1435 @@
+{
+  "generatedAt": "2026-12-24T12:26:24.674Z",
+  "suite": "tests/unit/sandstorm-postv8-v4-maps-weps.test.ts",
+  "scope": "#38 L04 active combat lockdown, L05 service corridor + Web Audio HRTF directional localization, L10 real NetHost+NetClient networked walk/jump/reconnect, legacy dust/biolab root-cause diagnosis",
+  "l04_activeCombatLockdown": {
+    "mapId": "abandoned_mall",
+    "simulationType": "real_active_combat_multi_attacker_vs_2f_defender",
+    "lanePathCounts": [
+      {
+        "route": "route_west_outer_flank",
+        "waypoints": 24
+      },
+      {
+        "route": "route_west_B_foodcourt",
+        "waypoints": 5
+      },
+      {
+        "route": "route_mid_C_fountain",
+        "waypoints": 31
+      },
+      {
+        "route": "route_east_A_techshop",
+        "waypoints": 15
+      },
+      {
+        "route": "route_east_outer_flank",
+        "waypoints": 23
+      }
+    ],
+    "vantagesTested": 4,
+    "anyVantageSealedAll": false,
+    "minBreachedAcrossVantages": 2,
+    "totalShotsAcrossVantages": 31,
+    "totalHitsAcrossVantages": 27,
+    "antiLockdownProven": true,
+    "trials": [
+      {
+        "vantageId": "2F_north_balcony",
+        "vantagePos": [
+          0,
+          3.8,
+          -19
+        ],
+        "shotsFired": 7,
+        "hitsLanded": 5,
+        "killsScored": 1,
+        "defenderVisionTicks": 39,
+        "totalAttackers": 5,
+        "breachedCount": 3,
+        "stoppedCount": 1,
+        "sealedAllRoutes": false,
+        "breachedRoutes": [
+          {
+            "route": "route_west_outer_flank",
+            "site": "B_outer",
+            "reachedAtSec": 5.64,
+            "hpLeft": 100,
+            "exposedTicks": 0
+          },
+          {
+            "route": "route_west_B_foodcourt",
+            "site": "B",
+            "reachedAtSec": 5.94,
+            "hpLeft": 100,
+            "exposedTicks": 10
+          },
+          {
+            "route": "route_east_outer_flank",
+            "site": "A_outer",
+            "reachedAtSec": 5.59,
+            "hpLeft": 100,
+            "exposedTicks": 0
+          }
+        ],
+        "stoppedRoutes": [
+          {
+            "route": "route_mid_C_fountain",
+            "site": "C",
+            "killedAtSec": 2.41,
+            "exposedTicks": 29
+          }
+        ]
+      },
+      {
+        "vantageId": "2F_south_balcony",
+        "vantagePos": [
+          0,
+          3.8,
+          18
+        ],
+        "shotsFired": 8,
+        "hitsLanded": 6,
+        "killsScored": 1,
+        "defenderVisionTicks": 48,
+        "totalAttackers": 5,
+        "breachedCount": 3,
+        "stoppedCount": 1,
+        "sealedAllRoutes": false,
+        "breachedRoutes": [
+          {
+            "route": "route_west_outer_flank",
+            "site": "B_outer",
+            "reachedAtSec": 5.59,
+            "hpLeft": 100,
+            "exposedTicks": 0
+          },
+          {
+            "route": "route_mid_C_fountain",
+            "site": "C",
+            "reachedAtSec": 5.36,
+            "hpLeft": 73,
+            "exposedTicks": 19
+          },
+          {
+            "route": "route_east_outer_flank",
+            "site": "A_outer",
+            "reachedAtSec": 5.59,
+            "hpLeft": 100,
+            "exposedTicks": 0
+          }
+        ],
+        "stoppedRoutes": [
+          {
+            "route": "route_west_B_foodcourt",
+            "site": "B",
+            "killedAtSec": 0.44,
+            "exposedTicks": 29
+          }
+        ]
+      },
+      {
+        "vantageId": "2F_west_balcony",
+        "vantagePos": [
+          -24,
+          3.8,
+          0
+        ],
+        "shotsFired": 8,
+        "hitsLanded": 8,
+        "killsScored": 2,
+        "defenderVisionTicks": 44,
+        "totalAttackers": 5,
+        "breachedCount": 2,
+        "stoppedCount": 2,
+        "sealedAllRoutes": false,
+        "breachedRoutes": [
+          {
+            "route": "route_west_outer_flank",
+            "site": "B_outer",
+            "reachedAtSec": 5.59,
+            "hpLeft": 100,
+            "exposedTicks": 0
+          },
+          {
+            "route": "route_west_B_foodcourt",
+            "site": "B",
+            "reachedAtSec": 5.94,
+            "hpLeft": 100,
+            "exposedTicks": 0
+          }
+        ],
+        "stoppedRoutes": [
+          {
+            "route": "route_mid_C_fountain",
+            "site": "C",
+            "killedAtSec": 2.78,
+            "exposedTicks": 22
+          },
+          {
+            "route": "route_east_outer_flank",
+            "site": "A_outer",
+            "killedAtSec": 0.52,
+            "exposedTicks": 22
+          }
+        ]
+      },
+      {
+        "vantageId": "2F_east_balcony",
+        "vantagePos": [
+          24,
+          3.8,
+          0
+        ],
+        "shotsFired": 8,
+        "hitsLanded": 8,
+        "killsScored": 2,
+        "defenderVisionTicks": 44,
+        "totalAttackers": 5,
+        "breachedCount": 2,
+        "stoppedCount": 2,
+        "sealedAllRoutes": false,
+        "breachedRoutes": [
+          {
+            "route": "route_mid_C_fountain",
+            "site": "C",
+            "reachedAtSec": 5.27,
+            "hpLeft": 100,
+            "exposedTicks": 0
+          },
+          {
+            "route": "route_east_outer_flank",
+            "site": "A_outer",
+            "reachedAtSec": 5.64,
+            "hpLeft": 100,
+            "exposedTicks": 0
+          }
+        ],
+        "stoppedRoutes": [
+          {
+            "route": "route_west_outer_flank",
+            "site": "B_outer",
+            "killedAtSec": 0.33,
+            "exposedTicks": 22
+          },
+          {
+            "route": "route_west_B_foodcourt",
+            "site": "B",
+            "killedAtSec": 0.97,
+            "exposedTicks": 22
+          }
+        ]
+      }
+    ]
+  },
+  "l05_corridorAndAudioLocalization": {
+    "mapId": "subway_station",
+    "evidenceTier": "automated_webaudio_panner_gain_metrics",
+    "humanLiveEarListeningCompleted": false,
+    "liveHardwareScopeNote": "Automated Web Audio API AudioListener + HRTF PannerNode + BiquadFilter + GainNode verification; physical headphone/speaker live-ear localization remains tracked in E05 (#41) open hardware checklist.",
+    "traversals": {
+      "svcWest": {
+        "label": "service_corridor_west",
+        "arrived": true,
+        "sec": 4.86,
+        "distM": 38.28,
+        "doorsToggled": 0
+      },
+      "svcEast": {
+        "label": "service_corridor_east",
+        "arrived": true,
+        "sec": 4.86,
+        "distM": 38.28,
+        "doorsToggled": 0
+      },
+      "trainInterior": {
+        "label": "train_car_west_interior",
+        "arrived": true,
+        "sec": 3.14,
+        "distM": 24.31,
+        "doorsToggled": 0
+      }
+    },
+    "directionalLocalization": {
+      "left": {
+        "label": "LEFT_west_platform",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          0,
+          0.42,
+          0
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          -1
+        ],
+        "pannerPos": [
+          -18,
+          0.42,
+          0
+        ],
+        "distM": 18,
+        "clearLos": false,
+        "rightDot": -1,
+        "frontDot": 0,
+        "azimuthDeg": -90,
+        "stereoPan": -1,
+        "leftEarGain": 0.1,
+        "rightEarGain": 0,
+        "inputGain": 0.6,
+        "effectiveGain": 0.1,
+        "lowpassHz": 1100,
+        "propagationDelaySec": 0.0525
+      },
+      "right": {
+        "label": "RIGHT_east_platform",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          0,
+          0.42,
+          0
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          -1
+        ],
+        "pannerPos": [
+          18,
+          0.42,
+          0
+        ],
+        "distM": 18,
+        "clearLos": false,
+        "rightDot": 1,
+        "frontDot": 0,
+        "azimuthDeg": 90,
+        "stereoPan": 1,
+        "leftEarGain": 0,
+        "rightEarGain": 0.1,
+        "inputGain": 0.6,
+        "effectiveGain": 0.1,
+        "lowpassHz": 1100,
+        "propagationDelaySec": 0.0525
+      },
+      "turned180Flip": {
+        "label": "TURNED_180_same_west_src_now_RIGHT",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          0,
+          0.42,
+          0
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          1
+        ],
+        "pannerPos": [
+          -18,
+          0.42,
+          0
+        ],
+        "distM": 18,
+        "clearLos": false,
+        "rightDot": 1,
+        "frontDot": 0,
+        "azimuthDeg": 90,
+        "stereoPan": 1,
+        "leftEarGain": 0,
+        "rightEarGain": 0.1,
+        "inputGain": 0.6,
+        "effectiveGain": 0.1,
+        "lowpassHz": 1100,
+        "propagationDelaySec": 0.0525
+      },
+      "front": {
+        "label": "FRONT_north_tunnel",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          0,
+          0.42,
+          0
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          -1
+        ],
+        "pannerPos": [
+          0,
+          0.42,
+          -16
+        ],
+        "distM": 16,
+        "clearLos": true,
+        "rightDot": 0,
+        "frontDot": 1,
+        "azimuthDeg": 0,
+        "stereoPan": 0,
+        "leftEarGain": 0.1326,
+        "rightEarGain": 0.1326,
+        "inputGain": 1,
+        "effectiveGain": 0.1875,
+        "lowpassHz": 13127.1,
+        "propagationDelaySec": 0.0466
+      },
+      "back": {
+        "label": "BACK_south_tunnel",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          0,
+          0.42,
+          0
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          -1
+        ],
+        "pannerPos": [
+          0,
+          0.42,
+          16
+        ],
+        "distM": 16,
+        "clearLos": true,
+        "rightDot": 0,
+        "frontDot": -1,
+        "azimuthDeg": 180,
+        "stereoPan": 0,
+        "leftEarGain": 0.1326,
+        "rightEarGain": 0.1326,
+        "inputGain": 1,
+        "effectiveGain": 0.1875,
+        "lowpassHz": 13127.1,
+        "propagationDelaySec": 0.0466
+      },
+      "frontLeft": {
+        "label": "FRONT_LEFT_quadrant",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          0,
+          0.42,
+          0
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          -1
+        ],
+        "pannerPos": [
+          -10,
+          0.42,
+          -10
+        ],
+        "distM": 14.142,
+        "clearLos": false,
+        "rightDot": -0.7071,
+        "frontDot": 0.7071,
+        "azimuthDeg": -45,
+        "stereoPan": -0.7071,
+        "leftEarGain": 0.1239,
+        "rightEarGain": 0.029,
+        "inputGain": 0.6,
+        "effectiveGain": 0.1273,
+        "lowpassHz": 1100,
+        "propagationDelaySec": 0.0412
+      },
+      "backRight": {
+        "label": "BACK_RIGHT_quadrant",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          0,
+          0.42,
+          0
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          -1
+        ],
+        "pannerPos": [
+          10,
+          0.42,
+          10
+        ],
+        "distM": 14.142,
+        "clearLos": false,
+        "rightDot": 0.7071,
+        "frontDot": -0.7071,
+        "azimuthDeg": 135,
+        "stereoPan": 0.7071,
+        "leftEarGain": 0.029,
+        "rightEarGain": 0.1239,
+        "inputGain": 0.6,
+        "effectiveGain": 0.1273,
+        "lowpassHz": 1100,
+        "propagationDelaySec": 0.0412
+      }
+    },
+    "occlusionComparison": {
+      "openTrack": {
+        "label": "OPEN_track_20m",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          0,
+          0.42,
+          -10
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          1
+        ],
+        "pannerPos": [
+          0,
+          0.42,
+          10
+        ],
+        "distM": 20,
+        "clearLos": true,
+        "rightDot": 0,
+        "frontDot": 1,
+        "azimuthDeg": 0,
+        "stereoPan": 0,
+        "leftEarGain": 0.1061,
+        "rightEarGain": 0.1061,
+        "inputGain": 1,
+        "effectiveGain": 0.15,
+        "lowpassHz": 11815.6,
+        "propagationDelaySec": 0.0583
+      },
+      "serviceWallOccluded": {
+        "label": "OCCLUDED_service_wall_10m",
+        "soundName": "shot_ak",
+        "pannerCreated": true,
+        "panningModel": "HRTF",
+        "distanceModel": "inverse",
+        "refDistance": 3,
+        "listenerPos": [
+          -28.5,
+          1.5,
+          0
+        ],
+        "listenerFwd": [
+          0,
+          0,
+          -1
+        ],
+        "pannerPos": [
+          -38.5,
+          1.5,
+          0
+        ],
+        "distM": 10,
+        "clearLos": false,
+        "rightDot": -1,
+        "frontDot": 0,
+        "azimuthDeg": -90,
+        "stereoPan": -1,
+        "leftEarGain": 0.18,
+        "rightEarGain": 0,
+        "inputGain": 0.6,
+        "effectiveGain": 0.18,
+        "lowpassHz": 1100,
+        "propagationDelaySec": 0.0292
+      },
+      "wallDropsLowpassHz": true,
+      "wallAttenuatesInputGain": true
+    }
+  },
+  "l10_networkedGravityReconcile": {
+    "mapId": "lost_station",
+    "transport": "real_NetHost_NetClient_SimTransportPipe",
+    "seed": 19542,
+    "networkProfile": {
+      "upMs": 35,
+      "downMs": 35,
+      "jitterMs": 8,
+      "loss": 0.08,
+      "reorder": 0.04
+    },
+    "zeroTeleportConfirmed": true,
+    "stPacketsReceived": 351,
+    "pipeStats": {
+      "sent": 1214,
+      "delivered": 1077,
+      "dropped": 132,
+      "blackoutDropped": 68,
+      "reordered": 44,
+      "retransmits": 12
+    },
+    "startSnapshot": {
+      "host": {
+        "x": 20,
+        "y": 0.001,
+        "mul": 1,
+        "inLow": false,
+        "zoneId": null,
+        "actorFieldMul": 1
+      },
+      "client": {
+        "x": 20,
+        "y": 0.0008,
+        "mul": 1,
+        "inLow": false,
+        "zoneId": null,
+        "actorFieldMul": 1
+      }
+    },
+    "phase1Enter": {
+      "hostEnterTick": 104,
+      "cliEnterTick": 99,
+      "host": {
+        "x": 6.831,
+        "y": 0.001,
+        "mul": 0.42,
+        "inLow": true,
+        "zoneId": "lost_grav_atrium",
+        "actorFieldMul": 1
+      },
+      "client": {
+        "x": 6.8314,
+        "y": 0.0008,
+        "mul": 0.42,
+        "inLow": true,
+        "zoneId": "lost_grav_atrium",
+        "actorFieldMul": 0.42
+      },
+      "correctionCount": 0,
+      "maxCorrectionM": 0,
+      "maxInPhaseDriftM": 0.5716,
+      "finalDriftM": 0.0004,
+      "recoveryMs": 210.94
+    },
+    "phase2Jump": {
+      "hostJumpApexM": 3.4482,
+      "cliJumpApexM": 3.4479,
+      "apexDiffM": 0.0003,
+      "hostInLowGravity": true,
+      "cliInLowGravity": true,
+      "correctionCount": 0,
+      "maxCorrectionM": 0,
+      "finalDriftM": 0.0004
+    },
+    "phase3Reconnect": {
+      "driftAtReconnectM": 3.2837,
+      "correctionCount": 7,
+      "maxCorrectionM": 3.614,
+      "recoveryToUnder01mMs": 445.31,
+      "finalDriftM": 0.0003,
+      "hostGravityMul": 0.42,
+      "cliGravityMul": 0.42,
+      "hostInLowGravity": true,
+      "cliInLowGravity": true
+    },
+    "phase4Exit": {
+      "hostExitTick": 225,
+      "cliExitTick": 219,
+      "host": {
+        "x": 21.673,
+        "y": 0.001,
+        "mul": 1,
+        "inLow": false,
+        "zoneId": null,
+        "actorFieldMul": 1
+      },
+      "client": {
+        "x": 21.6734,
+        "y": 0.0008,
+        "mul": 1,
+        "inLow": false,
+        "zoneId": null,
+        "actorFieldMul": 1
+      },
+      "correctionCount": 0,
+      "maxCorrectionM": 0,
+      "finalDriftM": 0.0004,
+      "recoveryMs": 234.38
+    }
+  },
+  "legacyTimeoutsRootCause": {
+    "dust": {
+      "mapId": "dust",
+      "strictAuditPolicy": {
+        "arrivalRadiusM": 1.8,
+        "arrivalDyM": 2.2,
+        "maxSec": 28,
+        "modified": false
+      },
+      "arrivedCount": 5,
+      "timedOutCount": 3,
+      "totalRoutes": 8,
+      "strictRoutes": [
+        {
+          "label": "CT->mid",
+          "arrived": false,
+          "timedOut": true,
+          "travelTimeSec": null,
+          "travelDistM": 22.99,
+          "finalDistM": 22.48,
+          "endPos": [
+            -0.75,
+            0,
+            -22.47
+          ],
+          "forensics": {
+            "stuckAtWpIndex": 10,
+            "totalWaypoints": 12,
+            "lastWpAdvanceSec": 2.98,
+            "stuckTargetWp": [
+              -0.75,
+              0,
+              -21.25
+            ],
+            "minY": 0,
+            "maxY": 0,
+            "nearBreakables": [
+              {
+                "id": "dust_wood_mid_left",
+                "kind": "wood",
+                "hp": 80,
+                "broken": false,
+                "min": [
+                  -1.96,
+                  0.02,
+                  -22.06
+                ],
+                "max": [
+                  -0.28,
+                  2.48,
+                  -21.94
+                ]
+              },
+              {
+                "id": "dust_lamp_mid",
+                "kind": "glass",
+                "hp": 15,
+                "broken": false,
+                "min": [
+                  -0.22,
+                  2.44,
+                  -21.72
+                ],
+                "max": [
+                  0.22,
+                  2.7800000000000002,
+                  -21.28
+                ]
+              }
+            ],
+            "nearLadders": [],
+            "nearJumpPads": [],
+            "pathBreakableNodes": [
+              "dust_wood_mid_left"
+            ],
+            "trailTailLast5s": [
+              [
+                -0.75,
+                0,
+                -22.47
+              ],
+              [
+                -0.75,
+                0,
+                -22.47
+              ],
+              [
+                -0.75,
+                0,
+                -22.47
+              ],
+              [
+                -0.75,
+                0,
+                -22.47
+              ],
+              [
+                -0.75,
+                0,
+                -22.47
+              ]
+            ],
+            "waypointsAroundStuck": [
+              {
+                "i": 8,
+                "x": -0.75,
+                "y": 0,
+                "z": -22.25,
+                "link": null,
+                "breakableId": "dust_wood_mid_left"
+              },
+              {
+                "i": 9,
+                "x": -0.75,
+                "y": 0,
+                "z": -21.75,
+                "link": null,
+                "breakableId": "dust_wood_mid_left"
+              },
+              {
+                "i": 10,
+                "x": -0.75,
+                "y": 0,
+                "z": -21.25,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 11,
+                "x": 0,
+                "y": 0,
+                "z": 0,
+                "link": null,
+                "breakableId": null
+              }
+            ]
+          }
+        },
+        {
+          "label": "T->mid",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 4.91,
+          "travelDistM": 37.47,
+          "finalDistM": 1.77,
+          "endPos": [
+            0.15,
+            0,
+            1.77
+          ],
+          "forensics": null
+        },
+        {
+          "label": "CT->A",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 8,
+          "travelDistM": 59.82,
+          "finalDistM": 1.69,
+          "endPos": [
+            34.08,
+            1.1,
+            -33.7
+          ],
+          "forensics": null
+        },
+        {
+          "label": "T->A",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 12.92,
+          "travelDistM": 98.37,
+          "finalDistM": 1.7,
+          "endPos": [
+            34.2,
+            1.1,
+            -33.8
+          ],
+          "forensics": null
+        },
+        {
+          "label": "CT->B",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 2.91,
+          "travelDistM": 22.29,
+          "finalDistM": 1.72,
+          "endPos": [
+            -28.32,
+            0,
+            -32.39
+          ],
+          "forensics": null
+        },
+        {
+          "label": "T->B",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 10.31,
+          "travelDistM": 79.32,
+          "finalDistM": 1.68,
+          "endPos": [
+            -29.99,
+            0,
+            -30.32
+          ],
+          "forensics": null
+        },
+        {
+          "label": "CT->T_spawn",
+          "arrived": false,
+          "timedOut": true,
+          "travelTimeSec": null,
+          "travelDistM": 23.2,
+          "finalDistM": 56.7,
+          "endPos": [
+            -1.25,
+            0,
+            -22.47
+          ],
+          "forensics": {
+            "stuckAtWpIndex": 17,
+            "totalWaypoints": 53,
+            "lastWpAdvanceSec": 3.02,
+            "stuckTargetWp": [
+              -1.25,
+              0,
+              -21.25
+            ],
+            "minY": 0,
+            "maxY": 0,
+            "nearBreakables": [
+              {
+                "id": "dust_wood_mid_left",
+                "kind": "wood",
+                "hp": 80,
+                "broken": false,
+                "min": [
+                  -1.96,
+                  0.02,
+                  -22.06
+                ],
+                "max": [
+                  -0.28,
+                  2.48,
+                  -21.94
+                ]
+              },
+              {
+                "id": "dust_lamp_mid",
+                "kind": "glass",
+                "hp": 15,
+                "broken": false,
+                "min": [
+                  -0.22,
+                  2.44,
+                  -21.72
+                ],
+                "max": [
+                  0.22,
+                  2.7800000000000002,
+                  -21.28
+                ]
+              }
+            ],
+            "nearLadders": [],
+            "nearJumpPads": [],
+            "pathBreakableNodes": [
+              "dust_wood_mid_left"
+            ],
+            "trailTailLast5s": [
+              [
+                -1.25,
+                0,
+                -22.47
+              ],
+              [
+                -1.25,
+                0,
+                -22.47
+              ],
+              [
+                -1.25,
+                0,
+                -22.47
+              ],
+              [
+                -1.25,
+                0,
+                -22.47
+              ],
+              [
+                -1.25,
+                0,
+                -22.47
+              ]
+            ],
+            "waypointsAroundStuck": [
+              {
+                "i": 15,
+                "x": -1.25,
+                "y": 0,
+                "z": -22.25,
+                "link": null,
+                "breakableId": "dust_wood_mid_left"
+              },
+              {
+                "i": 16,
+                "x": -1.25,
+                "y": 0,
+                "z": -21.75,
+                "link": null,
+                "breakableId": "dust_wood_mid_left"
+              },
+              {
+                "i": 17,
+                "x": -1.25,
+                "y": 0,
+                "z": -21.25,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 18,
+                "x": -1.25,
+                "y": 0,
+                "z": -20.75,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 19,
+                "x": -1.25,
+                "y": 0,
+                "z": -20.25,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 20,
+                "x": -1.25,
+                "y": 0,
+                "z": -19.75,
+                "link": null,
+                "breakableId": null
+              }
+            ]
+          }
+        },
+        {
+          "label": "T->CT_spawn",
+          "arrived": false,
+          "timedOut": true,
+          "travelTimeSec": null,
+          "travelDistM": 61.19,
+          "finalDistM": 22.72,
+          "endPos": [
+            -1.25,
+            0,
+            -21.53
+          ],
+          "forensics": {
+            "stuckAtWpIndex": 30,
+            "totalWaypoints": 44,
+            "lastWpAdvanceSec": 7.83,
+            "stuckTargetWp": [
+              -1.25,
+              0,
+              -22.75
+            ],
+            "minY": 0,
+            "maxY": 0,
+            "nearBreakables": [
+              {
+                "id": "dust_wood_mid_left",
+                "kind": "wood",
+                "hp": 80,
+                "broken": false,
+                "min": [
+                  -1.96,
+                  0.02,
+                  -22.06
+                ],
+                "max": [
+                  -0.28,
+                  2.48,
+                  -21.94
+                ]
+              },
+              {
+                "id": "dust_lamp_mid",
+                "kind": "glass",
+                "hp": 15,
+                "broken": false,
+                "min": [
+                  -0.22,
+                  2.44,
+                  -21.72
+                ],
+                "max": [
+                  0.22,
+                  2.7800000000000002,
+                  -21.28
+                ]
+              }
+            ],
+            "nearLadders": [],
+            "nearJumpPads": [],
+            "pathBreakableNodes": [
+              "dust_wood_mid_left"
+            ],
+            "trailTailLast5s": [
+              [
+                -1.25,
+                0,
+                -21.53
+              ],
+              [
+                -1.25,
+                0,
+                -21.53
+              ],
+              [
+                -1.25,
+                0,
+                -21.53
+              ],
+              [
+                -1.25,
+                0,
+                -21.53
+              ],
+              [
+                -1.25,
+                0,
+                -21.53
+              ]
+            ],
+            "waypointsAroundStuck": [
+              {
+                "i": 28,
+                "x": -1.25,
+                "y": 0,
+                "z": -21.75,
+                "link": null,
+                "breakableId": "dust_wood_mid_left"
+              },
+              {
+                "i": 29,
+                "x": -1.25,
+                "y": 0,
+                "z": -22.25,
+                "link": null,
+                "breakableId": "dust_wood_mid_left"
+              },
+              {
+                "i": 30,
+                "x": -1.25,
+                "y": 0,
+                "z": -22.75,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 31,
+                "x": -1.25,
+                "y": 0,
+                "z": -23.25,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 32,
+                "x": -1.25,
+                "y": 0,
+                "z": -23.75,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 33,
+                "x": -1.25,
+                "y": 0,
+                "z": -24.25,
+                "link": null,
+                "breakableId": null
+              }
+            ]
+          }
+        }
+      ],
+      "counterfactualDustBreakWood": {
+        "brokenId": "dust_wood_mid_left",
+        "recheckedRoutes": [
+          {
+            "label": "CT->mid",
+            "arrivedAfterWoodBroken": true,
+            "sec": 5.48
+          },
+          {
+            "label": "CT->T_spawn",
+            "arrivedAfterWoodBroken": true,
+            "sec": 10.22
+          },
+          {
+            "label": "T->CT_spawn",
+            "arrivedAfterWoodBroken": true,
+            "sec": 10.45
+          }
+        ]
+      },
+      "isV3OrV4Regression": false,
+      "originCommit": "4a2772a (Batch 4 F02 dust_wood_mid_left breakable mid door panel, pre-V3 legacy)",
+      "rootCauseSummary": "NavGrid._probeWalkable() intentionally treats breakable wood panels as traversable (so real BotBrain/players can shoot through dust_wood_mid_left at x=[-1.96,-0.28], z=[-22.06,-21.94]), whereas the passive non-attacking strict route runner only walks forward without shooting breakables and collides at z=-22.47/-21.53 (0.4064m hull radius from the unbroken wood leaf)."
+    },
+    "biolab": {
+      "mapId": "biolab",
+      "strictAuditPolicy": {
+        "arrivalRadiusM": 1.8,
+        "arrivalDyM": 2.2,
+        "maxSec": 28,
+        "modified": false
+      },
+      "arrivedCount": 7,
+      "timedOutCount": 1,
+      "totalRoutes": 8,
+      "strictRoutes": [
+        {
+          "label": "CT->mid",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 18.67,
+          "travelDistM": 181.55,
+          "finalDistM": 1.68,
+          "endPos": [
+            -1.42,
+            4,
+            -3.4
+          ],
+          "forensics": null
+        },
+        {
+          "label": "T->mid",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 7.17,
+          "travelDistM": 57.09,
+          "finalDistM": 1.74,
+          "endPos": [
+            -1.38,
+            4,
+            -3.25
+          ],
+          "forensics": null
+        },
+        {
+          "label": "CT->A",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 6.05,
+          "travelDistM": 47.56,
+          "finalDistM": 1.72,
+          "endPos": [
+            26.4,
+            0,
+            -16.63
+          ],
+          "forensics": null
+        },
+        {
+          "label": "T->A",
+          "arrived": false,
+          "timedOut": true,
+          "travelTimeSec": null,
+          "travelDistM": 123.13,
+          "finalDistM": 43.02,
+          "endPos": [
+            0.25,
+            0.17,
+            16.87
+          ],
+          "forensics": {
+            "stuckAtWpIndex": 2,
+            "totalWaypoints": 9,
+            "lastWpAdvanceSec": 2.67,
+            "stuckTargetWp": [
+              0.25,
+              -2.95,
+              14.75
+            ],
+            "minY": 0,
+            "maxY": 0.32,
+            "nearBreakables": [],
+            "nearLadders": [
+              {
+                "id": "biolab_pit_lad_s",
+                "cx": 0,
+                "cz": 15.524999999999999,
+                "bottomY": -2.95,
+                "topY": 0.2,
+                "normal": [
+                  0,
+                  -1
+                ]
+              }
+            ],
+            "nearJumpPads": [],
+            "pathBreakableNodes": [],
+            "trailTailLast5s": [
+              [
+                0.25,
+                0,
+                16.39
+              ],
+              [
+                0.25,
+                0.2,
+                16.84
+              ],
+              [
+                0.25,
+                0,
+                16.33
+              ],
+              [
+                0.25,
+                0.17,
+                16.85
+              ],
+              [
+                0.25,
+                0.28,
+                16.97
+              ]
+            ],
+            "waypointsAroundStuck": [
+              {
+                "i": 0,
+                "x": -11.75,
+                "y": 0,
+                "z": 34.25,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 1,
+                "x": 0.25,
+                "y": 0,
+                "z": 16.25,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 2,
+                "x": 0.25,
+                "y": -2.95,
+                "z": 14.75,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 3,
+                "x": 0.75,
+                "y": -3.2,
+                "z": 14.25,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 4,
+                "x": 12.75,
+                "y": -2.95,
+                "z": 0.25,
+                "link": null,
+                "breakableId": null
+              },
+              {
+                "i": 5,
+                "x": 19.75,
+                "y": 0,
+                "z": 0.25,
+                "link": null,
+                "breakableId": null
+              }
+            ]
+          }
+        },
+        {
+          "label": "CT->B",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 3.39,
+          "travelDistM": 26.36,
+          "finalDistM": 1.72,
+          "endPos": [
+            -26.56,
+            0,
+            -16.94
+          ],
+          "forensics": null
+        },
+        {
+          "label": "T->B",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 9.17,
+          "travelDistM": 71.04,
+          "finalDistM": 1.79,
+          "endPos": [
+            -29.03,
+            0,
+            -14.53
+          ],
+          "forensics": null
+        },
+        {
+          "label": "CT->T_spawn",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 9.39,
+          "travelDistM": 73.86,
+          "finalDistM": 1.69,
+          "endPos": [
+            -12.57,
+            0,
+            32.41
+          ],
+          "forensics": null
+        },
+        {
+          "label": "T->CT_spawn",
+          "arrived": true,
+          "timedOut": false,
+          "travelTimeSec": 9.39,
+          "travelDistM": 73.86,
+          "finalDistM": 1.73,
+          "endPos": [
+            -14.48,
+            0,
+            -38.34
+          ],
+          "forensics": null
+        }
+      ],
+      "counterfactualDustBreakWood": null,
+      "isV3OrV4Regression": false,
+      "originCommit": "bd195e6 (v5.0 biolab acid-pit ladder biolab_pit_lad_s, pre-V8 & pre-V3 legacy)",
+      "rootCauseSummary": "NavGrid routes T->A across the central acid pit via south pit ladder biolab_pit_lad_s (x=[-0.7,0.7], z=[15.1,15.95], y=-2.95..0.2, next waypoint [0.25,-2.95,14.75]); because Actor.simulate climbs UPWARD on ladders when cmd.fwd=1 and pitch=0, the passive forward-only route runner grabs biolab_pit_lad_s upon stepping off the rim and climbs back onto z~16.47..16.96 in an infinite loop until 28s timeout."
+    }
+  }
+}

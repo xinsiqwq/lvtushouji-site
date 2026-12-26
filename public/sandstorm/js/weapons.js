@@ -148,7 +148,7 @@ const {
       damage: 35, armorPen: 0.505, rangeMod: 0.91, pen: 0.12, cycle: 0.17, auto: false, mag: 12, reserve: 24,
       reload: 2.2, draw: 1.0, speed: 240 * U,
       spread: 1.5, inaccStand: 5.0, inaccCrouch: 4.0, inaccMove: 18, inaccJump: 220, inaccLand: 60, inaccFire: 25, recovery: 0.33,
-      pattern: genPattern(12, 1.22, 0.1, 0.36, 2.1), recoilRecover: 6.4, viewKick: [1.45, 0.4], tracer: 0, sound: 'usp', vol: 0.7, suppressed: true,
+      pattern: genPattern(12, 1.22, 0.1, 0.36, 2.1), recoilRecover: 6.4, viewKick: [1.45, 0.4], tracer: 0, sound: 'usp', vol: 0.7, suppressed: true, soundRadiusM: 14,
       zombieKnockback: 0.95,
     },
     p250: {
@@ -191,7 +191,7 @@ const {
       damage: 26, armorPen: 0.6, rangeMod: 0.87, pen: 0.12, cycle: 0.07, auto: true, mag: 30, reserve: 120,
       reload: 2.13, draw: 1.0, speed: 240 * U,
       spread: 1.2, inaccStand: 12, inaccCrouch: 9, inaccMove: 32, inaccJump: 150, inaccLand: 60, inaccFire: 6.5, recovery: 0.3,
-      pattern: genPattern(30, 0.66, 0.085, 1.32, 0.55, 0.4), recoilScale: 1.12, recoilRecover: 48, viewKick: [0.54, 0.42], tracer: 1, sound: 'mp9', vol: 0.85,
+      pattern: genPattern(30, 0.66, 0.085, 1.32, 0.55, 0.4), recoilScale: 1.12, recoilRecover: 48, viewKick: [0.54, 0.42], tracer: 1, sound: 'mp9', vol: 0.85, soundRadiusM: 32,
       zombieKnockback: 0.9,
     },
     vector: {
@@ -201,7 +201,7 @@ const {
       scope: true, zoom: [56], adsFov: 56, opticType: 'holo', scopeOverlay: 'dot',
       scopedInacc: 3.4, inaccScoped: 3.4, scopedRecoilMult: 0.78,
       spread: 1.3, inaccStand: 9.2, inaccCrouch: 6.5, inaccMove: 26, inaccJump: 140, inaccLand: 52, inaccFire: 4.4, recovery: 0.28,
-      pattern: VECTOR_PATTERN, recoilScale: 0.95, recoilRecover: 56, viewKick: [0.36, 0.26], tracer: 1, sound: 'vector', vol: 0.86,
+      pattern: VECTOR_PATTERN, recoilScale: 0.95, recoilRecover: 56, viewKick: [0.36, 0.26], tracer: 1, sound: 'vector', vol: 0.86, soundRadiusM: 32,
       zombieKnockback: 0.95,
     },
     p90: {
@@ -211,7 +211,7 @@ const {
       scope: true, zoom: [56], adsFov: 56, opticType: 'holo', scopeOverlay: 'dot',
       scopedInacc: 4.5, inaccScoped: 4.5, scopedRecoilMult: 0.80,
       spread: 1.1, inaccStand: 10, inaccCrouch: 7.5, inaccMove: 24, inaccJump: 145, inaccLand: 55, inaccFire: 5.5, recovery: 0.32,
-      pattern: P90_PATTERN, recoilScale: 1.14, recoilRecover: 46, viewKick: [0.48, 0.38], tracer: 1, sound: 'p90', vol: 0.86,
+      pattern: P90_PATTERN, recoilScale: 1.14, recoilRecover: 46, viewKick: [0.48, 0.38], tracer: 1, sound: 'p90', vol: 0.86, soundRadiusM: 32,
       zombieKnockback: 1.05,
     },
 
@@ -271,7 +271,7 @@ const {
       damage: 36, hsMult: 3.48, armorPen: 0.7, rangeMod: 0.94, pen: 0.28, cycle: 0.1, auto: true, mag: 20, reserve: 80,
       reload: 3.07, draw: 1.0, speed: 225 * U,
       spread: 0.4, inaccStand: 4.2, inaccCrouch: 3.1, inaccMove: 112, inaccJump: 380, inaccLand: 135, inaccFire: 5.8, recovery: 0.32,
-      pattern: M4A1S_PATTERN, recoilScale: 0.96, recoilRecover: 56, viewKick: [0.58, 0.25], tracer: 0, sound: 'm4a1s', vol: 0.72, suppressed: true,
+      pattern: M4A1S_PATTERN, recoilScale: 0.96, recoilRecover: 56, viewKick: [0.58, 0.25], tracer: 0, sound: 'm4a1s', vol: 0.72, suppressed: true, soundRadiusM: 14,
       zombieKnockback: 1.1,
     },
     m4a4: {
@@ -469,6 +469,20 @@ function weaponStats(id) {
     negevRamp: !!d.negevRamp,
     chargeFire: d.chargeFire || 0,
     fanFire: !!d.fanFire,
+    zoomLevels: Array.isArray(d.zoomLevels) ? d.zoomLevels.slice() : null,
+    doubleBarrel: !!d.doubleBarrel,
+    leverAction: !!d.leverAction,
+    leverCycleDur: d.leverCycleDur || 0,
+    soundRadiusM: typeof d.soundRadiusM === 'number' ? d.soundRadiusM : (d.suppressed ? 14 : (d.type === 'smg' ? 32 : 75)),
+    riotShield: !!d.riotShield,
+    shieldMoveMul: d.shieldMoveMul || 1,
+    projectile: !!d.projectile,
+    boltSpeed: d.boltSpeed || 0,
+    boltGravity: d.boltGravity || 0,
+    entertainmentOnly: !!d.entertainmentOnly,
+    throwableKnife: !!d.throwableKnife,
+    killBadge: d.killBadge || null,
+    candidateCode: d.candidateCode || null,
   };
 }
 
@@ -491,5 +505,35 @@ class WeaponInst {
     this.mag = this.def.mag || 0;
     this.reserve = this.def.reserve || 0;
     this.burst = false;
+    // Batch 5 W01–W08 实例级状态（按武器实例独立保存，支持防跳过/同步/重连）
+    this.leverCycleLeft = 0;
+    this.leverCycleDur = this.def.leverCycleDur || 0;
+    this.leverCycleActive = false;
+    this.shieldRaised = false;
+    this.flareMode = (Array.isArray(this.def.flareModes) && this.def.flareModes[0]) || 'mark';
+    this.doubleBarrelReady = !!this.def.doubleBarrel;
   }
+}
+
+function getBuyMenuForMode(modeId, opts) {
+  const base = BUY_MENU.map((cat) => ({ title: cat.title, items: cat.items.slice() }));
+  if (typeof WeaponsV9 === 'undefined' || !WeaponsV9 || typeof WeaponsV9.getBuyMenuExtras !== 'function') {
+    return base;
+  }
+  const extras = WeaponsV9.getBuyMenuExtras(modeId, opts);
+  if (!extras || !Array.isArray(extras.all) || !extras.all.length) return base;
+  if (extras.rifles && extras.rifles.length) {
+    const rifleCat = base.find((c) => c.title.includes('狙击') || c.title.includes('步枪'));
+    const target = base[3] || rifleCat;
+    if (target) {
+      for (const id of extras.rifles) {
+        if (!target.items.includes(id)) target.items.push(id);
+      }
+    }
+  }
+  const funItems = [].concat(extras.pistols || [], extras.special || []);
+  if (funItems.length) {
+    base.push({ title: '娱乐 / 战术装备', items: funItems });
+  }
+  return base;
 }

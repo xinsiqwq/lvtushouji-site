@@ -1467,6 +1467,230 @@ const Models = (() => {
       r.grip.set(0, -0.03, 0.04);
     }
 
+    // ==================== Batch 5 候选武器 1P/3P 程序化精工模型（W01–W08） ====================
+    else if (id === 'mk14_dmr') {
+      // W01: Mk14 EBR 可变倍率精确步枪（战术铝制底盘 + LPVO 1.6x/4.2x 变倍镜 + 凹槽重管）
+      part(g, rbox(0.048, 0.064, 0.34, 0.006), M.gun, 0, 0.030, -0.13);
+      part(g, rbox(0.044, 0.034, 0.24, 0.005), M.gun2, 0, 0.004, -0.12);
+      addRail(g, 0.36, 0.022, M, 0, 0.064, -0.18);
+      addSlottedGuard(g, 0.28, 0.048, 0.050, 5, M, 0, 0.036, -0.42, { bottomRail: true });
+      addLatheBarrel(g, [[0.0115, 0.0], [0.0108, -0.26], [0.0145, -0.285], [0.0142, -0.34]], M.rawMetal, 0, 0.042, -0.54, 16, { flutes: 6, fluteMinZ: -0.24, fluteMaxZ: -0.02 });
+      addCrown(g, 0.0142, 0.0068, M, 0, 0.042, -0.881);
+      // 战术可调腮托枪托
+      part(g, cylZ(0.014, 0.014, 0.20, 12), M.rawMetal, 0, 0.032, 0.12);
+      part(g, rbox(0.042, 0.024, 0.12, 0.005), M.poly, 0, 0.052, 0.16);
+      part(g, rbox(0.044, 0.098, 0.024, 0.006), M.poly, 0, 0.004, 0.26);
+      addGrip(g, 0.030, 0.096, 0.042, M.poly, 0, 0.002, -0.006, 0.026);
+      part(g, rbox(0.006, 0.006, 0.068, 0.002), M.trim, 0, -0.026, -0.066);
+      // LPVO 变倍瞄具（保留 1P/3P 明确长筒轮廓 + 外置侧向调倍拨杆，严格保持中心通光孔 100% 净空！）
+      mountOptic(g, r, 'aug', M, 0, 0.072, -0.105);
+      r.opticType = 'dmr';
+      // 侧向调倍拨杆置于镜筒外径 (x=0.028 > rBackOut 0.0202) 之外，绝不遮挡视轴
+      part(g, rbox(0.012, 0.006, 0.008, 0.001), M.trim, 0.028, 0.134, -0.086);
+      part(g, rbox(0.005, 0.012, 0.006, 0.001), M.sightGreen, 0.034, 0.139, -0.086);
+      const mag = node(g, 0, -0.032, -0.175);
+      part(mag, rbox(0.030, 0.138, 0.070, 0.004), M.mag, 0, -0.062, 0);
+      r.mag = mag;
+      r.bolt = part(g, rbox(0.018, 0.012, 0.024, 0.003), M.steel, 0.030, 0.048, -0.14);
+      r.muzzle.position.set(0, 0.042, -0.89);
+      r.eject.position.set(0.032, 0.054, -0.13);
+      r.grip.set(0, -0.042, 0.006);
+      r.guard.set(0, 0.004, -0.40);
+      r.magWell = new THREE.Vector3(0, -0.032, -0.175);
+      r.charmAnchor = node(g, -0.028, 0.036, -0.34);
+      r.statTrakAnchor = node(g, -0.028, 0.044, -0.14);
+    } else if (id === 'db_shotgun') {
+      // W02: 双管霰弹枪（经典胡桃木托 + 折管式机匣 + 左右并列双管）
+      part(g, rbox(0.052, 0.056, 0.16, 0.007), M.gun2, 0, 0.024, -0.10);
+      part(g, rbox(0.042, 0.064, 0.28, 0.012), M.wood, 0, -0.014, 0.13, -0.12);
+      part(g, rbox(0.044, 0.088, 0.018, 0.006), M.dark, 0, -0.028, 0.272, -0.10);
+      part(g, rbox(0.056, 0.040, 0.22, 0.010), M.wood, 0, 0.008, -0.30);
+      // 并列双枪管 + 中央肋条 + 黄铜准星珠
+      for (const sx of [-1, 1]) {
+        part(g, cylZ(0.0145, 0.0138, 0.56, 16), M.rawMetal, sx * 0.0155, 0.036, -0.46);
+        addCrown(g, 0.0138, 0.0102, M, sx * 0.0155, 0.036, -0.741);
+      }
+      part(g, rbox(0.008, 0.008, 0.54, 0.002), M.trim, 0, 0.049, -0.46);
+      part(g, new THREE.SphereGeometry(0.0042, 8, 6), M.brass, 0, 0.056, -0.725);
+      // 折管开锁拨片 + 双扳机护圈
+      r.bolt = part(g, rbox(0.010, 0.008, 0.044, 0.002), M.steel, 0, 0.056, -0.035);
+      part(g, rbox(0.008, 0.006, 0.072, 0.002), M.trim, 0, -0.030, -0.072);
+      addGrip(g, 0.032, 0.086, 0.042, M.wood, 0, 0.002, 0.002, 0.030);
+      r.muzzle.position.set(0, 0.036, -0.75);
+      r.eject.position.set(0.0, 0.055, -0.14);
+      r.grip.set(0, -0.038, 0.008);
+      r.guard.set(0, -0.002, -0.30);
+      r.magWell = new THREE.Vector3(0, 0.024, -0.18);
+      r.charmAnchor = node(g, -0.030, 0.022, -0.26);
+      r.statTrakAnchor = node(g, -0.028, 0.030, -0.10);
+    } else if (id === 'lever_rifle') {
+      // W03: 温彻斯特杠杆步枪（精雕胡桃木托 + 管状弹仓 + 标志性大圆环杠杆）
+      part(g, rbox(0.040, 0.062, 0.22, 0.006), M.gun, 0, 0.028, -0.11);
+      part(g, rbox(0.038, 0.068, 0.28, 0.012), M.wood, 0, -0.012, 0.14, -0.10);
+      part(g, rbox(0.040, 0.092, 0.016, 0.005), M.brass, 0, -0.026, 0.282, -0.08);
+      part(g, rbox(0.044, 0.042, 0.24, 0.009), M.wood, 0, 0.016, -0.34);
+      // 细长重枪管 + 下置管状弹仓 + 铜箍
+      addLatheBarrel(g, [[0.0115, 0.0], [0.0102, -0.58]], M.rawMetal, 0, 0.046, -0.22, 16);
+      addCrown(g, 0.0102, 0.0058, M, 0, 0.046, -0.801);
+      part(g, cylZ(0.010, 0.010, 0.50, 12), M.gun2, 0, 0.020, -0.47);
+      part(g, rbox(0.028, 0.044, 0.016, 0.003), M.brass, 0, 0.026, -0.46);
+      part(g, rbox(0.006, 0.018, 0.010, 0.001), M.rawMetal, 0, 0.064, -0.77);
+      part(g, rbox(0.0036, 0.0038, 0.0044, 0.0008), M.sightGreen, 0, 0.074, -0.77);
+      // 独立活动大杠杆（随射击循环摆动）
+      const lever = node(g, 0, -0.002, -0.10);
+      part(lever, rbox(0.009, 0.009, 0.115, 0.003), M.steel, 0, -0.042, 0.036);
+      part(lever, rbox(0.009, 0.042, 0.010, 0.003), M.steel, 0, -0.022, -0.018);
+      part(lever, rbox(0.009, 0.040, 0.010, 0.003), M.steel, 0, -0.022, 0.092);
+      r.lever = lever;
+      r.hammer = part(g, rbox(0.008, 0.020, 0.014, 0.002), M.steel, 0, 0.056, 0.005, -0.35);
+      r.bolt = part(g, rbox(0.026, 0.014, 0.068, 0.003), M.steel, 0, 0.058, -0.10);
+      addGrip(g, 0.030, 0.082, 0.040, M.wood, 0, 0.000, 0.004, 0.030);
+      r.muzzle.position.set(0, 0.046, -0.81);
+      r.eject.position.set(0.024, 0.064, -0.10);
+      r.grip.set(0, -0.038, 0.010);
+      r.guard.set(0, 0.002, -0.35);
+      r.magWell = new THREE.Vector3(0.024, 0.028, -0.14);
+      r.charmAnchor = node(g, -0.025, 0.024, -0.28);
+      r.statTrakAnchor = node(g, -0.024, 0.036, -0.12);
+    } else if (id === 'mp5sd') {
+      // W04: MP5-SD 消音冲锋枪（一体化滚花橡胶护木消音筒 + 弧形 30 发弹匣 + 伸缩托）
+      part(g, rbox(0.042, 0.058, 0.24, 0.007), M.gun, 0, 0.032, -0.10);
+      part(g, cylZ(0.013, 0.013, 0.24, 14), M.gun2, 0, 0.062, -0.15);
+      // 经典 MP5-SD 一体式圆柱滚花消音前筒（核心辨识特征）
+      addLatheBarrel(g, [[0.024, 0.0], [0.024, -0.20], [0.021, -0.215], [0.021, -0.40], [0.018, -0.415]], M.poly, 0, 0.040, -0.21, 20, { knurl: 0.78 });
+      addCrown(g, 0.018, 0.0072, M, 0, 0.040, -0.626);
+      // 环护前准星与鼓式照门
+      part(g, rbox(0.016, 0.024, 0.018, 0.003), M.rawMetal, 0, 0.074, -0.44);
+      part(g, rbox(0.0034, 0.0036, 0.0042, 0.0008), M.sightGreen, 0, 0.088, -0.44);
+      part(g, cylY(0.010, 0.010, 0.018, 12), M.trim, 0, 0.074, -0.01);
+      // A3 伸缩金属丝托
+      for (const sx of [-1, 1]) part(g, cylZ(0.006, 0.006, 0.22, 8), M.rawMetal, sx * 0.022, 0.026, 0.13);
+      part(g, rbox(0.046, 0.088, 0.022, 0.006), M.poly, 0, 0.012, 0.245);
+      addGrip(g, 0.028, 0.092, 0.040, M.poly, 0, 0.000, -0.006, 0.024);
+      part(g, rbox(0.006, 0.006, 0.062, 0.002), M.trim, 0, -0.026, -0.062);
+      const mag = node(g, 0, -0.012, -0.165);
+      curvedMag(mag, 5, 0.042, 0.022, 0.040, 0.11, M.mag, false);
+      r.mag = mag;
+      r.bolt = part(g, rbox(0.018, 0.009, 0.016, 0.002), M.steel, -0.024, 0.066, -0.25);
+      r.muzzle.position.set(0, 0.040, -0.63);
+      r.eject.position.set(0.026, 0.048, -0.10);
+      r.grip.set(0, -0.040, 0.006);
+      r.guard.set(0, 0.014, -0.32);
+      r.magWell = new THREE.Vector3(0, -0.012, -0.165);
+      r.charmAnchor = node(g, -0.025, 0.032, -0.26);
+      r.statTrakAnchor = node(g, -0.024, 0.038, -0.11);
+    } else if (id === 'riot_shield') {
+      // W05: 娱乐模式战术防暴盾 + 副手战术手枪（盾体与透明防弹视窗极高辨识度，1P/3P 举盾/收盾一眼可辨）
+      r.riotShield = true;
+      const shieldBody = node(g, isThirdPerson ? -0.10 : -0.115, isThirdPerson ? 0.06 : 0.04, isThirdPerson ? -0.22 : -0.18);
+      const sw = isThirdPerson ? 0.56 : 0.44;
+      const sh = isThirdPerson ? 1.02 : 0.64;
+      // 防弹盾主体上下护板（镂空保留中央观察视窗）
+      part(shieldBody, rbox(sw, sh * 0.56, 0.026, 0.010), M.gun, 0, -sh * 0.22, 0);
+      part(shieldBody, rbox(sw, sh * 0.20, 0.026, 0.008), M.gun, 0, sh * 0.40, 0);
+      for (const sx of [-1, 1]) {
+        part(shieldBody, rbox(sw * 0.16, sh * 0.24, 0.028, 0.006), M.gun2, sx * (sw * 0.42), sh * 0.18, 0);
+      }
+      // 中央防弹透明玻璃视窗 + 金属窗框 + 战术警示条
+      part(shieldBody, rbox(sw * 0.68, sh * 0.22, 0.014, 0.003), M.reflexLens, 0, sh * 0.18, 0);
+      part(shieldBody, rbox(sw * 0.88, 0.034, 0.030, 0.004), M.blue, 0, -sh * 0.02, -0.004);
+      part(shieldBody, rbox(sw * 0.86, 0.024, 0.028, 0.004), M.trim, 0, -sh * 0.34, -0.004);
+      // 背面握持把手
+      part(shieldBody, rbox(0.028, 0.16, 0.024, 0.005), M.poly, 0.04, 0.0, 0.034);
+      r.shieldBody = shieldBody;
+
+      // 右侧配套副手战术手枪
+      const pistolRoot = node(g, isThirdPerson ? 0.14 : 0.145, -0.02, -0.02);
+      const slide = part(pistolRoot, rbox(0.028, 0.028, 0.18, 0.004), M.gun2, 0, 0.044, -0.068);
+      part(pistolRoot, rbox(0.025, 0.020, 0.165, 0.004), M.poly, 0, 0.022, -0.064);
+      part(pistolRoot, cylZ(0.007, 0.007, 0.17, 12), M.rawMetal, 0, 0.045, -0.075);
+      addGrip(pistolRoot, 0.028, 0.092, 0.042, M.poly, 0, 0.012, 0.002, 0.022);
+      r.slide = slide;
+      r.mag = node(pistolRoot, 0, -0.082, 0.022);
+      part(r.mag, rbox(0.022, 0.014, 0.036, 0.003), M.mag, 0, 0, 0);
+      r.muzzle.position.set(isThirdPerson ? 0.14 : 0.145, 0.025, -0.19);
+      r.eject.position.set(0.168, 0.044, -0.07);
+      r.grip.set(isThirdPerson ? 0.14 : 0.145, -0.044, 0.008);
+      r.guard.set(isThirdPerson ? -0.06 : -0.075, 0.02, -0.14);
+      r.charmAnchor = node(g, 0.125, 0.024, -0.11);
+      r.statTrakAnchor = node(g, 0.125, 0.036, -0.05);
+    } else if (id === 'crossbow') {
+      // W06: 战术复合弓弩（碳纤轨道枪身 + 对称复合弓片/滑轮 + 弓弦 + 待发碳纤维弩箭 + 全息瞄具）
+      part(g, rbox(0.046, 0.054, 0.42, 0.007), M.carbon, 0, 0.026, -0.16);
+      part(g, rbox(0.038, 0.078, 0.22, 0.010), M.poly, 0, -0.008, 0.14, -0.06);
+      addRail(g, 0.34, 0.022, M, 0, 0.055, -0.19);
+      mountOptic(g, r, 'holo', M, 0, 0.064, -0.09);
+      // 前置弓头与左右对称弧形复合弓片 + 偏心滑轮
+      part(g, rbox(0.072, 0.044, 0.046, 0.006), M.gun2, 0, 0.034, -0.40);
+      for (const sx of [-1, 1]) {
+        part(g, rbox(0.24, 0.018, 0.026, 0.004), M.carbon, sx * 0.14, 0.036, -0.37, 0, -sx * 0.28, 0);
+        part(g, rbox(0.14, 0.014, 0.022, 0.004), M.gun2, sx * 0.28, 0.036, -0.31, 0, -sx * 0.56, 0);
+        part(g, cylY(0.024, 0.024, 0.014, 14), M.brass, sx * 0.33, 0.036, -0.26);
+      }
+      // 弓弦（左/右两段斜拉至挂弦卡槽）
+      const bowStr = node(g, 0, 0.036, -0.18);
+      part(bowStr, rbox(0.35, 0.003, 0.003, 0.001), M.steel, -0.165, 0, -0.04, 0, 0.24, 0);
+      part(bowStr, rbox(0.35, 0.003, 0.003, 0.001), M.steel, 0.165, 0, -0.04, 0, -0.24, 0);
+      r.bowString = bowStr;
+      // 碳纤维弩箭（含锐利箭头与亮色尾羽）
+      const arrow = node(g, 0, 0.052, -0.34);
+      part(arrow, cylZ(0.0042, 0.0042, 0.38, 8), M.rawMetal, 0, 0, 0);
+      const tip = new THREE.Mesh(new THREE.ConeGeometry(0.009, 0.042, 6), M.steel);
+      tip.rotation.x = -Math.PI * 0.5;
+      tip.position.set(0, 0, -0.205);
+      arrow.add(tip);
+      for (const ang of [0, 2.094, 4.188]) {
+        part(arrow, rbox(0.002, 0.016, 0.044, 0.0006), M.sightRed, Math.sin(ang) * 0.008, Math.cos(ang) * 0.008, 0.145, 0, 0, -ang);
+      }
+      r.bolt = arrow;
+      addGrip(g, 0.030, 0.094, 0.042, M.poly, 0, 0.000, -0.004, 0.024);
+      part(g, rbox(0.006, 0.006, 0.068, 0.002), M.trim, 0, -0.026, -0.064);
+      r.muzzle.position.set(0, 0.052, -0.56);
+      r.eject.position.set(0, 0.062, -0.16);
+      r.grip.set(0, -0.042, 0.008);
+      r.guard.set(0, 0.000, -0.28);
+      r.charmAnchor = node(g, -0.026, 0.028, -0.26);
+      r.statTrakAnchor = node(g, -0.026, 0.036, -0.12);
+    } else if (id === 'flare_gun') {
+      // W07: 战术信号枪（高辨识度安全橙红折管大口径信号手枪 + 发光弹膛指示灯）
+      r.pistol = true;
+      part(g, rbox(0.034, 0.042, 0.11, 0.006), M.red, 0, 0.032, -0.042);
+      part(g, cylZ(0.018, 0.019, 0.175, 16), M.red, 0, 0.046, -0.148);
+      addCrown(g, 0.018, 0.0135, M, 0, 0.046, -0.236);
+      // 顶部照门 + 弹膛发光信号指示条
+      part(g, rbox(0.010, 0.010, 0.014, 0.002), M.gun2, 0, 0.068, -0.22);
+      part(g, rbox(0.036, 0.010, 0.028, 0.002), M.molyFlame, 0, 0.048, -0.068);
+      r.hammer = part(g, rbox(0.009, 0.018, 0.014, 0.002), M.steel, 0, 0.052, 0.018, -0.4);
+      part(g, rbox(0.008, 0.008, 0.056, 0.002), M.dark, 0, -0.018, -0.046);
+      addGrip(g, 0.032, 0.096, 0.044, M.dark, 0, 0.008, 0.004, 0.024);
+      r.muzzle.position.set(0, 0.046, -0.245);
+      r.eject.position.set(0, 0.062, -0.07);
+      r.grip.set(0, -0.038, 0.010);
+      r.guard.set(0, -0.038, 0.010);
+      r.charmAnchor = node(g, -0.020, 0.030, -0.09);
+      r.statTrakAnchor = node(g, -0.020, 0.038, -0.04);
+    } else if (id === 'throwing_knife') {
+      // W08: 可回收战术飞刀（双刃配重飞镖匕首 + 伞绳镂空柄 + 尾环，与近战刀/地刺完全区分）
+      part(g, rbox(0.0045, 0.024, 0.145, 0.0012), M.bladeMat, 0, 0.0, -0.105);
+      const tip = new THREE.Mesh(new THREE.ConeGeometry(0.014, 0.064, 4), M.bladeMat);
+      tip.rotation.x = -Math.PI * 0.5;
+      tip.rotation.z = Math.PI * 0.25;
+      tip.scale.set(0.32, 1.0, 1.0);
+      tip.position.set(0, 0.0, -0.205);
+      g.add(tip);
+      // 血槽与赤红战术配重护手
+      part(g, rbox(0.006, 0.007, 0.085, 0.001), M.dark, 0, 0.0, -0.10);
+      part(g, rbox(0.012, 0.032, 0.012, 0.002), M.red, 0, 0.0, -0.028);
+      part(g, rbox(0.009, 0.018, 0.088, 0.003), M.katanaWrap, 0, 0.0, 0.022);
+      const ringM = new THREE.Mesh(new THREE.TorusGeometry(0.014, 0.0032, 8, 16), M.steel);
+      ringM.rotation.y = Math.PI * 0.5;
+      ringM.position.set(0, 0.0, 0.080);
+      g.add(ringM);
+      r.muzzle.position.set(0, 0, -0.24);
+      r.grip.set(0, 0, 0.018);
+      r.guard.set(0, 0, 0.018);
+    }
+
     // 挂载 3D OLED StatTrak 与 3D 战术挂件（仅 1P ViewModel / 军械库展示，跳过第三人称低模）
     if (!isThirdPerson && gs) {
       r.attachCharm = (charmId) => {
@@ -1523,6 +1747,7 @@ const Models = (() => {
       r.mag, r.magL, r.magR, r.slide, r.slideL, r.slideR, r.bolt, r.pump, r.pin, r.flame,
       r.charge, r.spark, r.karambit, r.opticRoot, r.adsAnchor, r.charmAnchor, r.statTrakAnchor,
       r.leftGun, r.rightGun, r.cylinder, r.hammer, r.belt, r.barrel, r.sheath, r.clawsL, r.clawsR,
+      r.lever, r.shieldBody, r.bowString,
     ]) {
       if (d) dynRoots.add(d);
     }
@@ -1706,13 +1931,13 @@ const Models = (() => {
       const merged = mergeChildren(w.group, holder);
       for (const m of merged) if (m.geometry) m.geometry.userData.shared = true;
       disposeObject(w.group);
-      tpCache[key] = { meshes: merged, muzzle: w.muzzle.position.clone(), grip: w.grip.clone(), guard: w.guard.clone(), pistol: w.pistol, isGLB: false };
+      tpCache[key] = { meshes: merged, muzzle: w.muzzle.position.clone(), grip: w.grip.clone(), guard: w.guard.clone(), pistol: w.pistol, riotShield: !!w.riotShield, isGLB: false };
     }
     const c = tpCache[key];
     const g = new THREE.Group();
     for (const m of c.meshes) { const mm = new THREE.Mesh(m.geometry, m.material); mm.castShadow = false; g.add(mm); }
     const muzzle = node(g, c.muzzle.x, c.muzzle.y, c.muzzle.z);
-    return { group: g, muzzle, grip: c.grip, guard: c.guard, pistol: c.pistol, id, skinId: skinId || 'default', isGLB: false };
+    return { group: g, muzzle, grip: c.grip, guard: c.guard, pistol: c.pistol, riotShield: !!c.riotShield, id, skinId: skinId || 'default', isGLB: false };
   }
 
   // ---------------- 角色材质（含 CT / T / 赤岩异变母体 / 终极特勤剑圣） ----------------
@@ -2279,12 +2504,14 @@ const Models = (() => {
       this.gunMount.add(w.group);
       this.weapon = w;
       this.weaponKey = key;
-      if (w.pistol) this.gunMount.position.set(0.03, 0.42, -0.4);
-      else if (WEAPONS[id] && WEAPONS[id].type === 'knife') this.gunMount.position.set(0.2, 0.18, -0.32);
+      if (w.riotShield) this.gunMount.position.set(0.02, 0.34, -0.22);
+      else if (w.pistol) this.gunMount.position.set(0.03, 0.42, -0.4);
+      else if (WEAPONS[id] && (WEAPONS[id].type === 'knife' || WEAPONS[id].type === 'throwing_knife')) this.gunMount.position.set(0.2, 0.18, -0.32);
       else if (WEAPONS[id] && (WEAPONS[id].type === 'grenade' || WEAPONS[id].type === 'c4')) this.gunMount.position.set(0.18, 0.28, -0.3);
       else this.gunMount.position.set(0.12, 0.38, -0.08);
       this._gunBasePos.copy(this.gunMount.position);
       this._meleeActive = false;
+      this._shieldBlend = 0;
     }
     markShadowOnly() {
       this._shadowOnly = true;
@@ -2348,6 +2575,25 @@ const Models = (() => {
       this.gunMount.rotation.y = 0;
       if (s.reloading) { this.gunMount.rotation.z = -0.6; this.gunMount.rotation.x -= 0.5; }
       else this.gunMount.rotation.z = 0;
+
+      // W05 第三人称战术防暴盾举盾/收盾明确姿态切换（队友/敌方/旁观一眼识别）
+      if (this.weapon && this.weapon.riotShield) {
+        const raised = !!(s.shieldRaised || s.sh);
+        this._shieldBlend = damp(this._shieldBlend || 0, raised ? 1 : 0, 14, dt);
+        const sb = this._shieldBlend;
+        // 举盾：正前胸口居中竖直护盾；收盾：向左侧外展压低露出右手手枪
+        this.gunMount.position.set(
+          lerp(this._gunBasePos.x - 0.10, 0.08, sb),
+          lerp(this._gunBasePos.y - 0.10, 0.36, sb),
+          lerp(this._gunBasePos.z + 0.08, -0.32, sb),
+        );
+        this.gunMount.rotation.y += lerp(0.68, 0.0, sb);
+        this.gunMount.rotation.z += lerp(0.32, 0.0, sb);
+        this.gunMount.rotation.x += lerp(-0.18, 0.04, sb);
+        this._shieldPoseState = raised ? 'raised' : 'stowed';
+      } else {
+        this._shieldPoseState = 'none';
+      }
 
       // 第三人称真实出刀挥砍 / 突刺 / 战斧劈砍全身协调动画（扭腰转肩 + 手臂 IK 挥斩）
       const mT = s.meleeT || 0;

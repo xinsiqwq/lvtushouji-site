@@ -1,0 +1,4 @@
+[c07-real] c07-squad-1        expected=1 roster=1 visibleOps=1 slots=0 activeMeshes=22 pivotMeshes=22 disposed=0 doHumans=1 GL=0
+[c07-real] c07-squad-5        expected=5 roster=5 visibleOps=5 slots=4 activeMeshes=100 pivotMeshes=100 disposed=116 doHumans=5 GL=0
+[c07-real] c07-squad-2        expected=2 roster=2 visibleOps=2 slots=1 activeMeshes=41 pivotMeshes=41 disposed=759 doHumans=2 GL=0
+[c07-real] c07-squad-1-leave  expected=1 roster=1 visibleOps=1 slots=0 activeMeshes=22 pivotMeshes=22 disposed=816 doHumans=1 GL=0

@@ -1,0 +1,9 @@
+[v4-maps-weps] started 2026-12-24T12:26:24.827Z
+[#38 L04 abandoned_mall] active-combat vantages=4 totalShots=31 totalHits=27 minBreached=2/5 anySealedAll=false
+  [L04 2F_north_balcony] shots=7 hits=5 kills=1 breached=3/5 [B_outer@5.64s, B@5.94s, A_outer@5.59s]
+  [L04 2F_south_balcony] shots=8 hits=6 kills=1 breached=3/5 [B_outer@5.59s, C@5.36s, A_outer@5.59s]
+  [L04 2F_west_balcony] shots=8 hits=8 kills=2 breached=2/5 [B_outer@5.59s, B@5.94s]
+  [L04 2F_east_balcony] shots=8 hits=8 kills=2 breached=2/5 [C@5.27s, A_outer@5.64s]
+[#38 L05 subway_station] svcW=4.86s svcE=4.86s train=3.14s | HRTF LEFT=-90deg(pan=-1) RIGHT=90deg(pan=1) flip180=90deg FRONT=0deg BACK=180deg | occLP=11815.6Hz->1100Hz (tier=automated_webaudio_panner_gain_metrics, humanEar=false)
+[#38 L10 lost_station] REAL NetHost+NetClient (35ms/8%loss, stPkts=351, dropped=132) | enter(tick H/C=104/99, 0.42g, drift=0.0004m) -> jump(apex H/C=3.4482m/3.4479m, drift=0.0004m) -> reconnect(preDrift=3.2837m, corr=7 max=3.614m, rec=445.31ms, drift=0.0003m) -> exit(tick H/C=225/219, 1.0g, drift=0.0004m)
+[#38 Legacy Diagnosis] dust=5/8 (3 timeouts, pre-V3 commit 4a2772a dust_wood_mid_left; counterfactual brokenWood -> 3/3 arrive) | biolab=7/8 (1 timeout T->A, pre-V8 v5.0 commit bd195e6 biolab_pit_lad_s at endPos=[0.25,0.17,16.87])

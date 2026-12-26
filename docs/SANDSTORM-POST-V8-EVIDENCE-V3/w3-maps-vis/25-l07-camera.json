@@ -1,0 +1,154 @@
+{
+  "generatedAt": "2026-12-24T05:52:33.480Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "mapId": "foundry_factory",
+  "waypointCount": 6,
+  "allGlZero": true,
+  "zeroNanBlackBlocks": true,
+  "frames": [
+    {
+      "frame": 1,
+      "file": "l07-cam-01.webp",
+      "bytes": 102930,
+      "timecodeSec": 0.425,
+      "desc": "Below West-North overhead pipe crossing (-14, -10)",
+      "pos": [
+        -18,
+        2.2,
+        -16
+      ],
+      "look": [
+        -10,
+        6.2,
+        -8
+      ],
+      "glError": 0,
+      "sweepMaxGlErr": 0,
+      "meanLum": 112.6,
+      "stdLum": 60.1,
+      "pureBlackPct": 0,
+      "nanBlackBlockSuspect": false,
+      "renderMs": 1.2
+    },
+    {
+      "frame": 2,
+      "file": "l07-cam-02.webp",
+      "bytes": 105382,
+      "timecodeSec": 0.56,
+      "desc": "Below East-North overhead pipe crossing (+14, -10)",
+      "pos": [
+        18,
+        2.2,
+        -16
+      ],
+      "look": [
+        10,
+        6.2,
+        -8
+      ],
+      "glError": 0,
+      "sweepMaxGlErr": 0,
+      "meanLum": 118.7,
+      "stdLum": 66.3,
+      "pureBlackPct": 0,
+      "nanBlackBlockSuspect": false,
+      "renderMs": 1.5
+    },
+    {
+      "frame": 3,
+      "file": "l07-cam-03.webp",
+      "bytes": 99236,
+      "timecodeSec": 0.699,
+      "desc": "Below East-South overhead pipe crossing (+14, +10)",
+      "pos": [
+        18,
+        2.2,
+        16
+      ],
+      "look": [
+        10,
+        6.2,
+        8
+      ],
+      "glError": 0,
+      "sweepMaxGlErr": 0,
+      "meanLum": 134.7,
+      "stdLum": 69.7,
+      "pureBlackPct": 0,
+      "nanBlackBlockSuspect": false,
+      "renderMs": 1.2
+    },
+    {
+      "frame": 4,
+      "file": "l07-cam-04.webp",
+      "bytes": 98052,
+      "timecodeSec": 0.828,
+      "desc": "Below West-South overhead pipe crossing (-14, +10)",
+      "pos": [
+        -18,
+        2.2,
+        16
+      ],
+      "look": [
+        -10,
+        6.2,
+        8
+      ],
+      "glError": 0,
+      "sweepMaxGlErr": 0,
+      "meanLum": 112.2,
+      "stdLum": 65.9,
+      "pureBlackPct": 0,
+      "nanBlackBlockSuspect": false,
+      "renderMs": 1
+    },
+    {
+      "frame": 5,
+      "file": "l07-cam-05.webp",
+      "bytes": 94156,
+      "timecodeSec": 0.964,
+      "desc": "2F North catwalk sweeping across furnaces and pipes",
+      "pos": [
+        -8,
+        5.22,
+        -11.5
+      ],
+      "look": [
+        4,
+        3.4,
+        0
+      ],
+      "glError": 0,
+      "sweepMaxGlErr": 0,
+      "meanLum": 111.5,
+      "stdLum": 65.3,
+      "pureBlackPct": 0,
+      "nanBlackBlockSuspect": false,
+      "renderMs": 1.8
+    },
+    {
+      "frame": 6,
+      "file": "l07-cam-06.webp",
+      "bytes": 137652,
+      "timecodeSec": 1.142,
+      "desc": "Central furnaces & overhead pipe grid wide view",
+      "pos": [
+        0,
+        3,
+        12
+      ],
+      "look": [
+        0,
+        3.2,
+        -2
+      ],
+      "glError": 0,
+      "sweepMaxGlErr": 0,
+      "meanLum": 80.6,
+      "stdLum": 41.1,
+      "pureBlackPct": 0,
+      "nanBlackBlockSuspect": false,
+      "renderMs": 1.3
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+#02 snapshot ["T",true,[[3,2,1]],[{"id":"2","name":"P2","team":"CT","x":6,"y":1,"z":3,"yaw":0,"alive":true,"hp":100,"hasC4":false,"weaponId":"","spotted":true}]]
+#02 start ["T",false,[[2,1,0]],[]]
+fx fire(pos, dur = 7.5, radius = 3.3, opts) {
+      if (!pos) return null;
+   
+#07 reverse {"before":[["F",1]],"after":[]}
+fx fire(pos, dur = 7.5, radius = 3.3, opts) {
+      if (!pos) return null;
+   
+#07 near [["old",1]]
+fx fire(pos, dur = 7.5, radius = 3.3, opts) {
+      if (!pos) return null;
+   
+#09 legacy [["fire_1","fire_2"],[null]]
+#12 shot [[["shot","shot_2_1000",1]],[["shot","cshot_2_1000",1.08]],[["shot","shot_2_1000",1],["shot","cshot_2_1000",1.08]]]
+#19 stale [true,6,-1,"T"]
+#20 push {"soft":{"r":0.75,"h":0.8},"widths":[0.4064],"overlap":{"minX":-3,"minY":0,"minZ":-2,"maxX":0,"maxY":2,"maxZ":2,"mat":"stone","id":1,"ramp":false,"noDecal":false,"disabled":false,"breakableId":null},"x":0.635,"left":-0.11499999999999999}
+#22 queue [["v9_knife_hit"],1,false]
+#14 zero [null,"你",["mvp","mvpMusicKit"]]
+#14 stage ["A","B","B",null]

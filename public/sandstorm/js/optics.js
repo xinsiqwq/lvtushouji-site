@@ -27,6 +27,282 @@ const Optics = (() => {
     weaponId: '',
   };
 
+  const OPTIC_SLOTS = Object.freeze(['reddot', 'holo', 'sniper1', 'sniper2']);
+  const OPTIC_SLOT_META = Object.freeze({
+    reddot: Object.freeze({ id: 'reddot', label: '红点瞄具', mag: '1.5×–2.5×', mode: 0, defaultColor: '#4cff8a' }),
+    holo: Object.freeze({ id: 'holo', label: '全息瞄具', mag: '1.25×', mode: 2, defaultColor: '#ff3428' }),
+    sniper1: Object.freeze({ id: 'sniper1', label: '狙击一档', mag: '2.5×', mode: 3, defaultColor: '#d8f4ff' }),
+    sniper2: Object.freeze({ id: 'sniper2', label: '狙击二档', mag: '6.0×–8.0×', mode: 4, defaultColor: '#ff4838' }),
+  });
+
+  function resolveOpticSlot(weaponOrId, zoomLevel = 1) {
+    if (!weaponOrId) return null;
+    if (typeof weaponOrId === 'string' && OPTIC_SLOTS.includes(weaponOrId)) {
+      return weaponOrId;
+    }
+    const id = typeof weaponOrId === 'string'
+      ? weaponOrId
+      : (weaponOrId.id || (weaponOrId.def && weaponOrId.def.id) || '');
+    const spec = SCOPE_SPECS[id];
+    const opticType = (spec && spec.opticType)
+      || (typeof weaponOrId === 'object' && (weaponOrId.opticType || (weaponOrId.def && weaponOrId.def.opticType)))
+      || '';
+    const zLvl = Number(zoomLevel) || 0;
+    if (opticType === 'holo' || id === 'p90' || id === 'vector') return 'holo';
+    if (opticType === 'aug' || opticType === 'sg553' || id === 'aug' || id === 'sg553') return 'reddot';
+    if (opticType === 'sniper' || id === 'mk14_dmr' || id === 'awp' || id === 'ssg08' || id === 'scar20' || id === 'barrett' || (typeof weaponOrId === 'object' && weaponOrId.type === 'sniper')) {
+      return zLvl >= 2 ? 'sniper2' : 'sniper1';
+    }
+    return null;
+  }
+
+  function getProfile(slotOrWeapon, zoomLevel = 1) {
+    const slot = OPTIC_SLOTS.includes(slotOrWeapon)
+      ? slotOrWeapon
+      : (resolveOpticSlot(slotOrWeapon, zoomLevel) || 'reddot');
+    const meta = OPTIC_SLOT_META[slot] || OPTIC_SLOT_META.reddot;
+    let raw = null;
+    if (typeof Settings !== 'undefined') {
+      if (typeof Settings.getOpticProfile === 'function') {
+        raw = Settings.getOpticProfile(slot);
+      } else if (Settings.data && Settings.data.opticProfiles && Settings.data.opticProfiles[slot]) {
+        raw = Settings.data.opticProfiles[slot];
+      }
+    }
+    const fallbackSens = (typeof Settings !== 'undefined' && Settings.data && Number.isFinite(Number(Settings.data.zoomSens)))
+      ? clamp(Number(Settings.data.zoomSens), 0.2, 2.5)
+      : 1.0;
+    const color = (raw && typeof raw.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.color))
+      ? raw.color.toLowerCase()
+      : meta.defaultColor;
+    const centerDot = raw && raw.centerDot !== undefined ? !!raw.centerDot : true;
+    const lineWidth = raw && Number.isFinite(Number(raw.lineWidth))
+      ? clamp(Number(raw.lineWidth), 0.5, 3.0)
+      : 1.0;
+    const sens = raw && Number.isFinite(Number(raw.sens))
+      ? clamp(Number(raw.sens), 0.2, 2.5)
+      : fallbackSens;
+    return { slot, color, centerDot, lineWidth, sens };
+  }
+
+  function getSensitivity(weaponOrId, zoomLevel = 1) {
+    const slot = resolveOpticSlot(weaponOrId, zoomLevel);
+    if (!slot) {
+      const legacy = (typeof Settings !== 'undefined' && Settings.data && Number.isFinite(Number(Settings.data.zoomSens)))
+        ? clamp(Number(Settings.data.zoomSens), 0.2, 2.5)
+        : 1.0;
+      return legacy;
+    }
+    return getProfile(slot, zoomLevel).sens;
+  }
+
+  function applyProfilesToReticles() {
+    for (let i = 0; i < RETICLE_MATS.length; i++) {
+      const m = RETICLE_MATS[i];
+      if (!m || !m.uniforms) continue;
+      const mode = m.userData ? m.userData.opticMode : 0;
+      const slot = mode >= 1.5 ? 'holo' : 'reddot';
+      const prof = getProfile(slot, 1);
+      if (m.uniforms.uColor && m.uniforms.uColor.value && typeof m.uniforms.uColor.value.set === 'function') {
+        m.uniforms.uColor.value.set(prof.color);
+      }
+      if (m.uniforms.uLineWidth) m.uniforms.uLineWidth.value = prof.lineWidth;
+      if (m.uniforms.uCenterDot) m.uniforms.uCenterDot.value = prof.centerDot ? 1.0 : 0.0;
+    }
+    if (typeof HUD !== 'undefined' && typeof HUD.invalidateScopeCache === 'function') {
+      HUD.invalidateScopeCache();
+    }
+  }
+
+  // T03 设置页实时近/远目标校准预览（纯 Canvas 2D，不改变任何弹道/准星落点，兼容左右手与任意分辨率/DPR）
+  function renderCalibrationPreview(canvas, slot = 'reddot', distanceMode = 'near', leftHand = false) {
+    const key = OPTIC_SLOTS.includes(slot) ? slot : 'reddot';
+    const dist = distanceMode === 'far' ? 'far' : 'near';
+    const lh = !!leftHand;
+    const prof = getProfile(key, key === 'sniper2' ? 2 : 1);
+    const meta = OPTIC_SLOT_META[key] || OPTIC_SLOT_META.reddot;
+    const w = (canvas && (canvas.width || (canvas.clientWidth > 0 ? canvas.clientWidth : 320))) || 320;
+    const h = (canvas && (canvas.height || (canvas.clientHeight > 0 ? canvas.clientHeight : 180))) || 180;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const result = {
+      slot: key,
+      distanceMode: dist,
+      leftHand: lh,
+      width: w,
+      height: h,
+      centerX: cx,
+      centerY: cy,
+      profile: prof,
+      ballisticOffset: { x: 0, y: 0 },
+    };
+    if (!canvas || typeof canvas.getContext !== 'function') return result;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return result;
+
+    const minDim = Math.min(w, h);
+    const pxScale = Math.max(0.75, minDim / 180);
+    const lw = Math.max(0.75, prof.lineWidth * 1.35 * pxScale);
+
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+
+    // 1. 靶场远近背景（近距 15m 亮靶墙 / 远距 48m 浅雾远靶）
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
+    if (dist === 'far') {
+      bgGrad.addColorStop(0, '#182433');
+      bgGrad.addColorStop(0.55, '#2b3949');
+      bgGrad.addColorStop(1, '#1a2028');
+    } else {
+      bgGrad.addColorStop(0, '#222b35');
+      bgGrad.addColorStop(0.55, '#3b434b');
+      bgGrad.addColorStop(1, '#23262b');
+    }
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // 2. 目标人形靶（严格对齐正中心 cx, cy，保证近/远对照与左右手持枪弹着点零偏移）
+    const zoomFactor = key === 'sniper2' ? 2.35 : key === 'sniper1' ? 1.45 : key === 'reddot' ? 1.15 : 1.0;
+    const baseTargetScale = dist === 'far' ? 0.34 : 0.92;
+    const tScale = baseTargetScale * zoomFactor * pxScale;
+    const headR = Math.max(3.5, 11 * tScale);
+    const bodyW = headR * 2.7;
+    const bodyH = headR * 3.8;
+    // 靶头精确对准中心点 (cx, cy)
+    ctx.fillStyle = dist === 'far' ? '#6a7886' : '#8592a0';
+    ctx.strokeStyle = 'rgba(12,16,22,0.7)';
+    ctx.lineWidth = Math.max(1, pxScale);
+    ctx.beginPath();
+    ctx.arc(cx, cy, headR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillRect(cx - bodyW * 0.5, cy + headR * 1.05, bodyW, bodyH);
+    // 头部靶心微环
+    ctx.strokeStyle = 'rgba(255,215,120,0.45)';
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(1.5, headR * 0.45), 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 3. 镜框外罩（区分红点圆环 / 全息方框 / 狙击全黑遮罩，左右手持枪仅镜像外部旋钮位置，绝不偏移镜心）
+    const sideSign = lh ? -1 : 1;
+    const scopeR = minDim * 0.43;
+    if (key === 'sniper1' || key === 'sniper2') {
+      ctx.fillStyle = 'rgba(5, 7, 10, 0.92)';
+      ctx.beginPath();
+      ctx.rect(0, 0, w, h);
+      ctx.arc(cx, cy, scopeR, 0, Math.PI * 2, true);
+      ctx.fill('evenodd');
+      ctx.strokeStyle = '#1e2632';
+      ctx.lineWidth = Math.max(2, 3 * pxScale);
+      ctx.beginPath();
+      ctx.arc(cx, cy, scopeR, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (key === 'holo') {
+      const hw = minDim * 0.46;
+      const hh = minDim * 0.36;
+      ctx.strokeStyle = '#1d2430';
+      ctx.lineWidth = Math.max(3, 5 * pxScale);
+      ctx.strokeRect(cx - hw, cy - hh, hw * 2, hh * 2);
+      // 侧方亮度键（随左右手镜像，镜心不变）
+      ctx.fillStyle = '#2d3748';
+      ctx.fillRect(cx + sideSign * (hw + 2 * pxScale) - 3 * pxScale, cy - 8 * pxScale, 6 * pxScale, 16 * pxScale);
+    } else {
+      ctx.strokeStyle = '#1b222c';
+      ctx.lineWidth = Math.max(3, 4.5 * pxScale);
+      ctx.beginPath();
+      ctx.arc(cx, cy, scopeR, 0, Math.PI * 2);
+      ctx.stroke();
+      // 侧方风偏旋钮（随左右手镜像，镜心不变）
+      ctx.fillStyle = '#2b3442';
+      ctx.fillRect(cx + sideSign * (scopeR + 1 * pxScale) - 3 * pxScale, cy - 6 * pxScale, 6 * pxScale, 12 * pxScale);
+    }
+
+    // 4. 绘制对应槽位分划（颜色 / 中心点 / 线宽即时生效）
+    ctx.strokeStyle = prof.color;
+    ctx.fillStyle = prof.color;
+    ctx.lineCap = 'round';
+
+    if (key === 'reddot') {
+      const gap = 12 * pxScale;
+      const len = 26 * pxScale;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      ctx.moveTo(cx - gap - len, cy); ctx.lineTo(cx - gap, cy);
+      ctx.moveTo(cx + gap, cy); ctx.lineTo(cx + gap + len, cy);
+      ctx.moveTo(cx, cy + gap); ctx.lineTo(cx, cy + gap + len);
+      ctx.stroke();
+      if (prof.centerDot) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(1.5, lw * 1.15), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (key === 'holo') {
+      const ringR = 22 * pxScale;
+      ctx.lineWidth = lw;
+      const gapAng = 0.24;
+      for (let q = 0; q < 4; q++) {
+        const a0 = q * Math.PI * 0.5 + gapAng;
+        const a1 = (q + 1) * Math.PI * 0.5 - gapAng;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringR, a0, a1);
+        ctx.stroke();
+      }
+      if (prof.centerDot) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(1.5, lw * 1.15), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      // sniper1 / sniper2 密位十字线（二档更精细加密刻度）
+      const thickOuter = lw * 1.75;
+      const innerR = scopeR * (key === 'sniper2' ? 0.52 : 0.42);
+      ctx.lineWidth = lw * 0.85;
+      ctx.beginPath();
+      ctx.moveTo(cx - scopeR, cy); ctx.lineTo(cx + scopeR, cy);
+      ctx.moveTo(cx, cy - scopeR); ctx.lineTo(cx, cy + scopeR);
+      ctx.stroke();
+      // 外侧加粗双工柱
+      ctx.lineWidth = thickOuter;
+      ctx.beginPath();
+      ctx.moveTo(cx - scopeR, cy); ctx.lineTo(cx - innerR, cy);
+      ctx.moveTo(cx + innerR, cy); ctx.lineTo(cx + scopeR, cy);
+      ctx.moveTo(cx, cy + innerR); ctx.lineTo(cx, cy + scopeR);
+      ctx.stroke();
+      // 密位刻度
+      const ticks = key === 'sniper2' ? 6 : 4;
+      const step = innerR / (ticks + 1);
+      ctx.lineWidth = Math.max(0.8, lw * 0.75);
+      for (let i = 1; i <= ticks; i++) {
+        const t = i * step;
+        const tw = (i % 2 === 0 ? 4.5 : 2.6) * pxScale;
+        ctx.beginPath();
+        ctx.moveTo(cx - tw, cy + t); ctx.lineTo(cx + tw, cy + t);
+        ctx.moveTo(cx - t, cy - tw * 0.7); ctx.lineTo(cx - t, cy + tw * 0.7);
+        ctx.moveTo(cx + t, cy - tw * 0.7); ctx.lineTo(cx + t, cy + tw * 0.7);
+        ctx.stroke();
+      }
+      if (prof.centerDot) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(1.4, lw * 1.05), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 5. 角标信息（不遮挡镜心）
+    ctx.fillStyle = 'rgba(220, 234, 248, 0.86)';
+    ctx.font = `${Math.max(10, Math.round(11 * pxScale))}px sans-serif`;
+    ctx.textAlign = 'left';
+    ctx.fillText(`${meta.label} · ${dist === 'far' ? '远靶 48m' : '近靶 15m'}`, 8, 16 * pxScale);
+    ctx.textAlign = 'right';
+    ctx.fillText(`灵敏度 ${prof.sens.toFixed(2)}× · ${lh ? '左手' : '右手'}`, w - 8, 16 * pxScale);
+    ctx.restore();
+    return result;
+  }
+
+  if (typeof Settings !== 'undefined' && typeof Settings.onChange === 'function') {
+    Settings.onChange(() => applyProfilesToReticles());
+  }
+
   // 各武器光学/狙击分划规格表（供 ViewModel、HUD 高清 Canvas 狙击镜与后处理统一读取）
   const SCOPE_SPECS = {
     aug: {
@@ -358,14 +634,18 @@ const Optics = (() => {
     if (existing) {
       return existing;
     }
+    const slot = mode >= 1.5 ? 'holo' : 'reddot';
+    const initProf = getProfile(slot, 1);
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         uAds: { value: 0.0 },
         uBlur: { value: 0.0 },
         uParallax: { value: new THREE.Vector2(0, 0) },
         uMode: { value: mode },
-        uColor: { value: new THREE.Color(colorHex || 0x4cff8a) },
+        uColor: { value: new THREE.Color(initProf.color || colorHex || 0x4cff8a) },
         uAccent: { value: new THREE.Color(accentHex || 0xc8ffdc) },
+        uLineWidth: { value: initProf.lineWidth },
+        uCenterDot: { value: initProf.centerDot ? 1.0 : 0.0 },
       },
       vertexShader: `
         varying vec2 vUv;
@@ -382,6 +662,8 @@ const Optics = (() => {
         uniform float uMode;
         uniform vec3 uColor;
         uniform vec3 uAccent;
+        uniform float uLineWidth;
+        uniform float uCenterDot;
         varying vec2 vUv;
 
         float segDist(vec2 p, vec2 a, vec2 b) {
@@ -411,9 +693,10 @@ const Optics = (() => {
           float r = length(p);
           float blur = clamp(uBlur, 0.0, 1.0);
           float aa = max(0.002, px * (0.85 + blur * 0.6));
-          float w = max(0.0022, px * 0.54);
-          float dotR = max(0.007, 1.38 * px);
-          float d = r - dotR;
+          float lwMul = clamp(uLineWidth, 0.5, 3.0);
+          float w = max(0.0022, px * 0.54) * lwMul;
+          float dotR = max(0.007, 1.38 * px) * (0.7 + 0.3 * lwMul);
+          float d = uCenterDot > 0.5 ? (r - dotR) : 10.0;
           if (uMode < 0.5) {
             // AUG 采用三条断开的细短线，目标头部上方留空。
             vec2 q = vec2(abs(p.x), p.y);
@@ -423,7 +706,8 @@ const Optics = (() => {
           } else if (uMode < 1.5) {
             // SG 553 红尖顶，尖端在光轴上，保留两条短距离参考线。
             vec2 q = vec2(abs(p.x), p.y);
-            d = segDist(q, vec2(0.0), vec2(0.060, -0.058)) - w * 1.45;
+            float chev = segDist(q, vec2(0.0), vec2(0.060, -0.058)) - w * 1.45;
+            d = min(d, chev);
             d = min(d, segDist(q, vec2(0.0, -0.16), vec2(0.044, -0.16)) - w);
             d = min(d, segDist(q, vec2(0.0, -0.25), vec2(0.027, -0.25)) - w);
           } else {
@@ -854,6 +1138,13 @@ const Optics = (() => {
 
   return {
     SCOPE_SPECS,
+    OPTIC_SLOTS,
+    OPTIC_SLOT_META,
+    resolveOpticSlot,
+    getProfile,
+    getSensitivity,
+    applyProfilesToReticles,
+    renderCalibrationPreview,
     build,
     buildAugOptic,
     buildSg553Optic,

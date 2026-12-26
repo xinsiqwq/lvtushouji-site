@@ -1,0 +1,426 @@
+{
+  "generatedAt": "2026-12-24T05:52:47.625Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "totalSwitches": 38,
+  "loops": 2,
+  "allGlZero": true,
+  "summary": {
+    "loop1EndGeos": 77,
+    "loop2EndGeos": 77,
+    "geoDeltaLoop1ToLoop2": 0,
+    "loop1EndTex": 110,
+    "loop2EndTex": 110,
+    "texDeltaLoop1ToLoop2": 0,
+    "maxGeosLoop1": 214,
+    "maxGeosLoop2": 214,
+    "maxTexLoop1": 110,
+    "maxTexLoop2": 110,
+    "boundedNoUnboundedLeak": true
+  },
+  "l01Visual": {
+    "file": "l01-wet-silhouette.webp",
+    "bytes": 177984,
+    "meanLum": 170.4,
+    "stdLum": 57.9,
+    "glError": 0
+  },
+  "l02Visual": {
+    "fogDensity": 0.0046,
+    "ct": {
+      "file": "l02-snow-fog-ct.webp",
+      "bytes": 34472,
+      "meanLum": 201.3,
+      "stdLum": 31.9,
+      "glError": 0
+    },
+    "t": {
+      "file": "l02-snow-fog-t.webp",
+      "bytes": 27090,
+      "meanLum": 222.4,
+      "stdLum": 30.9,
+      "glError": 0
+    }
+  },
+  "switches": [
+    {
+      "switchNum": 1,
+      "loop": 1,
+      "mapId": "dust",
+      "glError": 0,
+      "geometries": 153,
+      "textures": 99,
+      "programs": 68,
+      "jsHeapMB": 103.18
+    },
+    {
+      "switchNum": 2,
+      "loop": 1,
+      "mapId": "frost",
+      "glError": 0,
+      "geometries": 145,
+      "textures": 99,
+      "programs": 67,
+      "jsHeapMB": 120.08
+    },
+    {
+      "switchNum": 3,
+      "loop": 1,
+      "mapId": "harbor",
+      "glError": 0,
+      "geometries": 133,
+      "textures": 100,
+      "programs": 68,
+      "jsHeapMB": 172.91
+    },
+    {
+      "switchNum": 4,
+      "loop": 1,
+      "mapId": "mars",
+      "glError": 0,
+      "geometries": 133,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 194.21
+    },
+    {
+      "switchNum": 5,
+      "loop": 1,
+      "mapId": "ship",
+      "glError": 0,
+      "geometries": 71,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 216.64
+    },
+    {
+      "switchNum": 6,
+      "loop": 1,
+      "mapId": "skyline",
+      "glError": 0,
+      "geometries": 214,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 219.46
+    },
+    {
+      "switchNum": 7,
+      "loop": 1,
+      "mapId": "biolab",
+      "glError": 0,
+      "geometries": 171,
+      "textures": 109,
+      "programs": 69,
+      "jsHeapMB": 248.54
+    },
+    {
+      "switchNum": 8,
+      "loop": 1,
+      "mapId": "orbital",
+      "glError": 0,
+      "geometries": 175,
+      "textures": 110,
+      "programs": 72,
+      "jsHeapMB": 254.81
+    },
+    {
+      "switchNum": 9,
+      "loop": 1,
+      "mapId": "citadel",
+      "glError": 0,
+      "geometries": 97,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 255.65
+    },
+    {
+      "switchNum": 10,
+      "loop": 1,
+      "mapId": "iwanna",
+      "glError": 0,
+      "geometries": 166,
+      "textures": 110,
+      "programs": 70,
+      "jsHeapMB": 263.76
+    },
+    {
+      "switchNum": 11,
+      "loop": 1,
+      "mapId": "neon_harbor",
+      "glError": 0,
+      "geometries": 89,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 270.13
+    },
+    {
+      "switchNum": 12,
+      "loop": 1,
+      "mapId": "polar_outpost",
+      "glError": 0,
+      "geometries": 80,
+      "textures": 109,
+      "programs": 66,
+      "jsHeapMB": 288.15
+    },
+    {
+      "switchNum": 13,
+      "loop": 1,
+      "mapId": "abandoned_mall",
+      "glError": 0,
+      "geometries": 84,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 296.13
+    },
+    {
+      "switchNum": 14,
+      "loop": 1,
+      "mapId": "subway_station",
+      "glError": 0,
+      "geometries": 72,
+      "textures": 109,
+      "programs": 66,
+      "jsHeapMB": 321.5
+    },
+    {
+      "switchNum": 15,
+      "loop": 1,
+      "mapId": "island_resort",
+      "glError": 0,
+      "geometries": 69,
+      "textures": 109,
+      "programs": 65,
+      "jsHeapMB": 321.68
+    },
+    {
+      "switchNum": 16,
+      "loop": 1,
+      "mapId": "foundry_factory",
+      "glError": 0,
+      "geometries": 64,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 319.52
+    },
+    {
+      "switchNum": 17,
+      "loop": 1,
+      "mapId": "ancient_courtyard",
+      "glError": 0,
+      "geometries": 63,
+      "textures": 109,
+      "programs": 64,
+      "jsHeapMB": 329.9
+    },
+    {
+      "switchNum": 18,
+      "loop": 1,
+      "mapId": "abyssal_base",
+      "glError": 0,
+      "geometries": 91,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 342.07
+    },
+    {
+      "switchNum": 19,
+      "loop": 1,
+      "mapId": "lost_station",
+      "glError": 0,
+      "geometries": 77,
+      "textures": 110,
+      "programs": 69,
+      "jsHeapMB": 358.13
+    },
+    {
+      "switchNum": 20,
+      "loop": 2,
+      "mapId": "dust",
+      "glError": 0,
+      "geometries": 153,
+      "textures": 109,
+      "programs": 68,
+      "jsHeapMB": 379.37
+    },
+    {
+      "switchNum": 21,
+      "loop": 2,
+      "mapId": "frost",
+      "glError": 0,
+      "geometries": 145,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 128.67
+    },
+    {
+      "switchNum": 22,
+      "loop": 2,
+      "mapId": "harbor",
+      "glError": 0,
+      "geometries": 133,
+      "textures": 109,
+      "programs": 68,
+      "jsHeapMB": 178.91
+    },
+    {
+      "switchNum": 23,
+      "loop": 2,
+      "mapId": "mars",
+      "glError": 0,
+      "geometries": 133,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 190.94
+    },
+    {
+      "switchNum": 24,
+      "loop": 2,
+      "mapId": "ship",
+      "glError": 0,
+      "geometries": 71,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 189.26
+    },
+    {
+      "switchNum": 25,
+      "loop": 2,
+      "mapId": "skyline",
+      "glError": 0,
+      "geometries": 214,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 204.82
+    },
+    {
+      "switchNum": 26,
+      "loop": 2,
+      "mapId": "biolab",
+      "glError": 0,
+      "geometries": 171,
+      "textures": 109,
+      "programs": 69,
+      "jsHeapMB": 230.58
+    },
+    {
+      "switchNum": 27,
+      "loop": 2,
+      "mapId": "orbital",
+      "glError": 0,
+      "geometries": 175,
+      "textures": 110,
+      "programs": 72,
+      "jsHeapMB": 242.8
+    },
+    {
+      "switchNum": 28,
+      "loop": 2,
+      "mapId": "citadel",
+      "glError": 0,
+      "geometries": 97,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 250.24
+    },
+    {
+      "switchNum": 29,
+      "loop": 2,
+      "mapId": "iwanna",
+      "glError": 0,
+      "geometries": 166,
+      "textures": 110,
+      "programs": 70,
+      "jsHeapMB": 256.35
+    },
+    {
+      "switchNum": 30,
+      "loop": 2,
+      "mapId": "neon_harbor",
+      "glError": 0,
+      "geometries": 89,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 259.23
+    },
+    {
+      "switchNum": 31,
+      "loop": 2,
+      "mapId": "polar_outpost",
+      "glError": 0,
+      "geometries": 80,
+      "textures": 109,
+      "programs": 66,
+      "jsHeapMB": 277.4
+    },
+    {
+      "switchNum": 32,
+      "loop": 2,
+      "mapId": "abandoned_mall",
+      "glError": 0,
+      "geometries": 84,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 285.43
+    },
+    {
+      "switchNum": 33,
+      "loop": 2,
+      "mapId": "subway_station",
+      "glError": 0,
+      "geometries": 72,
+      "textures": 109,
+      "programs": 66,
+      "jsHeapMB": 310.74
+    },
+    {
+      "switchNum": 34,
+      "loop": 2,
+      "mapId": "island_resort",
+      "glError": 0,
+      "geometries": 69,
+      "textures": 109,
+      "programs": 65,
+      "jsHeapMB": 310.81
+    },
+    {
+      "switchNum": 35,
+      "loop": 2,
+      "mapId": "foundry_factory",
+      "glError": 0,
+      "geometries": 64,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 308.94
+    },
+    {
+      "switchNum": 36,
+      "loop": 2,
+      "mapId": "ancient_courtyard",
+      "glError": 0,
+      "geometries": 63,
+      "textures": 109,
+      "programs": 64,
+      "jsHeapMB": 319.92
+    },
+    {
+      "switchNum": 37,
+      "loop": 2,
+      "mapId": "abyssal_base",
+      "glError": 0,
+      "geometries": 91,
+      "textures": 109,
+      "programs": 67,
+      "jsHeapMB": 95.21
+    },
+    {
+      "switchNum": 38,
+      "loop": 2,
+      "mapId": "lost_station",
+      "glError": 0,
+      "geometries": 77,
+      "textures": 110,
+      "programs": 69,
+      "jsHeapMB": 84.55
+    }
+  ]
+}

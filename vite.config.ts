@@ -110,6 +110,15 @@ function sandstormBundlePlugin(): Plugin {
       if (!fs.existsSync(htmlPath)) return;
 
       const html = fs.readFileSync(htmlPath, 'utf8');
+      const styleTagRe = /<link\b[^>]*\bhref=["'](css\/[^"']+\.css)["'][^>]*>/gi;
+      const styleMatches = [...html.matchAll(styleTagRe)];
+      const cssSrcs = styleMatches.map((m) => m[1]!);
+      if (!cssSrcs.includes('css/style.css')) {
+        throw new Error(
+          '[sandstorm-script-bundle] Failed to match required Sandstorm stylesheet css/style.css in index.html',
+        );
+      }
+
       const scriptTagRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/gi;
       const scriptMatches = [...html.matchAll(scriptTagRe)];
       const libMatches = scriptMatches.filter((m) => m[1]!.startsWith('lib/'));
@@ -126,6 +135,9 @@ function sandstormBundlePlugin(): Plugin {
         );
       }
 
+      const rawCssCode = cssSrcs
+        .map((rel) => fs.readFileSync(path.join(sandstormDir, rel), 'utf8'))
+        .join('\n');
       const rawLibCode = libSrcs
         .map((rel) => fs.readFileSync(path.join(sandstormDir, rel), 'utf8'))
         .join('\n;\n');
@@ -138,7 +150,11 @@ function sandstormBundlePlugin(): Plugin {
           })
           .join('\n;\n');
 
-      const [minLib, minApp] = await Promise.all([
+      const [minCss, minLib, minApp] = await Promise.all([
+        transformWithEsbuild(rawCssCode, 'sandstorm-style.css', {
+          loader: 'css',
+          minify: true,
+        }),
         transformWithEsbuild(rawLibCode, 'sandstorm-lib.js', {
           loader: 'js',
           minify: true,
@@ -152,31 +168,36 @@ function sandstormBundlePlugin(): Plugin {
           legalComments: 'none',
         }),
       ]);
+      const cssCode = minCss.code;
       const libCode = minLib.code;
       const appCode = minApp.code;
 
+      const cssHash = crypto.createHash('sha256').update(cssCode).digest('hex').slice(0, 8);
       const libHash = crypto.createHash('sha256').update(libCode).digest('hex').slice(0, 8);
       const appHash = crypto.createHash('sha256').update(appCode).digest('hex').slice(0, 8);
+      const cssFile = `bundle-style.${cssHash}.css`;
       const libFile = `bundle-lib.${libHash}.js`;
       const appFile = `bundle-app.${appHash}.js`;
 
+      fs.writeFileSync(path.join(sandstormDir, cssFile), cssCode, 'utf8');
       fs.writeFileSync(path.join(sandstormDir, libFile), libCode, 'utf8');
       fs.writeFileSync(path.join(sandstormDir, appFile), appCode, 'utf8');
 
-      // Minify sandstorm/css/style.css in place for production output
-      const sandstormStylePath = path.join(sandstormDir, 'css', 'style.css');
-      if (fs.existsSync(sandstormStylePath)) {
-        const rawStyle = fs.readFileSync(sandstormStylePath, 'utf8');
-        const minStyle = await transformWithEsbuild(rawStyle, 'style.css', {
-          loader: 'css',
-          minify: true,
-        });
-        fs.writeFileSync(sandstormStylePath, minStyle.code, 'utf8');
+      // Replace matched <link href="css/..."> and <script> tags cleanly even if attributes/whitespace vary
+      let cssInjected = false;
+      const htmlWithHashedCss = html.replace(styleTagRe, (full) => {
+        if (!cssInjected) {
+          cssInjected = true;
+          return `<link rel="stylesheet" href="${cssFile}">`;
+        }
+        return '';
+      });
+      if (!cssInjected) {
+        throw new Error('[sandstorm-script-bundle] Failed to inject hashed stylesheet tag into index.html');
       }
 
-      // Replace matched <script> tags cleanly even if attributes/whitespace vary
       let injected = false;
-      let nextHtml = html.replace(scriptTagRe, (full, src: string) => {
+      let nextHtml = htmlWithHashedCss.replace(scriptTagRe, (full, src: string) => {
         if (!src.startsWith('lib/') && !src.startsWith('js/')) return full;
         if (!injected) {
           injected = true;
@@ -195,8 +216,8 @@ function sandstormBundlePlugin(): Plugin {
       }
       fs.writeFileSync(htmlPath, nextHtml.replace(/\n{3,}/g, '\n\n'), 'utf8');
 
-      // Prune redundant already-bundled loose scripts from dist/client/sandstorm while keeping
-      // every script referenced by glb-preview.html and the background Worker (js/bg-pump.js).
+      // Prune redundant already-bundled loose scripts & stylesheets from dist/client/sandstorm while keeping
+      // every asset referenced by glb-preview.html and the background Worker (js/bg-pump.js).
       const keepRel = new Set<string>(['js/bg-pump.js', 'js/glb-preview.js']);
       const previewHtmlPath = path.join(sandstormDir, 'glb-preview.html');
       if (fs.existsSync(previewHtmlPath)) {
@@ -209,8 +230,11 @@ function sandstormBundlePlugin(): Plugin {
         for (const m of previewHtml.matchAll(scriptTagRe)) {
           if (m[1]) keepRel.add(m[1]);
         }
+        for (const m of previewHtml.matchAll(styleTagRe)) {
+          if (m[1]) keepRel.add(m[1]);
+        }
       }
-      for (const rel of [...libSrcs, ...appSrcs]) {
+      for (const rel of [...cssSrcs, ...libSrcs, ...appSrcs]) {
         if (keepRel.has(rel)) continue;
         const abs = path.join(sandstormDir, rel);
         if (fs.existsSync(abs)) {

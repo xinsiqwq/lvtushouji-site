@@ -1,0 +1,13 @@
+#12 {"matchOver":false,"rounds":1,"samples":96,"visible":5,"bytes":73682,"limit":65536}
+#12 {"matchOver":true,"rounds":1,"samples":96,"visible":10,"bytes":142994,"limit":65536}
+#02 0 []
+#02 0.05 []
+#02 0.1 [{"id":"6","name":"P5","team":"T","x":9,"y":1,"z":3,"yaw":0,"alive":true,"hp":100,"hasC4":false,"weaponId":"","spotted":true}]
+#09 host [
+  { id: 'A', age: 4, remaining: 3.5 },
+  { id: 'B', age: 1, remaining: 6.5 }
+]
+#09 mirror [
+  { id: 'A', age: 4, remaining: 3.5 },
+  { id: 'B', age: 1, remaining: 6.5 }
+]

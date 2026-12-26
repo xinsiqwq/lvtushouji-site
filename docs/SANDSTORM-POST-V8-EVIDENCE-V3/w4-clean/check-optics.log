@@ -1,0 +1,105 @@
+1366 {
+  mode: 'comp',
+  kit: {
+    enabled: true,
+    rule: 'sameLoadout',
+    round: 1,
+    kitId: 'shotgun01',
+    kitVersion: 1,
+    buyLocked: true
+  },
+  actors: 10,
+  gear: [ 'xm1014/p250/7/100/true' ],
+  buy: false,
+  card: '同装对决 · 第 1 回合 · 近战破点\n' +
+    'shotgun01 v1\n' +
+    'XM1014 · P250 · 头盔+防弹衣 · smoke/he\n' +
+    '同装对决 · 本回合禁止购买',
+  glass: 14
+}
+swap [ 'CT', 'T', 'shotgun01', 'rifle01', 2 ]
+optic 1366 vector 1 [ 'vector', 1, '43.48', false, 0 ]
+optic 1366 p90 1 [ 'p90', 1, '43.48', false, 0 ]
+optic 1366 aug 1 [ 'aug', 1, '36.95', false, 0 ]
+optic 1366 sg553 1 [ 'sg553', 1, '24.27', false, 0 ]
+optic 1366 ssg08 1 [ 'ssg08', 1, '30.51', true, 0 ]
+optic 1366 ssg08 2 [ 'ssg08', 2, '11.28', true, 0 ]
+optic 1366 awp 1 [ 'awp', 1, '30.54', true, 0 ]
+optic 1366 awp 2 [ 'awp', 2, '9.01', true, 0 ]
+optic 1366 scar20 1 [ 'scar20', 1, '30.54', true, 0 ]
+optic 1366 scar20 2 [ 'scar20', 2, '11.28', true, 0 ]
+optic 1366 barrett 1 [ 'barrett', 1, '27.39', true, 0 ]
+optic 1366 barrett 2 [ 'barrett', 2, '7.51', true, 0 ]
+optic 1366 mk14_dmr 1 [ 'mk14_dmr', 1, '43.48', false, 0 ]
+optic 1366 mk14_dmr 2 [ 'mk14_dmr', 2, '16.59', false, 0 ]
+optic 1366 crossbow 1 [ 'crossbow', 1, '40.18', false, 0 ]
+1920 {
+  mode: 'retake',
+  kit: {
+    enabled: true,
+    rule: 'sameLoadout',
+    round: 1,
+    kitId: 'shotgun01',
+    kitVersion: 1,
+    buyLocked: true
+  },
+  actors: 10,
+  gear: [ 'xm1014/p250/7/100/true' ],
+  buy: false,
+  card: '同装对决 · 第 1 回合 · 近战破点\n' +
+    'shotgun01 v1\n' +
+    'XM1014 · P250 · 头盔+防弹衣 · smoke/he\n' +
+    '同装对决 · 本回合禁止购买',
+  glass: 14
+}
+swap [ 'CT', 'T', 'shotgun01', 'pistol01', 2 ]
+optic 1920 vector 1 [ 'vector', 1, '43.48', false, 0 ]
+optic 1920 p90 1 [ 'p90', 1, '43.48', false, 0 ]
+optic 1920 aug 1 [ 'aug', 1, '36.95', false, 0 ]
+optic 1920 sg553 1 [ 'sg553', 1, '24.27', false, 0 ]
+optic 1920 ssg08 1 [ 'ssg08', 1, '30.52', true, 0 ]
+optic 1920 ssg08 2 [ 'ssg08', 2, '11.28', true, 0 ]
+optic 1920 awp 1 [ 'awp', 1, '30.54', true, 0 ]
+optic 1920 awp 2 [ 'awp', 2, '9.01', true, 0 ]
+optic 1920 scar20 1 [ 'scar20', 1, '30.54', true, 0 ]
+optic 1920 scar20 2 [ 'scar20', 2, '11.28', true, 0 ]
+optic 1920 barrett 1 [ 'barrett', 1, '27.39', true, 0 ]
+optic 1920 barrett 2 [ 'barrett', 2, '7.51', true, 0 ]
+optic 1920 mk14_dmr 1 [ 'mk14_dmr', 1, '43.48', false, 0 ]
+optic 1920 mk14_dmr 2 [ 'mk14_dmr', 2, '16.59', false, 0 ]
+optic 1920 crossbow 1 [ 'crossbow', 1, '40.18', false, 0 ]
+844 {
+  mode: 'wingman',
+  kit: {
+    enabled: true,
+    rule: 'sameLoadout',
+    round: 1,
+    kitId: 'rifle01',
+    kitVersion: 1,
+    buyLocked: true
+  },
+  actors: 4,
+  gear: [ 'ak47/p250/30/100/true' ],
+  buy: false,
+  card: '同装对决 · 第 1 回合 · 步枪标配\n' +
+    'rifle01 v1\n' +
+    'AK-47 · P250 · 头盔+防弹衣 · smoke/flash\n' +
+    '同装对决 · 本回合禁止购买',
+  glass: 14
+}
+swap [ 'CT', 'T', 'rifle01', 'sniper01', 2 ]
+optic 844 vector 1 [ 'vector', 1, '43.48', false, 0 ]
+optic 844 p90 1 [ 'p90', 1, '43.48', false, 0 ]
+optic 844 aug 1 [ 'aug', 1, '36.95', false, 0 ]
+optic 844 sg553 1 [ 'sg553', 1, '24.27', false, 0 ]
+optic 844 ssg08 1 [ 'ssg08', 1, '30.52', true, 0 ]
+optic 844 ssg08 2 [ 'ssg08', 2, '11.28', true, 0 ]
+optic 844 awp 1 [ 'awp', 1, '30.54', true, 0 ]
+optic 844 awp 2 [ 'awp', 2, '9.01', true, 0 ]
+optic 844 scar20 1 [ 'scar20', 1, '30.54', true, 0 ]
+optic 844 scar20 2 [ 'scar20', 2, '11.28', true, 0 ]
+optic 844 barrett 1 [ 'barrett', 1, '27.39', true, 0 ]
+optic 844 barrett 2 [ 'barrett', 2, '7.51', true, 0 ]
+optic 844 mk14_dmr 1 [ 'mk14_dmr', 1, '43.48', false, 0 ]
+optic 844 mk14_dmr 2 [ 'mk14_dmr', 2, '16.59', false, 0 ]
+optic 844 crossbow 1 [ 'crossbow', 1, '40.18', false, 0 ]

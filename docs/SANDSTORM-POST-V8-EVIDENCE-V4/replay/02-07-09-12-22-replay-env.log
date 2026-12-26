@@ -1,0 +1,6 @@
+# Findings #02 / #07 / #09 / #12 / #22 — Replay Side-Swap, Fire/Ext Causal Order, Legacy Fire Patch, Shot Dedup & Knife Endpoints
+# Source tests: tests/unit/sandstorm-postv8-v4-modules.test.ts (7 tests) + tests/unit/sandstorm-postv8-v4-net-game.test.ts (9 tests) + rw1-proto
+# Evidence tier: 单元测试 + VM/模拟传输 + 真实浏览器 (browser/replay-browser.log)
+ [32m鉁?[39m [30m[42m assets [49m[39m tests/unit/sandstorm-postv8-v4-modules.test.ts [2m([22m[2m7 tests[22m[2m)[22m[33m 508[2mms[22m[39m
+ [32m鉁?[39m [30m[42m assets [49m[39m tests/unit/sandstorm-postv8-rw1-proto.test.ts [2m([22m[2m10 tests[22m[2m)[22m[33m 821[2mms[22m[39m
+ [32m鉁?[39m [30m[42m assets [49m[39m tests/unit/sandstorm-postv8-v4-net-game.test.ts [2m([22m[2m9 tests[22m[2m)[22m[33m 10292[2mms[22m[39m

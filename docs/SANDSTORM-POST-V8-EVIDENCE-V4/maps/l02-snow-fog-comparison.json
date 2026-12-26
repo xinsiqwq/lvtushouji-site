@@ -1,0 +1,71 @@
+{
+  "generatedAt": "2026-12-24T12:09:43.972Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "mapId": "polar_outpost",
+  "fogDensity": 0.0046,
+  "distanceM": 20,
+  "identicalTargetModel": "Models.Humanoid(T)+ak47",
+  "allGlZero": true,
+  "files": {
+    "ct": {
+      "file": "l02-snow-fog-ct-20m.webp",
+      "bytes": 47416
+    },
+    "t": {
+      "file": "l02-snow-fog-t-20m.webp",
+      "bytes": 36962
+    },
+    "sideBySide": {
+      "file": "l02-snow-fog-side-by-side.webp",
+      "bytes": 33124
+    }
+  },
+  "ct": {
+    "glError": 0,
+    "frameMeanLum": 204.5,
+    "screenBBoxPx": {
+      "x0": 631,
+      "y0": 338,
+      "x1": 649,
+      "y1": 397,
+      "width": 18,
+      "height": 59
+    },
+    "targetSamples": 611,
+    "bgSamples": 4386,
+    "targetMeanLum": 193.03,
+    "bgMeanLum": 225.16,
+    "luminanceDiff": 32.13,
+    "weberContrast": 0.1427,
+    "michelsonContrast": 0.0768,
+    "rgbColorDistance": 66.72
+  },
+  "t": {
+    "glError": 0,
+    "frameMeanLum": 223.9,
+    "screenBBoxPx": {
+      "x0": 631,
+      "y0": 338,
+      "x1": 649,
+      "y1": 397,
+      "width": 18,
+      "height": 59
+    },
+    "targetSamples": 611,
+    "bgSamples": 4386,
+    "targetMeanLum": 199.12,
+    "bgMeanLum": 222.77,
+    "luminanceDiff": 23.65,
+    "weberContrast": 0.1061,
+    "michelsonContrast": 0.056,
+    "rgbColorDistance": 41.14
+  },
+  "symmetrySummary": {
+    "weberContrastDelta": 0.0366,
+    "luminanceDiffDelta": 8.48,
+    "bgMeanLumDelta": 2.39,
+    "bothEndsVisible": true
+  },
+  "pageErrors": 0,
+  "consoleErrors": 0
+}

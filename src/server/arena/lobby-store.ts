@@ -4,6 +4,11 @@ import {
   type ArenaRegionHint,
 } from '../../shared/types';
 import {
+  SANDSTORM_MAX_ACTIVE_NADES,
+  sanitizeSniperDuelRules,
+  type SandstormSniperDuelRules,
+} from '../../shared/sandstorm-catalog';
+import {
   ensureSchema,
 } from '../db/schema';
 
@@ -27,6 +32,13 @@ export type ArenaLobbySummaryV65 = ArenaLobbySummary & {
   region?: ArenaRegionHint;
   ctSize?: number;
   tSize?: number;
+  sameLoadout?: boolean;
+  kitVersion?: number;
+  extendedKits?: boolean;
+  infiniteNades?: boolean;
+  maxActiveNades?: number;
+  sniperDuel?: SandstormSniperDuelRules;
+  activeRuleTags?: string[];
   allVsAi?: boolean;
   startMoney?: number;
   halftimeSwap?: boolean;
@@ -36,6 +48,13 @@ export type ArenaLobbySummaryV65 = ArenaLobbySummary & {
 export type RoomExtendedRules = {
   ctSize?: number;
   tSize?: number;
+  sameLoadout?: boolean;
+  kitVersion?: number;
+  extendedKits?: boolean;
+  infiniteNades?: boolean;
+  maxActiveNades?: number;
+  sniperDuel?: SandstormSniperDuelRules;
+  activeRuleTags?: string[];
   allVsAi?: boolean;
   startMoney?: number;
   halftimeSwap?: boolean;
@@ -53,6 +72,43 @@ export function sanitizeRoomExtendedRules(raw: unknown): RoomExtendedRules {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
   const out: RoomExtendedRules = {};
+  if (typeof obj.sameLoadout === 'boolean') {
+    out.sameLoadout = obj.sameLoadout;
+    if (obj.sameLoadout && typeof obj.kitVersion === 'number') out.kitVersion = obj.kitVersion;
+  }
+  if (typeof obj.extendedKits === 'boolean') {
+    out.extendedKits = obj.extendedKits;
+  }
+  if (typeof obj.infiniteNades === 'boolean') {
+    out.infiniteNades = obj.infiniteNades;
+    if (obj.infiniteNades) {
+      const rawCap = Number(obj.maxActiveNades);
+      out.maxActiveNades =
+        Number.isInteger(rawCap) && rawCap >= 1 && rawCap <= SANDSTORM_MAX_ACTIVE_NADES
+          ? rawCap
+          : SANDSTORM_MAX_ACTIVE_NADES;
+    }
+  } else if (
+    typeof obj.maxActiveNades === 'number' &&
+    Number.isInteger(obj.maxActiveNades) &&
+    obj.maxActiveNades >= 1 &&
+    obj.maxActiveNades <= SANDSTORM_MAX_ACTIVE_NADES
+  ) {
+    out.maxActiveNades = obj.maxActiveNades;
+  }
+  if (obj.sniperDuel && typeof obj.sniperDuel === 'object' && !Array.isArray(obj.sniperDuel)) {
+    out.sniperDuel = sanitizeSniperDuelRules(obj.sniperDuel);
+  }
+  if (Array.isArray(obj.activeRuleTags)) {
+    const cleanTags = obj.activeRuleTags
+      .filter((t): t is string => typeof t === 'string')
+      .map((t) => t.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 32))
+      .filter(Boolean)
+      .slice(0, 8);
+    if (cleanTags.length > 0) {
+      out.activeRuleTags = cleanTags;
+    }
+  }
   if (typeof obj.ctSize === 'number' && Number.isInteger(obj.ctSize) && obj.ctSize >= 1 && obj.ctSize <= 5) {
     out.ctSize = obj.ctSize;
   }

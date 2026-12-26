@@ -1,0 +1,4 @@
+﻿#10 [ [ 'comp', false ], [ 'retake', true ] ]
+#15 A [ 'user_a', 'user_a', 'user_a', 'A专武' ]
+#15 B before delayed response [ 'user_b', 'user_b', 'user_b', '' ]
+#15 B after delayed response [ 'user_b', 'user_a', 'user_b', 'A专武' ]

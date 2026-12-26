@@ -39,10 +39,21 @@ class ViewModel {
     this.models = {};
     this.cur = null; this.curId = null; this.curSkin = 'default'; this.curWear = 0;
     this.team = 'CT';
+    this.curGloveId = 'tactical_black';
+    this.curGloveWear = 0.08;
+    this._lastCosmeticSig = '';
+    this._charmReloadTelemetry = { lastPhase: '', impulseCount: 0, peakSpeed: 0, lastImpulseT: -1 };
     this.t = 0; this.bob = 0; this.swayX = 0; this.swayY = 0; this.swayR = 0; this.strafeRoll = 0;
     this.moveLagX = 0; this.moveLagZ = 0; this.airDip = 0; this.sprayClimb = 0;
     this.kickZ = new Spring(230, 22); this.kickY = new Spring(210, 20); this.kickRX = new Spring(195, 20); this.kickRY = new Spring(185, 19); this.kickRZ = new Spring(190, 20);
     this.land = new Spring(135, 15);
+    // F01 武器分级枪感：独立震动衰减与屏幕冲击状态（仅视觉，不改弹道/镜心）
+    this.fireVib = 0;
+    this.fireVibFreq = 36;
+    this.fireVibPhase = 0;
+    this._lastFeelObj = null;
+    this._lastFeelT = -1;
+    this._lastScreenPunch = { pitch: 0, roll: 0, fov: 0, t: 0, weaponClass: 'rifle' };
     this.drawT = 1; this.drawDur = 0.6;
     this.reload = null; this.inspect = -1; this.knife = null; this.nade = null; this.plant = -1;
     this.bolt = -1; this.boltSnd = false; this.boltKick = 0;
@@ -59,6 +70,9 @@ class ViewModel {
     this.revCylAng = 0; this.revCylTarget = 0; this.revHammer = 0; this.revFanT = 0;
     this.beltShake = 0;
     this.barrettKick = 0;
+    this.leverAnim = 0;
+    this.shieldBlend = 0;
+    this.tkThrowAnim = 0;
     this.m9DrawT = 1;
     this.knifeDrawT = 1;
     this.tomahawkDrawT = 1;
@@ -73,6 +87,13 @@ class ViewModel {
     this.sprint = 0; this.slide = 0; this.slideDir = 1; this.hidden = false;
     this.flashT = 1; this.flashRoll = 0; this.zeusFlash = 0;
     this.slideBack = 0;
+    this.shellGen = 0;
+    this.pendingShells = [];
+    this.lastEjectMeta = null;
+    this.barrelHeat = 0;
+    this.heatEmitAcc = 0;
+    this.wallDistanceM = null;
+    this.wallPull = 0;
     this._lastActor = null;
     this._seenEv = new WeakSet();
     this._opticSway = {
@@ -86,6 +107,143 @@ class ViewModel {
     this.buildArms();
     this.buildFlash();
     this.buildSlashArc();
+    this.buildHeatShimmer();
+  }
+
+  buildHeatShimmer() {
+    // G02 局部枪口轻热浪面片（绝非全屏后处理；零不安全 pow()；低画质与开镜严格隐藏）
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uHeat: { value: 0 },
+      },
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      blending: THREE.NormalBlending,
+      side: THREE.DoubleSide,
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        uniform float uTime;
+        uniform float uHeat;
+        varying vec2 vUv;
+        void main() {
+          float dx = (vUv.x - 0.5) * 2.0;
+          float wave = sin(vUv.y * 16.0 - uTime * 9.5) * 0.20 * vUv.y;
+          float core = exp(-(dx + wave) * (dx + wave) * 4.2);
+          float vert = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.28, vUv.y);
+          float shimmer = 0.55 + 0.45 * sin(vUv.y * 24.0 - uTime * 13.0 + dx * 4.0);
+          float a = core * vert * shimmer * clamp((uHeat - 0.35) * 0.55, 0.0, 0.22);
+          if (a < 0.008) discard;
+          gl_FragColor = vec4(0.86, 0.88, 0.90, a);
+        }`,
+    });
+    this.heatShimmerMat = mat;
+    this.heatShimmerMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.11, 0.16), mat);
+    this.heatShimmerMesh.visible = false;
+    this.heatShimmerMesh.frustumCulled = false;
+    this.heatShimmerMesh.renderOrder = 5;
+    this.root.add(this.heatShimmerMesh);
+  }
+
+  static heatGainFor(def) {
+    if (!def || def.type === 'knife' || def.type === 'throwing_knife' || def.type === 'grenade' || def.type === 'c4' || def.type === 'zeus' || def.type === 'crossbow' || def.type === 'flare') return 0;
+    if (def.type === 'lmg') return 0.075;
+    if (def.type === 'smg') return 0.068;
+    if (def.type === 'shotgun') return 0.18;
+    if (def.type === 'sniper') return def.autoSniper ? 0.16 : 0.22;
+    if (def.type === 'pistol' || def.type === 'shield') return def.id === 'deagle' || def.id === 'revolver' ? 0.16 : 0.08;
+    return 0.095;
+  }
+
+  setWallDistance(d) {
+    this.wallDistanceM = (d != null && Number.isFinite(Number(d))) ? Math.max(0, Number(d)) : null;
+  }
+
+  static wallThresholdFor(id, type) {
+    if (type === 'knife' || type === 'throwing_knife' || type === 'grenade' || type === 'c4' || type === 'zeus' || type === 'shield') return 0;
+    if (type === 'sniper' || type === 'lmg') return id === 'barrett' ? 1.02 : 0.90;
+    if (type === 'rifle' || type === 'shotgun' || type === 'crossbow') return 0.78;
+    if (type === 'smg') return id === 'p90' ? 0.60 : 0.66;
+    if (type === 'pistol' || type === 'flare') return 0.48;
+    return 0;
+  }
+
+  static computeFirearmInspect(id, type, T, lh) {
+    // 非双持枪械由 viewmodel.js:2167 统一执行单次左手镜像，此处保持标准右手空间避免双重取反
+    const sx = (id === 'elite' && lh) ? -1 : 1;
+    const isBullpup = id === 'aug' || id === 'sg553' || id === 'famas' || id === 'p90';
+    const isDual = id === 'elite';
+    const isRev = id === 'revolver';
+    const isPistol = type === 'pistol';
+    const isSniper = type === 'sniper';
+    const isHeavy = type === 'lmg' || type === 'shotgun' || isSniper;
+    const a = smoothstep(0.0, 0.22, T) * (1 - smoothstep(0.42, 0.58, T));
+    const b = smoothstep(0.50, 0.68, T) * (1 - smoothstep(0.84, 1.0, T));
+    let px = 0, py = 0, pz = 0, rx = 0, ry = 0, rz = 0, charmPulse = 0, revSpin = 0;
+    if (isDual) {
+      const flourish = Math.sin(T * Math.PI);
+      py = flourish * 0.032;
+      pz = flourish * 0.04;
+      rx = flourish * 0.16;
+      rz = (a - b) * 0.46 * sx;
+      ry = (a - b) * 0.34 * sx;
+      charmPulse = (a - b) * 0.6;
+    } else if (isPistol) {
+      ry = (a * 0.78 - b * 0.52) * sx;
+      rz = (a * 0.48 - b * 0.66) * sx;
+      rx = a * 0.18 + b * 0.14;
+      px = -(a * 0.045 + b * 0.025) * sx;
+      py = a * 0.026;
+      pz = a * 0.045;
+      charmPulse = (a - b) * 0.85;
+      if (isRev) revSpin = smoothstep(0.24, 0.62, T);
+    } else if (isSniper) {
+      ry = (a * 0.66 - b * 0.42) * sx;
+      rz = (a * 0.42 - b * 0.52) * sx;
+      rx = a * 0.14 + b * 0.18;
+      px = -(a * 0.05 + b * 0.02) * sx;
+      py = -a * 0.014;
+      pz = a * 0.055;
+      charmPulse = (a - b) * 0.65;
+    } else if (isHeavy) {
+      ry = (a * 0.62 - b * 0.38) * sx;
+      rz = (a * 0.46 - b * 0.56) * sx;
+      rx = a * 0.16 + b * 0.18;
+      px = -(a * 0.055 + b * 0.025) * sx;
+      pz = a * 0.05;
+      charmPulse = (a - b) * 0.75;
+    } else if (isBullpup) {
+      ry = (a * 0.74 - b * 0.48) * sx;
+      rz = (a * 0.52 - b * 0.68) * sx;
+      rx = a * 0.18 + b * 0.16;
+      px = -(a * 0.048 + b * 0.024) * sx;
+      pz = a * 0.048;
+      charmPulse = (a - b) * 0.82;
+    } else {
+      // 标准步枪 / 冲锋枪
+      ry = (a * 0.82 - b * 0.46) * sx;
+      rz = (a * 0.56 - b * 0.70) * sx;
+      rx = a * 0.20 + b * 0.20;
+      px = -(a * 0.058 + b * 0.028) * sx;
+      pz = a * 0.052;
+      charmPulse = (a - b) * 0.90;
+    }
+    // 严格钳制手腕旋转角度，避免过度扭腕穿帮
+    return {
+      px, py, pz,
+      rx: clamp(rx, -0.52, 0.52),
+      ry: clamp(ry, -0.88, 0.88),
+      rz: clamp(rz, -0.75, 0.75),
+      charmPulse,
+      revSpin,
+      dur: isSniper || isHeavy ? 3.4 : isPistol ? 2.8 : 3.2,
+    };
   }
 
   getOpticSway() {
@@ -95,6 +253,307 @@ class ViewModel {
   static getOpticSway() {
     const inst = ViewModel._activeInstance;
     return inst ? inst._opticSway : _vmZeroSway;
+  }
+
+  static getWeaponFeelProfile(weapon) {
+    const def = typeof weapon === 'string'
+      ? ((typeof WEAPONS !== 'undefined' && WEAPONS[weapon]) || { id: weapon, type: 'rifle' })
+      : (weapon && weapon.def ? weapon.def : (weapon || { id: '', type: 'rifle' }));
+    const id = def.id || '';
+    const typ = def.type || 'rifle';
+    const baseProfiles = {
+      rifle: {
+        weaponClass: 'rifle',
+        kickZ: 1.0, kickY: 1.0, kickRX: 1.0, kickRY: 1.0, kickRZ: 1.0,
+        springK: 230, springC: 22,
+        vibAmp: 0.0024, vibFreq: 42,
+        screenPunch: { pitch: 0.011, roll: 0.0045, fov: 0.55 },
+      },
+      sniper: {
+        weaponClass: 'sniper',
+        kickZ: 1.48, kickY: 1.32, kickRX: 1.52, kickRY: 0.72, kickRZ: 0.95,
+        springK: 155, springC: 16,
+        vibAmp: 0.0042, vibFreq: 24,
+        screenPunch: { pitch: 0.024, roll: 0.0085, fov: 1.35 },
+      },
+      pistol: {
+        weaponClass: 'pistol',
+        kickZ: 0.78, kickY: 0.88, kickRX: 1.12, kickRY: 0.78, kickRZ: 0.82,
+        springK: 295, springC: 26,
+        vibAmp: 0.0017, vibFreq: 54,
+        screenPunch: { pitch: 0.0075, roll: 0.0032, fov: 0.36 },
+      },
+      lmg: {
+        weaponClass: 'lmg',
+        kickZ: 1.18, kickY: 1.14, kickRX: 1.08, kickRY: 1.38, kickRZ: 1.32,
+        springK: 182, springC: 18,
+        vibAmp: 0.0036, vibFreq: 34,
+        screenPunch: { pitch: 0.014, roll: 0.0072, fov: 0.78 },
+      },
+      shotgun: {
+        weaponClass: 'shotgun',
+        kickZ: 1.38, kickY: 1.25, kickRX: 1.42, kickRY: 0.92, kickRZ: 1.12,
+        springK: 170, springC: 17,
+        vibAmp: 0.0038, vibFreq: 28,
+        screenPunch: { pitch: 0.020, roll: 0.0075, fov: 1.15 },
+      },
+      smg: {
+        weaponClass: 'smg',
+        kickZ: 0.72, kickY: 0.76, kickRX: 0.82, kickRY: 0.95, kickRZ: 0.92,
+        springK: 280, springC: 25,
+        vibAmp: 0.0018, vibFreq: 58,
+        screenPunch: { pitch: 0.0062, roll: 0.0028, fov: 0.30 },
+      },
+    };
+    const key = baseProfiles[typ] ? typ : 'rifle';
+    const base = baseProfiles[key];
+    const scale = id === 'barrett' ? 1.32
+      : (id === 'deagle' || id === 'revolver') ? 1.45
+        : def.suppressed ? 0.84
+          : 1.0;
+    return {
+      weaponClass: base.weaponClass,
+      kickZ: Math.round(base.kickZ * scale * 1000) / 1000,
+      kickY: Math.round(base.kickY * scale * 1000) / 1000,
+      kickRX: Math.round(base.kickRX * scale * 1000) / 1000,
+      kickRY: Math.round(base.kickRY * scale * 1000) / 1000,
+      kickRZ: Math.round(base.kickRZ * scale * 1000) / 1000,
+      springK: base.springK,
+      springC: base.springC,
+      vibAmp: Math.round(base.vibAmp * scale * 100000) / 100000,
+      vibFreq: base.vibFreq,
+      screenPunch: {
+        pitch: Math.round(base.screenPunch.pitch * scale * 10000) / 10000,
+        roll: Math.round(base.screenPunch.roll * scale * 10000) / 10000,
+        fov: Math.round(base.screenPunch.fov * scale * 1000) / 1000,
+      },
+    };
+  }
+
+  onWeaponFireFeel(weapon, opts = {}) {
+    const prof = ViewModel.getWeaponFeelProfile(weapon);
+    const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+    const reduced = opts.reducedMotion !== undefined
+      ? !!opts.reducedMotion
+      : !!(S.reducedMotion || S.v8ReducedMotion || S.fxShake === false);
+    const scoped = !!opts.scoped;
+    const motionMul = reduced ? 0.35 : 1.0;
+    // 开镜时大幅收敛屏幕冲击，绝不偏移镜心或弹着点
+    const scopePunchMul = scoped ? 0.38 : 1.0;
+    const rollSign = opts.rollSign != null ? (opts.rollSign < 0 ? -1 : 1) : ((Math.random() < 0.5) ? -1 : 1);
+
+    // 动态调整回复弹簧刚度与阻尼以区分枪型手感（步枪利落、狙击沉重、手枪清脆、机枪持续震荡）
+    if (this.kickZ) { this.kickZ.k = prof.springK; this.kickZ.c = prof.springC; }
+    if (this.kickY) { this.kickY.k = Math.round(prof.springK * 0.92); this.kickY.c = Math.round(prof.springC * 0.92); }
+    if (this.kickRX) { this.kickRX.k = Math.round(prof.springK * 0.86); this.kickRX.c = Math.round(prof.springC * 0.90); }
+    if (this.kickRY) { this.kickRY.k = Math.round(prof.springK * 0.82); this.kickRY.c = Math.round(prof.springC * 0.86); }
+    if (this.kickRZ) { this.kickRZ.k = Math.round(prof.springK * 0.84); this.kickRZ.c = Math.round(prof.springC * 0.90); }
+
+    const vibAdd = prof.vibAmp * motionMul * (scoped ? 0.32 : 1.0);
+    this.fireVib = clamp((this.fireVib || 0) + vibAdd, 0, prof.vibAmp * 2.2);
+    this.fireVibFreq = prof.vibFreq;
+    this.fireVibPhase = (this.fireVibPhase || 0) + 1.1;
+
+    const punch = {
+      pitch: Math.round(prof.screenPunch.pitch * motionMul * scopePunchMul * 10000) / 10000,
+      roll: Math.round(prof.screenPunch.roll * motionMul * scopePunchMul * rollSign * 10000) / 10000,
+      fov: Math.round(prof.screenPunch.fov * motionMul * scopePunchMul * 1000) / 1000,
+      weaponClass: prof.weaponClass,
+      t: this.t || 0,
+    };
+    this._lastScreenPunch = punch;
+
+    if (opts.applyImpulse && this.kickZ && this.kickY && this.kickRX && this.kickRY && this.kickRZ) {
+      const impMul = motionMul * (scoped ? 0.48 : 1.0);
+      this.kickZ.v += 1.65 * prof.kickZ * impMul;
+      this.kickY.v += 0.44 * prof.kickY * impMul;
+      this.kickRX.v += 5.2 * prof.kickRX * impMul;
+      this.kickRY.v += rollSign * 0.9 * prof.kickRY * impMul;
+      this.kickRZ.v += rollSign * 1.1 * prof.kickRZ * impMul;
+    }
+
+    const result = {
+      weaponClass: prof.weaponClass,
+      kickZ: prof.kickZ * motionMul,
+      kickY: prof.kickY * motionMul,
+      kickRX: prof.kickRX * motionMul,
+      kickRY: prof.kickRY * motionMul,
+      kickRZ: prof.kickRZ * motionMul,
+      springK: prof.springK,
+      springC: prof.springC,
+      vibAmp: vibAdd,
+      screenPunch: punch,
+      reducedMotion: reduced,
+      ballisticsUnchanged: true,
+    };
+    this._lastFeelObj = result;
+    this._lastFeelT = this.t || 0;
+    return result;
+  }
+
+  _decayScreenPunch(dt) {
+    const sp = this._lastScreenPunch;
+    if (!sp) return;
+    const d = Math.exp(-18 * Math.max(0, dt || 0));
+    sp.pitch *= d;
+    sp.roll *= d;
+    sp.fov *= d;
+    if (Math.abs(sp.pitch) < 1e-5) sp.pitch = 0;
+    if (Math.abs(sp.roll) < 1e-5) sp.roll = 0;
+    if (Math.abs(sp.fov) < 1e-5) sp.fov = 0;
+  }
+
+  _resetScreenPunch() {
+    this.fireVib = 0;
+    this._lastFeelObj = null;
+    this._lastFeelT = -1;
+    if (this._lastScreenPunch) {
+      this._lastScreenPunch.pitch = 0;
+      this._lastScreenPunch.roll = 0;
+      this._lastScreenPunch.fov = 0;
+    }
+  }
+
+  getLastScreenPunch() {
+    return this._lastScreenPunch;
+  }
+
+  static getLastScreenPunch() {
+    const inst = ViewModel._activeInstance;
+    return inst ? inst._lastScreenPunch : { pitch: 0, roll: 0, fov: 0, t: 0, weaponClass: 'rifle' };
+  }
+
+  static getShellProfile(wid) {
+    switch (wid) {
+      case 'p90': return { mode: 'bottom', spdR: 0.22, spdU: -1.45, spdB: -0.35, kind: 'pistol' };
+      case 'revolver': return { mode: 'none', kind: 'pistol' };
+      case 'awp': return { mode: 'bolt', delay: 0.24, spdR: 1.55, spdU: 1.05, spdB: -0.55, kind: 'sniper' };
+      case 'ssg08': return { mode: 'bolt', delay: 0.20, spdR: 1.45, spdU: 1.0, spdB: -0.50, kind: 'sniper' };
+      case 'nova': return { mode: 'bolt', delay: 0.19, spdR: 1.60, spdU: 0.95, spdB: -0.45, kind: 'shotgun' };
+      case 'xm1014':
+      case 'aa12': return { mode: 'instant', spdR: 1.75, spdU: 1.05, spdB: -0.45, kind: 'shotgun' };
+      case 'db_shotgun': return { mode: 'none', kind: 'shotgun' };
+      case 'lever_rifle': return { mode: 'bolt', delay: 0.22, spdR: 1.50, spdU: 1.02, spdB: -0.42, kind: 'rifle' };
+      case 'mk14_dmr': return { mode: 'instant', spdR: 1.62, spdU: 1.02, spdB: -0.46, kind: 'rifle' };
+      case 'mp5sd': return { mode: 'instant', spdR: 1.38, spdU: 0.94, spdB: -0.28, kind: 'pistol' };
+      case 'riot_shield': return { mode: 'instant', spdR: 1.25, spdU: 0.88, spdB: -0.22, kind: 'pistol' };
+      case 'crossbow':
+      case 'flare_gun':
+      case 'throwing_knife': return { mode: 'none', kind: 'pistol' };
+      case 'scar20':
+      case 'barrett': return { mode: 'instant', spdR: 1.65, spdU: 1.02, spdB: -0.48, kind: 'sniper' };
+      case 'elite': return { mode: 'dual', spdR: 1.35, spdU: 0.95, spdB: -0.25, kind: 'pistol' };
+      case 'deagle':
+      case 'usp':
+      case 'glock':
+      case 'p250': return { mode: 'instant', spdR: 1.30, spdU: 0.92, spdB: -0.22, kind: 'pistol' };
+      case 'mp9':
+      case 'vector': return { mode: 'instant', spdR: 1.42, spdU: 0.96, spdB: -0.30, kind: 'pistol' };
+      case 'm249':
+      case 'negev': return { mode: 'instant', spdR: 1.72, spdU: 0.88, spdB: -0.38, kind: 'rifle' };
+      case 'zeus': return { mode: 'none', kind: 'pistol' };
+      default: return { mode: 'instant', spdR: 1.55, spdU: 0.98, spdB: -0.36, kind: 'rifle' };
+    }
+  }
+
+  static classifyReload(wid) {
+    if (wid === 'elite') return 'dual';
+    if (wid === 'revolver') return 'revolver';
+    if (wid === 'deagle' || wid === 'usp' || wid === 'glock' || wid === 'p250') return 'pistol';
+    if (wid === 'awp' || wid === 'ssg08') return 'bolt_sniper';
+    if (wid === 'scar20' || wid === 'barrett') return 'semi_sniper';
+    if (wid === 'nova' || wid === 'xm1014' || wid === 'db_shotgun' || wid === 'lever_rifle') return 'shell_shotgun';
+    if (wid === 'aa12') return 'drum_shotgun';
+    if (wid === 'p90') return 'smg_top';
+    if (wid === 'mp9' || wid === 'vector' || wid === 'mp5sd') return 'smg';
+    if (wid === 'mk14_dmr') return 'semi_sniper';
+    if (wid === 'riot_shield' || wid === 'flare_gun') return 'pistol';
+    if (wid === 'crossbow') return 'rifle';
+    if (wid === 'm249' || wid === 'negev') return 'lmg';
+    return 'rifle';
+  }
+
+  _magDropStyle(cls) {
+    if (cls === 'pistol' || cls === 'dual') return 'pistol';
+    if (cls === 'drum_shotgun') return 'drum';
+    if (cls === 'lmg') return 'box';
+    if (cls === 'bolt_sniper' || cls === 'semi_sniper') return 'sniper';
+    return 'rifle';
+  }
+
+  _worldCamPos(actor, out) {
+    const camPos = (typeof Engine !== 'undefined' && Engine.camera && Engine.camera.position)
+      || (typeof window !== 'undefined' && window.__engine && window.__engine.camera && window.__engine.camera.position)
+      || null;
+    if (camPos && Number.isFinite(camPos.x) && Number.isFinite(camPos.y) && Number.isFinite(camPos.z)) {
+      return out.copy(camPos);
+    }
+    if (actor && typeof actor.eyePos === 'function') {
+      actor.eyePos(out);
+      if (Number.isFinite(out.x) && Number.isFinite(out.y) && Number.isFinite(out.z)) return out;
+    }
+    if (actor && actor.pos && Number.isFinite(actor.pos.x) && Number.isFinite(actor.pos.y) && Number.isFinite(actor.pos.z)) {
+      return out.set(actor.pos.x, actor.pos.y + 1.6, actor.pos.z);
+    }
+    return out.set(0, 0, 0);
+  }
+
+  _spawnDroppedMag(m, cls, lh, dualSideOffset = 0) {
+    if (typeof Effects === 'undefined' || !Effects.dropMag) return;
+    const srcPos = new THREE.Vector3();
+    if (m.dualWield && dualSideOffset !== 0) {
+      const gun = dualSideOffset < 0 ? m.leftGun : m.rightGun;
+      const mg = dualSideOffset < 0 ? m.magL : m.magR;
+      if (mg) mg.getWorldPosition(srcPos);
+      else if (gun) gun.getWorldPosition(srcPos);
+    } else if (m.mag && !m.isGLB) {
+      m.mag.getWorldPosition(srcPos);
+    } else if (m.magWell) {
+      srcPos.copy(m.magWell).applyMatrix4(m.group.matrix).applyMatrix4(this.camera.matrixWorld);
+    } else {
+      srcPos.set(0, -0.08, -0.25).applyMatrix4(m.group.matrix).applyMatrix4(this.camera.matrixWorld);
+    }
+    srcPos.add(this._worldCamPos(this._lastActor, _vmT2));
+    if (!Number.isFinite(srcPos.x) || !Number.isFinite(srcPos.y) || !Number.isFinite(srcPos.z)) return;
+    const q = new THREE.Quaternion();
+    this.camera.getWorldQuaternion(q);
+    const sx = lh ? -1 : 1;
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    const sideDir = dualSideOffset !== 0 ? dualSideOffset : (-0.32 * sx);
+    const vel = new THREE.Vector3()
+      .addScaledVector(right, sideDir + (Math.random() - 0.5) * 0.22)
+      .addScaledVector(up, 0.35 + Math.random() * 0.20)
+      .addScaledVector(fwd, -0.18 + (Math.random() - 0.5) * 0.16);
+    Effects.dropMag(srcPos, q, vel, this._magDropStyle(cls));
+  }
+
+  _cancelReload() {
+    if (this.reload) {
+      this.reload = null;
+      if (this.cur) this.resetParts(this.cur);
+    }
+  }
+
+  static getLastEjectMeta() {
+    const inst = ViewModel._activeInstance;
+    return inst ? inst.lastEjectMeta : null;
+  }
+
+  static queueBoltShell(wid, gen, delay, kind) {
+    const inst = ViewModel._activeInstance;
+    if (!inst) return false;
+    if (gen !== inst.shellGen || wid !== inst.curId) return false;
+    if (inst.pendingShells.length >= 6) inst.pendingShells.shift();
+    inst.pendingShells.push({ wid, gen, t: Math.max(0.05, delay || 0.2), kind: kind || 'sniper' });
+    return true;
+  }
+
+  clearPendingShells() {
+    this.shellGen++;
+    this.pendingShells.length = 0;
+    this.lastEjectMeta = null;
   }
 
   setTeam(team) {
@@ -110,6 +569,428 @@ class ViewModel {
     const sl = team === 'T' ? M.sleeveT : M.sleeveCT;
     if (this.armR && this.armR.isMesh) this.armR.material = sl;
     if (this.armL && this.armL.isMesh) this.armL.material = sl;
+    this._syncGlovesForTeam();
+  }
+
+  _syncGlovesForTeam() {
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    if (cv9 && typeof cv9.getEquippedGlove === 'function') {
+      const eq = cv9.getEquippedGlove(this.team);
+      if (eq && eq.id) {
+        this.setGloves(eq.id, eq.wear, this.team);
+        return;
+      }
+    }
+    this.setGloves(this.curGloveId || 'tactical_black', this.curGloveWear || 0.08, this.team);
+  }
+
+  // Batch 6 C03: 复用既有第一人称手部骨架，直接替换手套 PBR 材质（换弹/验枪/持刀/左右手零穿模）
+  setGloves(gloveId = 'tactical_black', wear = 0.08, team) {
+    if (team && (team === 'CT' || team === 'T') && team !== this.team) {
+      this.team = team;
+      const M = typeof Models !== 'undefined' && Models.mats ? Models.mats() : null;
+      if (M && !this._armsAreGLB) {
+        const sl = team === 'T' ? M.sleeveT : M.sleeveCT;
+        if (this.armR && this.armR.isMesh) this.armR.material = sl;
+        if (this.armL && this.armL.isMesh) this.armL.material = sl;
+      }
+    }
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    const gid = (cv9 && cv9.GLOVE_BY_ID && cv9.GLOVE_BY_ID[gloveId]) ? gloveId : 'tactical_black';
+    const w = clamp(Number(wear) || 0, 0, 0.75);
+    this.curGloveId = gid;
+    this.curGloveWear = w;
+    const mat = (cv9 && typeof cv9.getGloveMaterial === 'function')
+      ? cv9.getGloveMaterial(gid, w)
+      : ((typeof Models !== 'undefined' && Models.mats && Models.mats().glove) || null);
+    let appliedMeshes = 0;
+    const handParts = [this.fistR, this.fistL, this.supportR, this.supportL, this.dualFistL];
+    for (let i = 0; i < handParts.length; i++) {
+      const hp = handParts[i];
+      if (!hp || !mat) continue;
+      if (hp.isMesh) {
+        hp.material = mat;
+        appliedMeshes++;
+      } else if (typeof hp.traverse === 'function') {
+        hp.traverse((ch) => {
+          if (ch.isMesh) {
+            ch.material = mat;
+            appliedMeshes++;
+          }
+        });
+      }
+    }
+    return { gloveId: gid, wear: w, team: this.team, appliedMeshes, reusedHandRig: true };
+  }
+
+  // Batch 6 C06 / RW2 #16: 统一应用完整阵营/模式装备预设（手套 + 1P 枪皮/挂件/贴纸/铭牌即时刷新）
+  applyLoadout(resolved, opts = {}) {
+    if (!resolved || typeof resolved !== 'object') return null;
+    const team = resolved.team === 'T' ? 'T' : 'CT';
+    const gloveSpec = resolved.gloves || resolved.glove || null;
+    if (gloveSpec && gloveSpec.id) {
+      this.setGloves(gloveSpec.id, gloveSpec.wear, team);
+    } else if (team !== this.team) {
+      this.setTeam(team);
+    }
+    if (this.cur && this.curId && opts.refreshWeapon !== false) {
+      const wid = this.curId;
+      const targetSkin = (resolved.skins && Object.prototype.hasOwnProperty.call(resolved.skins, wid))
+        ? resolved.skins[wid]
+        : (typeof Skins !== 'undefined' && Skins.forWeapon ? Skins.forWeapon(wid) : this.curSkin || 'default');
+      const targetCharm = (resolved.charms && Object.prototype.hasOwnProperty.call(resolved.charms, wid))
+        ? resolved.charms[wid]
+        : (typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(wid) : this.curCharm || 'none');
+      const targetWear = (typeof Skins !== 'undefined' && Skins.wearForWeapon)
+        ? Skins.wearForWeapon(wid)
+        : (this.curWear != null ? this.curWear : 0.08);
+      this.setWeapon(wid, targetSkin, targetWear, targetCharm);
+      const cosOpts = { weaponId: wid };
+      if (resolved.stickers && Array.isArray(resolved.stickers[wid])) {
+        cosOpts.stickers = resolved.stickers[wid];
+      }
+      if (resolved.nameTags && typeof resolved.nameTags[wid] === 'string') {
+        cosOpts.nameTag = resolved.nameTags[wid];
+      }
+      this.applyCosmetics(this.cur, cosOpts);
+    }
+    return {
+      team,
+      modeGroup: resolved.modeGroup || 'default',
+      weaponId: this.curId || '',
+      skinId: this.curSkin || 'default',
+      charmId: this.curCharm || 'none',
+      gloveId: this.curGloveId || 'tactical_black',
+      gloveWear: this.curGloveWear != null ? this.curGloveWear : 0.08,
+    };
+  }
+
+  // Batch 6 C03 / RW2: 确定性多姿态手套几何/间隙审计助手（idle | reload | inspect | knife × 左右手 × CT/T）
+  inspectGlovePose(pose = 'idle', leftHand = false, gloveId = 'tactical_black', wear = 0.08, team = 'CT', opts = {}) {
+    const normPose = ['idle', 'reload', 'inspect', 'knife'].includes(String(pose || '').toLowerCase())
+      ? String(pose).toLowerCase()
+      : 'idle';
+    const lh = !!leftHand;
+    const tm = team === 'T' ? 'T' : 'CT';
+    const wid = (opts && opts.weaponId) || (normPose === 'knife' ? 'karambit' : 'ak47');
+    const def = (typeof WEAPONS !== 'undefined' && WEAPONS[wid])
+      ? WEAPONS[wid]
+      : { id: wid, type: normPose === 'knife' ? 'knife' : 'rifle', speed: 220 * (typeof U !== 'undefined' ? U : 0.019), draw: 0.8 };
+    const hasSettings = typeof Settings !== 'undefined' && Settings.data;
+    const prevLeftHand = hasSettings ? Settings.data.leftHand : false;
+    const prevVmFov = hasSettings ? Settings.data.vmFov : undefined;
+
+    const round4 = (v) => Math.round((Number(v) || 0) * 10000) / 10000;
+    const boxMetrics = (obj) => {
+      if (!obj) return null;
+      const box = new THREE.Box3().setFromObject(obj);
+      if (box.isEmpty()) return null;
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+      return {
+        box,
+        min: [round4(box.min.x), round4(box.min.y), round4(box.min.z)],
+        max: [round4(box.max.x), round4(box.max.y), round4(box.max.z)],
+        size: [round4(size.x), round4(size.y), round4(size.z)],
+        center: [round4(center.x), round4(center.y), round4(center.z)],
+        volume: round4(Math.max(0, size.x) * Math.max(0, size.y) * Math.max(0, size.z)),
+      };
+    };
+
+    try {
+      if (hasSettings) Settings.data.leftHand = lh;
+      const origFistRGeo = this.fistR ? this.fistR.geometry : null;
+      const origFistLGeo = this.fistL ? this.fistL.geometry : null;
+      const origSupportRGeo = this.supportR ? this.supportR.geometry : null;
+      const origSupportLGeo = this.supportL ? this.supportL.geometry : null;
+
+      this.setTeam(tm);
+      const gloveApplied = this.setGloves(gloveId, wear, tm);
+      this.setWeapon(wid, (opts && opts.skinId) || 'default', 0.08, 'none');
+      this.drawT = 1;
+      this.knifeDrawT = 1;
+      this.m9DrawT = 1;
+      this.katanaDrawT = 1;
+      this.tomahawkDrawT = 1;
+      this.bfAnim = null;
+      this.kbAnim = null;
+      this.reload = null;
+      this.inspect = -1;
+      this.knife = null;
+      this.nade = null;
+      this.plant = -1;
+      this.t = 0;
+
+      const actor = {
+        alive: true,
+        team: tm,
+        isPlayer: true,
+        onGround: true,
+        duckAmt: 0,
+        slideAmt: 0,
+        sprinting: false,
+        sliding: false,
+        scoped: 0,
+        zoom: 0,
+        yaw: 0,
+        vel: { x: 0, y: 0, z: 0 },
+        pos: { x: 0, y: 0, z: 0 },
+        weapon: { id: wid, mag: normPose === 'reload' ? 0 : 30 },
+        def,
+        events: [],
+        hspeed: () => 0,
+        skinOf: () => (opts && opts.skinId) || 'default',
+        wearOf: () => 0.08,
+        charmOf: () => 'none',
+      };
+      const q = new THREE.Quaternion();
+
+      if (normPose === 'reload') {
+        this.handle({ t: 'reload', id: wid, dur: 2.0, empty: true }, actor);
+        this.update(0.45, actor, q, 0, 0, 1);
+      } else if (normPose === 'inspect') {
+        this.handle({ t: 'inspect', id: wid }, actor);
+        this.update(0.55, actor, q, 0, 0, 1);
+      } else if (normPose === 'knife') {
+        this.handle({ t: 'knife', id: wid, heavy: false }, actor);
+        this.update(0.18, actor, q, 0, 0, 1);
+      } else {
+        this.update(0.016, actor, q, 0, 0, 1);
+      }
+
+      this.scene.updateMatrixWorld(true);
+
+      const primaryMesh = lh ? this.fistL : this.fistR;
+      const oppositePrimaryMesh = lh ? this.fistR : this.fistL;
+      const supportMesh = lh ? this.supportL : this.supportR;
+      const oppositeSupportMesh = lh ? this.supportR : this.supportL;
+
+      const primaryM = boxMetrics(primaryMesh);
+      const supportVisible = !!(this.handL && this.handL.visible && supportMesh && supportMesh.visible);
+      const supportM = supportVisible ? boxMetrics(supportMesh) : null;
+      const weaponM = this.cur && this.cur.group ? boxMetrics(this.cur.group) : null;
+
+      let primaryHandToGripDist = 0;
+      if (this.cur && this.cur.grip && this.cur.group && this.handR) {
+        const gripWorld = this.cur.grip.clone().applyMatrix4(this.cur.group.matrixWorld);
+        const handWorld = new THREE.Vector3();
+        this.handR.getWorldPosition(handWorld);
+        primaryHandToGripDist = round4(handWorld.distanceTo(gripWorld));
+      }
+
+      let primaryHandToWeaponDist = 0;
+      let overlapRatio = 0;
+      if (primaryM && weaponM) {
+        const pc = new THREE.Vector3(...primaryM.center);
+        const wc = new THREE.Vector3(...weaponM.center);
+        primaryHandToWeaponDist = round4(pc.distanceTo(wc));
+        const inter = primaryM.box.clone().intersect(weaponM.box);
+        if (!inter.isEmpty() && primaryM.volume > 1e-9) {
+          const isz = new THREE.Vector3();
+          inter.getSize(isz);
+          const ivol = Math.max(0, isz.x) * Math.max(0, isz.y) * Math.max(0, isz.z);
+          overlapRatio = round4(Math.min(1, ivol / primaryM.volume));
+        }
+      }
+
+      let supportHandToWeaponDist = null;
+      if (supportM && weaponM) {
+        const sc = new THREE.Vector3(...supportM.center);
+        const wc = new THREE.Vector3(...weaponM.center);
+        supportHandToWeaponDist = round4(sc.distanceTo(wc));
+      }
+
+      const nearPlane = this.camera ? (this.camera.near || 0.02) : 0.02;
+      const primaryCameraNearClearance = primaryM ? round4(-primaryM.max[2] - nearPlane) : 0;
+      const supportCameraNearClearance = supportM ? round4(-supportM.max[2] - nearPlane) : null;
+
+      const mat = primaryMesh ? primaryMesh.material : null;
+      const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+        ? window.CosmeticsV9
+        : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+      const gloveMeta = (cv9 && cv9.GLOVE_BY_ID && cv9.GLOVE_BY_ID[gloveApplied.gloveId]) || null;
+      const allHandMeshes = [this.fistR, this.fistL, this.supportR, this.supportL, this.dualFistL].filter(Boolean);
+      const matchesAllHandMeshes = Boolean(mat) && allHandMeshes.every((hm) => hm.material === mat);
+      const reusedHandRig = Boolean(
+        this.fistR && this.fistR.geometry === origFistRGeo &&
+        this.fistL && this.fistL.geometry === origFistLGeo &&
+        this.supportR && this.supportR.geometry === origSupportRGeo &&
+        this.supportL && this.supportL.geometry === origSupportLGeo,
+      );
+      const handednessMirrorOk = Boolean(
+        primaryMesh && primaryMesh.visible &&
+        (!oppositePrimaryMesh || !oppositePrimaryMesh.visible) &&
+        (!supportVisible || (supportMesh && supportMesh.visible && (!oppositeSupportMesh || !oppositeSupportMesh.visible))) &&
+        (lh ? this.handR.position.x < 0 : this.handR.position.x > 0),
+      );
+      const sleeveMat = this.armR && this.armR.material ? this.armR.material : null;
+      const sleeveColorHex = (sleeveMat && sleeveMat.color && typeof sleeveMat.color.getHexString === 'function')
+        ? ('#' + sleeveMat.color.getHexString())
+        : '';
+
+      return {
+        pose: normPose,
+        weaponId: wid,
+        leftHand: lh,
+        team: tm,
+        reusedHandRig,
+        handednessMirrorOk,
+        appliedMeshes: gloveApplied.appliedMeshes,
+        primaryHand: primaryM ? {
+          visible: !!primaryMesh.visible,
+          min: primaryM.min,
+          max: primaryM.max,
+          size: primaryM.size,
+          center: primaryM.center,
+          volume: primaryM.volume,
+        } : null,
+        supportHand: supportM ? {
+          visible: true,
+          min: supportM.min,
+          max: supportM.max,
+          size: supportM.size,
+          center: supportM.center,
+          volume: supportM.volume,
+        } : { visible: false },
+        weaponBounds: weaponM ? {
+          min: weaponM.min,
+          max: weaponM.max,
+          size: weaponM.size,
+          center: weaponM.center,
+          volume: weaponM.volume,
+        } : null,
+        clearance: {
+          primaryHandToGripDist,
+          primaryHandToWeaponDist,
+          supportHandToWeaponDist,
+          primaryCameraNearClearance,
+          supportCameraNearClearance,
+          overlapRatio,
+          zeroNearPlaneClip: primaryCameraNearClearance > 0 && (supportCameraNearClearance === null || supportCameraNearClearance > 0),
+        },
+        material: {
+          gloveId: (mat && mat.userData && mat.userData.gloveId) || gloveApplied.gloveId,
+          wear: (mat && mat.userData && typeof mat.userData.wear === 'number') ? mat.userData.wear : gloveApplied.wear,
+          requestedWear: gloveApplied.wear,
+          baseColor: (gloveMeta && gloveMeta.pbr && gloveMeta.pbr.base) || '',
+          accentColor: (gloveMeta && gloveMeta.accent) || '',
+          roughness: mat && typeof mat.roughness === 'number' ? round4(mat.roughness) : 0,
+          metalness: mat && typeof mat.metalness === 'number' ? round4(mat.metalness) : 0,
+          hasTextureMap: Boolean(mat && mat.map),
+          matchesAllHandMeshes,
+          teamSleeveColor: sleeveColorHex,
+        },
+      };
+    } finally {
+      if (hasSettings) {
+        Settings.data.leftHand = prevLeftHand;
+        if (prevVmFov !== undefined) Settings.data.vmFov = prevVmFov;
+      }
+    }
+  }
+
+  static inspectGlovePose(pose = 'idle', leftHand = false, gloveId = 'tactical_black', wear = 0.08, team = 'CT', opts = {}) {
+    const prevActive = ViewModel._activeInstance;
+    const targetVm = (opts && opts.vm) ? opts.vm : new ViewModel();
+    try {
+      return targetVm.inspectGlovePose(pose, leftHand, gloveId, wear, team, opts);
+    } finally {
+      ViewModel._activeInstance = prevActive;
+    }
+  }
+
+  // Batch 6 C01 & C02: 统一向武器模型挂载/刷新贴纸层与纯文本自定义铭牌（严格遵守瞄具安全区与他枪隔离）
+  applyCosmetics(weaponObj, opts = {}) {
+    const m = weaponObj || this.cur;
+    if (!m || !m.group || typeof Gunsmith === 'undefined') return null;
+    const wid = opts.weaponId || m.id || this.curId || '';
+    const lh = opts.leftHand !== undefined
+      ? !!opts.leftHand
+      : !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+
+    // C01 贴纸
+    const stickers = Array.isArray(opts.stickers)
+      ? opts.stickers
+      : (cv9 && typeof cv9.getActiveStickers === 'function' ? cv9.getActiveStickers(wid) : []);
+    if (typeof Gunsmith.updateStickerLayer === 'function') {
+      Gunsmith.updateStickerLayer(m, stickers, {
+        weaponId: wid,
+        leftHand: lh,
+        viewmodel: true,
+        bothSides: false,
+      });
+    }
+
+    // C02 铭牌（拾取他人武器通过 getEffectiveNameTag 展示对方铭牌，绝不覆写本机收藏）
+    let tagText = '';
+    if (typeof opts.nameTag === 'string') {
+      tagText = cv9 && cv9.formatPlainTextNameTag ? cv9.formatPlainTextNameTag(opts.nameTag) : opts.nameTag.trim().slice(0, 20);
+    } else if (cv9 && typeof cv9.getEffectiveNameTag === 'function') {
+      tagText = cv9.getEffectiveNameTag(opts.weaponInst || { id: wid }, opts.ownSavedTags, opts.ownOwnerId);
+    }
+    if (typeof Gunsmith.buildNamePlaque === 'function' && typeof Gunsmith.updateNamePlaque === 'function') {
+      if (!m.namePlaque) {
+        m.namePlaque = Gunsmith.buildNamePlaque(tagText, { leftHand: lh });
+        const sideSign = lh ? 1 : -1;
+        m.namePlaque.position.set(sideSign * (m.pistol ? 0.017 : 0.0255), m.pistol ? 0.032 : 0.012, m.pistol ? -0.055 : -0.095);
+        m.group.add(m.namePlaque);
+      } else {
+        const sideSign = lh ? 1 : -1;
+        m.namePlaque.position.x = sideSign * (m.pistol ? 0.017 : 0.0255);
+        Gunsmith.updateNamePlaque(m.namePlaque, tagText, { leftHand: lh });
+      }
+    }
+    return {
+      weaponId: wid,
+      leftHand: lh,
+      stickerCount: m.stickerLayer && m.stickerLayer.userData ? m.stickerLayer.userData.stickers.length : 0,
+      nameTag: tagText,
+    };
+  }
+
+  // Batch 6 C05: 挂件换弹惯性脉冲触发与状态查询
+  triggerCharmReloadImpulse(phase = 'magin', strength = 1.0) {
+    const m = this.cur;
+    if (!m || !m.charmPivot || typeof Gunsmith === 'undefined' || typeof Gunsmith.applyCharmReloadImpulse !== 'function') {
+      return null;
+    }
+    const res = Gunsmith.applyCharmReloadImpulse(m.charmPivot, phase, strength);
+    if (res) {
+      this._charmReloadTelemetry.lastPhase = res.phase;
+      this._charmReloadTelemetry.impulseCount = (this._charmReloadTelemetry.impulseCount || 0) + 1;
+      this._charmReloadTelemetry.peakSpeed = Math.max(this._charmReloadTelemetry.peakSpeed || 0, res.speed || 0);
+      this._charmReloadTelemetry.lastImpulseT = this.t || 0;
+    }
+    return res;
+  }
+
+  getCharmReloadInertiaState() {
+    const m = this.cur;
+    const pv = m && m.charmPivot ? m.charmPivot : null;
+    const p = pv && pv.userData && pv.userData.charmPhys ? pv.userData.charmPhys : null;
+    return {
+      active: Boolean(pv),
+      charmId: (m && m.charmId) || this.curCharm || 'none',
+      rx: p ? p.rx : 0,
+      ry: p ? p.ry : 0,
+      rz: p ? p.rz : 0,
+      vx: p ? p.vx : 0,
+      vy: p ? p.vy : 0,
+      vz: p ? p.vz : 0,
+      speed: p ? Math.hypot(p.vx, p.vy, p.vz) : 0,
+      lastPhase: (p && p.lastPhase) || this._charmReloadTelemetry.lastPhase || '',
+      impulseCount: (p && p.impulseCount) || this._charmReloadTelemetry.impulseCount || 0,
+      peakSpeed: Math.max((p && p.peakSpeed) || 0, this._charmReloadTelemetry.peakSpeed || 0),
+    };
   }
   refreshArms() {
     const wantGLB = typeof GLTFCharacters !== 'undefined' && GLTFCharacters.isEnabled() && GLTFCharacters.isReadyArms(this.team);
@@ -185,6 +1066,7 @@ class ViewModel {
         }
         this._armsAreGLB = true;
         this._armsTeam = this.team;
+        this._syncGlovesForTeam();
         return;
       }
     }
@@ -232,6 +1114,7 @@ class ViewModel {
     for (const o of [this.armR, this.armL, this.handR, this.handL]) this.root.add(o);
     this._armsAreGLB = false;
     this._armsTeam = this.team;
+    this._syncGlovesForTeam();
   }
   buildFistMesh(mat, side = 1) {
     const items = [];
@@ -371,7 +1254,9 @@ class ViewModel {
       const kills = typeof StatTrak !== 'undefined' && StatTrak.get ? StatTrak.get(id) : 0;
       const m = Models.weapon(id, skinId, { viewmodel: true, wear: wq, charm: charmId, kills });
       m.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.frustumCulled = false; } });
-      if (m.mag) m.magBase = m.mag.position.clone();
+      if (m.mag) { m.magBase = m.mag.position.clone(); m.magRotBase = m.mag.rotation.clone(); }
+      if (m.magR) { m.magRBase = m.magR.position.clone(); m.magRRotBase = m.magR.rotation.clone(); }
+      if (m.magL) { m.magLBase = m.magL.position.clone(); m.magLRotBase = m.magL.rotation.clone(); }
       if (m.slide) m.slideBase = m.slide.position.clone();
       if (m.slideR) m.slideRBase = m.slideR.position.clone();
       if (m.slideL) m.slideLBase = m.slideL.position.clone();
@@ -387,6 +1272,8 @@ class ViewModel {
       if (m.sheath) m.sheathBase = m.sheath.position.clone();
       if (m.clawsR) { m.clawsRBase = m.clawsR.position.clone(); m.clawsRRot = m.clawsR.rotation.clone(); }
       if (m.clawsL) { m.clawsLBase = m.clawsL.position.clone(); m.clawsLRot = m.clawsL.rotation.clone(); }
+      if (m.lever) { m.leverBase = m.lever.position.clone(); m.leverRot = m.lever.rotation.clone(); }
+      if (m.shieldBody) { m.shieldBase = m.shieldBody.position.clone(); m.shieldRot = m.shieldBody.rotation.clone(); }
       if (m.charge) {
         let cMat = null;
         m.charge.traverse((o) => {
@@ -406,7 +1293,22 @@ class ViewModel {
   }
   resetParts(m) {
     if (!m) return;
-    if (m.mag && m.magBase) { m.mag.position.copy(m.magBase); m.mag.visible = true; }
+    if (m.mag && m.magBase) {
+      m.mag.position.copy(m.magBase);
+      if (m.magRotBase) m.mag.rotation.copy(m.magRotBase);
+      m.mag.visible = true;
+    }
+    if (m.magR && m.magRBase) {
+      m.magR.position.copy(m.magRBase);
+      if (m.magRRotBase) m.magR.rotation.copy(m.magRRotBase);
+      m.magR.visible = true;
+    }
+    if (m.magL && m.magLBase) {
+      m.magL.position.copy(m.magLBase);
+      if (m.magLRotBase) m.magL.rotation.copy(m.magLRotBase);
+      m.magL.visible = true;
+    }
+    if (m.cylinder) { m.cylinder.position.x = 0; }
     if (m.slide && m.slideBase) m.slide.position.copy(m.slideBase);
     if (m.slideR && m.slideRBase) m.slideR.position.copy(m.slideRBase);
     if (m.slideL && m.slideLBase) m.slideL.position.copy(m.slideLBase);
@@ -436,6 +1338,8 @@ class ViewModel {
     if (m.hammer) m.hammer.rotation.set(0, 0, 0);
     if (m.clawsR && m.clawsRBase) { m.clawsR.position.copy(m.clawsRBase); m.clawsR.rotation.copy(m.clawsRRot); }
     if (m.clawsL && m.clawsLBase) { m.clawsL.position.copy(m.clawsLBase); m.clawsL.rotation.copy(m.clawsLRot); }
+    if (m.lever && m.leverBase) { m.lever.position.copy(m.leverBase); if (m.leverRot) m.lever.rotation.copy(m.leverRot); }
+    if (m.shieldBody && m.shieldBase) { m.shieldBody.position.copy(m.shieldBase); if (m.shieldRot) m.shieldBody.rotation.copy(m.shieldRot); }
     if (m.flame && m.flameBase) {
       m.flame.position.copy(m.flameBase);
       if (m.flameRot) m.flame.rotation.copy(m.flameRot);
@@ -470,6 +1374,14 @@ class ViewModel {
     this.root.add(this.cur.group);
     this.resetParts(this.cur);
     this.cur.group.visible = true;
+    this._lastCosmeticSig = '';
+    this.applyCosmetics(this.cur, { weaponId: id });
+    this.clearPendingShells();
+    this.barrelHeat = 0;
+    this.heatEmitAcc = 0;
+    this.wallPull = 0;
+    this._resetScreenPunch();
+    if (this.heatShimmerMesh) this.heatShimmerMesh.visible = false;
   }
   invalidateWeapon(id) {
     const prefix = id ? id + ':' : '';
@@ -527,6 +1439,7 @@ class ViewModel {
         }
         this.drawDur = Math.max(0.35, ((WEAPONS[ev.id] && WEAPONS[ev.id].draw) || 1) * 0.6);
         this.reload = null; this.inspect = -1; this.knife = null; this.nade = null; this.plant = -1;
+        this.clearPendingShells();
         this.katanaInspect = -1; this.tomahawkInspect = -1;
         this.bolt = -1; this.pump = -1; this.shellTilt = 0; this.shellReloadBlend = 0;
         this.slideBack = 0; this.slideBackR = 0; this.slideBackL = 0; this.boltKick = 0;
@@ -560,11 +1473,13 @@ class ViewModel {
         const adsMul = 1 - 0.52 * clamp(this.opticBlend || 0, 0, 1);
         const negevTight = (def.negevRamp && actor && actor.recoilIdx >= (def.negevRampShots || 10)) ? 0.42 : 1;
         const kMul = supMul * scMul * adsMul * negevTight;
-        this.kickZ.v += (1.75 * heavy + rand(0, 0.35)) * supMul * scMul;
-        this.kickY.v += (0.48 * heavy + rand(0, 0.16)) * kMul;
-        this.kickRX.v += (5.8 * heavy + rand(0, 1.8)) * kMul;
-        this.kickRY.v += rand(-1.9, 1.9) * Math.sqrt(heavy) * scMul * adsMul * negevTight;
-        this.kickRZ.v += (rand(-1.8, 2.4) + 0.55) * Math.sqrt(heavy) * scMul * adsMul * negevTight;
+        const reuseFeel = this._lastFeelObj && Math.abs((this.t || 0) - (this._lastFeelT || -1)) <= 0.020;
+        const feel = reuseFeel ? this._lastFeelObj : this.onWeaponFireFeel(def, { scoped: !!(actor && actor.scoped) });
+        this.kickZ.v += (1.75 * heavy + rand(0, 0.35)) * supMul * scMul * feel.kickZ;
+        this.kickY.v += (0.48 * heavy + rand(0, 0.16)) * kMul * feel.kickY;
+        this.kickRX.v += (5.8 * heavy + rand(0, 1.8)) * kMul * feel.kickRX;
+        this.kickRY.v += rand(-1.9, 1.9) * Math.sqrt(heavy) * scMul * adsMul * negevTight * feel.kickRY;
+        this.kickRZ.v += (rand(-1.8, 2.4) + 0.55) * Math.sqrt(heavy) * scMul * adsMul * negevTight * feel.kickRZ;
 
         // 双持贝瑞塔左右交替后坐与套筒动作
         if (def.dualWield && this.cur && this.cur.dualWield) {
@@ -587,6 +1502,14 @@ class ViewModel {
         if (def.type === 'lmg') this.beltShake = 1.0;
         // 巴雷特短后坐枪管复进
         if (def.id === 'barrett') this.barrettKick = 1.0;
+        if (def.id === 'lever_rifle') this.leverAnim = 1.0;
+        if (def.id === 'throwing_knife') this.tkThrowAnim = 1.0;
+        if (ev.doubleBarrel) {
+          this.kickZ.v += 2.2;
+          this.kickRX.v += 6.5;
+        }
+        // G02 枪管积热
+        this.barrelHeat = clamp((this.barrelHeat || 0) + ViewModel.heatGainFor(def), 0, 1);
 
         if (def.type === 'zeus') {
           this.zeusFlash = 1.0;
@@ -603,7 +1526,8 @@ class ViewModel {
         if (this.cur && this.cur.bolt && (def.type !== 'sniper' || def.autoSniper || def.heavySniper)) this.boltKick = 1;
         if (def.type === 'sniper' && !def.autoSniper && !def.heavySniper) { this.bolt = -0.32; this.boltSnd = false; }
         if (def.type === 'shotgun' && this.cur && this.cur.pump) { this.pump = -0.18; this.pumpSnd = false; }
-        this.reload = null; this.inspect = -1;
+        if (this.reload) this._cancelReload();
+        this.inspect = -1;
         break;
       }
       case 'charge':
@@ -685,6 +1609,19 @@ class ViewModel {
         }
         break;
       }
+      case 'double_fire':
+        this.kickZ.v += 2.6;
+        this.kickRX.v += 7.2;
+        this.flashT = 0;
+        break;
+      case 'lever_cycle':
+        this.leverAnim = 1.0;
+        break;
+      case 'shield_toggle':
+        break;
+      case 'throwing_knife_throw':
+        this.tkThrowAnim = 1.0;
+        break;
       case 'pin': this.nade = { s: 'pin', t: 0 }; break;
       case 'throw': this.nade = { s: 'throw', t: 0 }; break;
       case 'plant': this.plant = 0; break;
@@ -699,11 +1636,15 @@ class ViewModel {
   update(dt, actor, camQuat, mdx, mdy, sunVis) {
     ViewModel._activeInstance = this;
     this.t += dt;
+    this._decayScreenPunch(dt);
 
     const lhLight = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
     if (this.rimLight) this.rimLight.position.x = lhLight ? 1.6 : -1.6;
     if (this.fillLight) this.fillLight.position.x = lhLight ? -1.45 : 1.45;
-    this.camera.quaternion.copy(camQuat);
+    const qIn = (camQuat && camQuat.quaternion) ? camQuat.quaternion : camQuat;
+    if (qIn && Number.isFinite(qIn.x) && Number.isFinite(qIn.y) && Number.isFinite(qIn.z) && Number.isFinite(qIn.w)) {
+      this.camera.quaternion.copy(qIn);
+    }
     this.camera.updateMatrixWorld(true);
     if (this.sunDir) { this.sun.position.copy(this.sunDir).multiplyScalar(10); }
     const sv = sunVis != null ? sunVis : 1;
@@ -765,10 +1706,32 @@ class ViewModel {
       const kCount = actor.isPlayer && typeof StatTrak !== 'undefined' && StatTrak.get ? StatTrak.get(id) : 0;
       Gunsmith.updateStatTrak(m.statTrak, kCount, false);
     }
+    // Batch 6 C01/C02: 实时同步当前武器贴纸与铭牌（切皮肤、左右手切换或拾取他枪均保持正确状态）
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    if (cv9) {
+      const lhNow = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
+      const effTag = cv9.getEffectiveNameTag(actor.weapon || { id }, undefined, actor.isPlayer ? 'local' : (actor.id || ''));
+      const stickersNow = actor.isPlayer ? cv9.getActiveStickers(id) : [];
+      const sig = `${id}|${this.curSkin}|${lhNow ? 1 : 0}|${effTag}|${JSON.stringify(stickersNow)}`;
+      if (sig !== this._lastCosmeticSig) {
+        this._lastCosmeticSig = sig;
+        this.applyCosmetics(m, {
+          weaponId: id,
+          leftHand: lhNow,
+          stickers: stickersNow,
+          nameTag: effTag,
+          weaponInst: actor.weapon,
+        });
+      }
+    }
 
-    // 区分真 3D 光学 ADS（AUG / SG553 / P90 / Vector）与双阶全屏高倍狙击镜（SSG08 / AWP / SCAR20 / Barrett）
+    // 区分真 3D 光学 ADS（AUG / SG553 / P90 / Vector / Mk14 1.6x 低倍 / Crossbow）与双阶全屏高倍狙击镜（SSG08 / AWP / SCAR20 / Barrett / Mk14 4.2x 高倍）
+    const isDmrLowMag = def.opticType === 'dmr' && (actor.scoped === 1 || !actor.scoped);
     const is3dOptic = !!(
-      (def.opticType && def.opticType !== 'sniper')
+      isDmrLowMag
+      || (def.opticType && def.opticType !== 'sniper' && def.opticType !== 'dmr')
       || (typeof Optics !== 'undefined' && Optics.is3dOptic && Optics.is3dOptic(id))
       || def.scopeOverlay === 'dot'
     );
@@ -799,16 +1762,32 @@ class ViewModel {
 
     this.hidden = (!!actor.scoped && !is3dOptic) || !actor.alive;
     this.root.visible = !this.hidden;
+    // G02 枪管散热衰减 & 隐藏/开镜/低画质状态热浪清理
+    if (this.barrelHeat > 0) {
+      this.barrelHeat = Math.max(0, this.barrelHeat - dt * (0.14 + 0.22 * this.barrelHeat));
+    }
+    if (!actor.alive) {
+      this.barrelHeat = 0;
+      this.wallPull = 0;
+    }
     if (this.hidden) {
       this.flash.visible = false;
       if (this.slashArc) this.slashArc.visible = false;
+      if (this.heatShimmerMesh) this.heatShimmerMesh.visible = false;
       this.mflight.intensity = 0;
       this.adsAmount = actor.alive && actor.scoped ? 1 : 0;
       os.adsAmount = this.adsAmount;
+      if (!actor.alive && this.pendingShells.length) this.clearPendingShells();
+      else if (actor.alive && this.pendingShells.length && typeof Effects !== 'undefined' && Effects.shell) {
+        this._tickPendingShells(dt, actor, this.camera.quaternion);
+      }
       // 狙击镜开镜态持续推进后坐弹簧，确保开火震动反馈至 Canvas 狙击镜
       this.kickZ.update(dt); this.kickY.update(dt);
       this.kickRX.update(dt); this.kickRY.update(dt); this.kickRZ.update(dt);
       return;
+    }
+    if (this.pendingShells.length && typeof Effects !== 'undefined' && Effects.shell) {
+      this._tickPendingShells(dt, actor, this.camera.quaternion);
     }
 
     const S = Settings.data;
@@ -845,7 +1824,52 @@ class ViewModel {
     pos.z -= (S.vmY - 1) * 0.01 * (1 - ob);
     pos.y += (S.vmZ + 1) * 0.008 * (1 - ob);
 
+    // G05 近墙枪械柔顺回收（仅视觉，开镜/狙击/关闭开关自动归零，绝不改弹道与视角）
+    const wThresh = ViewModel.wallThresholdFor(id, type);
+    const wdRaw = (actor && Number.isFinite(actor.wallDistanceM)) ? actor.wallDistanceM : this.wallDistanceM;
+    const wallOn = S.v8FeelFx !== false && S.v8WallPullback !== false && wThresh > 0 && !actor.scoped && (actor.zoom || 0) === 0;
+    let targetPull = 0;
+    if (wallOn && wdRaw != null && Number.isFinite(wdRaw)) {
+      const dead = 0.02;
+      if (wdRaw < wThresh - (this.wallPull > 0.01 ? -dead : dead)) {
+        targetPull = clamp((wThresh - wdRaw) / Math.max(0.28, wThresh - 0.16), 0, 1);
+      }
+    }
+    this.wallPull = damp(this.wallPull || 0, targetPull, targetPull > (this.wallPull || 0) ? 14 : 10, dt);
+    const pullEff = this.wallPull * (1 - clamp(ob * 1.4, 0, 1));
+    if (pullEff > 0.002) {
+      // 标准右手空间计算；左手持枪由下方 2167 统一单次镜像，避免双重取反
+      pos.z += pullEff * 0.135;
+      pos.y -= pullEff * 0.045;
+      pos.x -= pullEff * 0.032;
+      rot.x += pullEff * 0.42;
+      rot.y -= pullEff * 0.14;
+      rot.z += pullEff * 0.16;
+    }
+
+    // G02 枪口上升细烟（低画质降频，热浪面片延后至 m.group.updateMatrix() 后零滞后定位）
+    if (this.barrelHeat > 0.28 && S.v8FeelFx !== false && !this.hidden && typeof Effects !== 'undefined' && Effects.muzzleWisp) {
+      const rate = S.quality === 'low' ? 2.8 : 6.0;
+      this.heatEmitAcc += dt * rate * this.barrelHeat;
+      if (this.heatEmitAcc >= 1) {
+        this.heatEmitAcc -= 1;
+        const mw = new THREE.Vector3();
+        this.muzzleWorld(mw).add(this._worldCamPos(actor, _vmT2));
+        Effects.muzzleWisp(mw, this.barrelHeat, { scoped: ob > 0.4 || (actor.zoom || 0) > 0 });
+      }
+    } else {
+      this.heatEmitAcc = 0;
+    }
+
     // 走动摆动、武器重量惯性与横移微倾
+    if (this.fireVib > 0.00005) {
+      this.fireVib = Math.max(0, this.fireVib * Math.exp(-18 * dt));
+      const vib = this.fireVib * (1 - clamp(ob * 0.85, 0, 0.85));
+      const ph = this.t * (this.fireVibFreq || 36) + (this.fireVibPhase || 0);
+      pos.x += Math.sin(ph) * vib * 0.65;
+      pos.y += Math.cos(ph * 1.35) * vib * 0.85;
+      rot.z += Math.sin(ph * 0.9) * vib * 4.2;
+    }
     const bobAmt = (S.vmBob ? frac * (actor.onGround ? 1 : 0.2) * (1 - actor.slideAmt) : 0) * adsDamp;
     this.bob += hs * dt * 1.62 * (actor.onGround ? 1 : 0.2);
     const sb = Math.sin(this.bob), cb = Math.cos(this.bob * 2);
@@ -902,8 +1926,8 @@ class ViewModel {
 
     // 左手默认目标（枪局部）
     const L = _vmL.copy(m.guard);
-    let leftVis = !(type === 'knife' || type === 'grenade' || type === 'zeus' || m.isClaws);
-    if (m.dualWield) leftVis = true;
+    let leftVis = !(type === 'knife' || type === 'throwing_knife' || type === 'grenade' || type === 'zeus' || m.isClaws);
+    if (m.dualWield || def.riotShield) leftVis = true;
     let magOff = 0, magVis = true, magZ = 0;
 
     // 掏枪（含战术匕首斜抽、M9 翻转掏刀、赤霄唐刀左手扶鞘拔刃、战术战斧旋腕接斧）
@@ -959,30 +1983,50 @@ class ViewModel {
       pos.z += (1 - u) * 0.085;
     }
 
-    // 换弹
+    // 换弹（G03：战术保留收匣 vs 空仓抛匣上膛 + 安全取消零重复音效/零重复掉落 + 无独立部件/GLB 兜底）
     this.shellTilt = Math.max(0, this.shellTilt - dt * 3.8);
     const inShellReload = !!(this.reload && this.reload.shell);
     this.shellReloadBlend = damp(this.shellReloadBlend, inShellReload ? 1 : 0, 14, dt);
+    const feelOn = S.v8FeelFx !== false;
+    let magRotZ = 0, magRotX = 0, magX = 0;
     if (this.reload) {
       const r = this.reload; r.t += dt / Math.max(0.05, r.dur); const T = r.t;
+      const cls = ViewModel.classifyReload(r.id || id);
+      const isEmpty = !!r.empty;
+      const hasMagPart = !!(m.mag && m.magBase && !m.isGLB);
       const snd = (key, at, name, vol = 0.55) => { if (!r.s[key] && T >= at) { r.s[key] = 1; Sound.play(name, { vol }); } };
+      const charmKick = (key, at, phase, strength = 1.0) => {
+        if (!r.s[key] && T >= at) {
+          r.s[key] = 1;
+          this.triggerCharmReloadImpulse(phase, strength);
+        }
+      };
       if (r.shell) {
-        if (T >= 1 && !actor.reloading) this.reload = null;
+        charmKick('ck_sh', 0.28, 'shell', 0.85);
+        if (T >= 1 && !actor.reloading) this._cancelReload();
         else if (T > 1) r.t = 1;
       } else if (m.dualWield) {
-        // 双持贝瑞塔低头换弹翻腕演出
+        // 双持贝瑞塔低头换弹翻腕演出（空仓抛双匣，战术收匣）
         const dip = smoothstep(0, 0.18, T) * (1 - smoothstep(0.78, 0.96, T));
         pos.y -= dip * 0.26;
         rot.x -= dip * 0.85;
-        snd('o', 0.18, 'magout'); snd('i', 0.58, 'magin'); snd('b', 0.82, 'slideback');
-        if (T >= 1) this.reload = null;
-      } else {
+        if (feelOn && isEmpty && T >= 0.20 && !r.s.droppedMag) {
+          r.s.droppedMag = 1;
+          this._spawnDroppedMag(m, 'dual', lh, -0.45);
+          this._spawnDroppedMag(m, 'dual', lh, 0.45);
+        }
+        charmKick('ck_o', 0.18, 'magout', 0.95);
+        charmKick('ck_i', 0.58, 'magin', 1.05);
+        snd('o', 0.18, 'magout'); snd('i', 0.58, 'magin');
+        if (isEmpty || !feelOn) snd('b', 0.82, 'slideback');
+        if (T >= 1) this._cancelReload();
+      } else if (!feelOn) {
+        // V8 手感开关关闭 -> 原版基线换弹路径
         const tilt = smoothstep(0, 0.14, T) * (1 - smoothstep(0.82, 0.97, T));
         const pistol = type === 'pistol';
         rot.z += tilt * (pistol ? 0.3 : 0.5); rot.x += tilt * 0.14; pos.x -= tilt * 0.025; pos.y -= tilt * 0.012; rot.y -= tilt * 0.12;
         if (T < 0.45) { magOff = T < 0.2 ? 0 : -Math.pow((T - 0.2) / 0.25, 2) * 0.4; magVis = T < 0.42; }
         else if (T < 0.64) { const k = easeOut(seg(T, 0.45, 0.64)); magOff = -(1 - k) * 0.22; magZ = (1 - k) * 0.04; }
-        // 左轮换弹时弹巢向左摆出并快速旋转上弹
         if (id === 'revolver' && m.cylinder) {
           const swing = smoothstep(0.10, 0.22, T) * (1 - smoothstep(0.76, 0.88, T));
           m.cylinder.position.x = -swing * 0.036;
@@ -999,13 +2043,121 @@ class ViewModel {
           if (k > 0.5) L.z += Math.sin((k - 0.5) * 2 * Math.PI) * 0.05;
           if (T > 0.86) L.lerpVectors(_vmT.copy(m.bolt.position).add(_vmT2.set(0.03, 0, 0.02)), m.guard, seg(T, 0.86, 0.97));
         } else L.lerpVectors(_vmT.copy(mw).add(_vmT2.set(0, -0.06, 0)), m.guard, seg(T, 0.74, 0.92));
+        charmKick('ck_o', 0.18, 'magout', 0.95);
+        charmKick('ck_i', 0.60, 'magin', 1.10);
+        if (r.empty) charmKick('ck_b', 0.80, 'bolt', 1.0);
         snd('o', 0.18, 'magout'); snd('i', 0.6, 'magin');
         if (r.empty) snd('b', 0.8, pistol ? 'slideback' : (type === 'sniper' ? 'awpbolt' : 'bolt'));
         if (r.empty && T > 0.8) this.slideBack = 0;
-        if (T >= 1) {
-          this.reload = null;
-          if (id === 'revolver' && m.cylinder) m.cylinder.position.x = 0;
+        if (T >= 1) this._cancelReload();
+      } else {
+        const sx = lh ? -1 : 1;
+        const pistol = cls === 'pistol' || cls === 'revolver';
+        const heavy = cls === 'lmg' || cls === 'semi_sniper' || cls === 'drum_shotgun';
+        const topMag = cls === 'smg_top';
+        const tilt = smoothstep(0, 0.14, T) * (1 - smoothstep(isEmpty ? 0.86 : 0.78, 0.97, T));
+        const tiltAmt = pistol ? 0.30 : heavy ? 0.56 : topMag ? 0.38 : 0.48;
+        rot.z += tilt * tiltAmt;
+        rot.x += tilt * (heavy ? 0.18 : 0.13);
+        pos.x -= tilt * (heavy ? 0.032 : 0.024);
+        pos.y -= tilt * (heavy ? 0.018 : 0.012);
+        rot.y -= tilt * 0.11;
+
+        if (cls === 'revolver' && m.cylinder) {
+          const swing = smoothstep(0.10, 0.22, T) * (1 - smoothstep(0.76, 0.88, T));
+          m.cylinder.position.x = -swing * 0.036 * sx;
+          this.revCylTarget += swing * dt * 10;
+          if (isEmpty && T >= 0.22 && !r.s.dumpedBrass) {
+            r.s.dumpedBrass = 1;
+            if (typeof Effects !== 'undefined' && Effects.shell) {
+              const p0 = new THREE.Vector3();
+              m.cylinder.getWorldPosition(p0);
+              p0.add(this._worldCamPos(actor, _vmT2));
+              for (let k = 0; k < 4; k++) {
+                Effects.shell(p0, new THREE.Vector3((Math.random() - 0.5) * 0.9, -0.4 + Math.random() * 0.3, (Math.random() - 0.5) * 0.9), false, { fromBolt: true, kind: 'pistol', wid: 'revolver' });
+              }
+            }
+          }
+        } else if (!isEmpty) {
+          // 战术换弹：左手卸下未打空弹匣收入胸挂/腰包（不落地、不拉枪机）
+          if (T < 0.38) {
+            const k = smoothstep(0.16, 0.38, T);
+            magOff = -k * (topMag ? -0.14 : 0.24);
+            magX = -k * 0.08 * sx;
+            magRotZ = k * 0.28 * sx;
+            magVis = hasMagPart && T < 0.36;
+          } else if (T < 0.62) {
+            const k = easeOut(seg(T, 0.42, 0.62));
+            magOff = -(1 - k) * (topMag ? -0.13 : 0.22);
+            magZ = (1 - k) * 0.04;
+            magRotZ = (1 - k) * 0.14 * sx;
+            magVis = hasMagPart;
+          }
+        } else {
+          // 空仓换弹：抛弃空弹匣到地面（严格通过 r.s.droppedMag 锁存只掉落 1 个）+ 插入新弹匣 + 拉栓/复进
+          if (T >= 0.19 && !r.s.droppedMag) {
+            r.s.droppedMag = 1;
+            this._spawnDroppedMag(m, cls, lh, 0);
+          }
+          if (T < 0.42) {
+            const k = smoothstep(0.17, 0.34, T);
+            magOff = topMag ? k * 0.12 : -k * 0.38;
+            magRotX = k * 0.22;
+            magVis = hasMagPart && T < 0.22;
+          } else if (T < 0.60) {
+            const k = easeOut(seg(T, 0.42, 0.60));
+            magOff = topMag ? (1 - k) * 0.12 : -(1 - k) * 0.24;
+            magZ = (1 - k) * 0.045;
+            magVis = hasMagPart;
+          }
         }
+
+        // 左手 IK 路径（无独立弹匣模型 / GLB 自动安全兜底不穿掌）
+        const mw = m.magWell || m.guard;
+        const mwX = hasMagPart ? mw.x : (m.guard.x * 0.6);
+        const mwY = hasMagPart ? mw.y : (m.guard.y - 0.05);
+        const mwZ = hasMagPart ? mw.z : (m.guard.z + 0.08);
+        if (T < 0.16) {
+          L.lerpVectors(m.guard, _vmT.set(mwX, mwY - 0.06, mwZ), seg(T, 0.05, 0.16));
+        } else if (T < 0.42) {
+          const stowX = isEmpty ? 0 : -0.10 * sx;
+          L.set(mwX + stowX * smoothstep(0.18, 0.40, T), mwY - 0.06 + (topMag ? 0.06 : clamp(magOff, -0.22, 0.14)), mwZ);
+        } else if (T < 0.60) {
+          L.set(mwX, mwY - 0.06 + (topMag ? 0.05 : clamp(magOff, -0.22, 0.14)), mwZ + magZ);
+        } else if (T < 0.70) {
+          L.set(mwX, mwY - 0.055, mwZ);
+          rot.x += Math.sin(seg(T, 0.60, 0.70) * Math.PI) * (heavy ? 0.042 : 0.028);
+        } else if (isEmpty && !pistol && m.bolt && !m.isGLB) {
+          const k = seg(T, 0.72, 0.88);
+          L.lerpVectors(_vmT.set(mwX, mwY - 0.055, mwZ), _vmT2.copy(m.boltBase || m.bolt.position).add(_vmT3.set(0.028, 0.0, 0.02)), smoothstep(0, 0.35, k));
+          if (k > 0.35 && k < 0.85) {
+            const pull = Math.sin(seg(k, 0.35, 0.85) * Math.PI);
+            L.z += pull * 0.055;
+            if (m.boltBase) {
+              m.bolt.position.z = m.boltBase.z + pull * 0.052;
+              if (cls === 'bolt_sniper') m.bolt.rotation.z = (m.boltRot ? m.boltRot.z : 0) + pull * 0.82;
+            }
+          } else if (T >= 0.88 && m.boltBase) {
+            m.bolt.position.copy(m.boltBase);
+            if (m.boltRot) m.bolt.rotation.copy(m.boltRot);
+          }
+          if (T > 0.88) L.lerpVectors(_vmT.copy(m.boltBase || m.bolt.position).add(_vmT2.set(0.028, 0, 0.02)), m.guard, seg(T, 0.88, 0.97));
+        } else if (isEmpty && pistol && m.slide && m.slideBase && !m.isGLB) {
+          const k = seg(T, 0.72, 0.86);
+          const pull = k < 0.55 ? k / 0.55 : (1 - (k - 0.55) / 0.45);
+          m.slide.position.z = m.slideBase.z + Math.max(0, pull) * 0.036;
+          L.lerpVectors(_vmT.set(mwX, mwY - 0.055, mwZ), m.guard, seg(T, 0.72, 0.92));
+        } else {
+          L.lerpVectors(_vmT.set(mwX, mwY - 0.055, mwZ), m.guard, seg(T, 0.70, 0.90));
+        }
+        charmKick('ck_o', 0.17, 'magout', heavy ? 1.25 : 1.0);
+        charmKick('ck_i', 0.58, 'magin', heavy ? 1.35 : 1.15);
+        if (isEmpty) charmKick('ck_b', 0.78, 'bolt', heavy ? 1.2 : 1.0);
+        snd('o', 0.17, 'magout');
+        snd('i', 0.58, 'magin');
+        if (isEmpty) snd('b', 0.78, pistol ? 'slideback' : (cls === 'bolt_sniper' ? 'awpbolt' : 'bolt'));
+        if (isEmpty && T > 0.82) this.slideBack = 0;
+        if (T >= 1) this._cancelReload();
       }
     } else if (id === 'revolver' && m.cylinder) {
       m.cylinder.position.x = damp(m.cylinder.position.x, 0, 18, dt);
@@ -1022,7 +2174,16 @@ class ViewModel {
       const mw = m.magWell || m.guard;
       L.lerpVectors(m.guard, _vmT.copy(mw).add(_vmT2.set(0.02, -0.045 + pulse * 0.042, 0.02 - pulse * 0.018)), clamp(srb + pulse * 0.25, 0, 1));
     }
-    if (m.mag && m.magBase && !m.dualWield) { m.mag.position.copy(m.magBase); m.mag.position.y += magOff; m.mag.position.z += magZ; m.mag.visible = magVis; }
+    if (m.mag && m.magBase && !m.dualWield) {
+      m.mag.position.copy(m.magBase);
+      m.mag.position.x += magX;
+      m.mag.position.y += magOff;
+      m.mag.position.z += magZ;
+      if (m.magRotBase) {
+        m.mag.rotation.set(m.magRotBase.x + magRotX, m.magRotBase.y, m.magRotBase.z + magRotZ);
+      }
+      m.mag.visible = magVis;
+    }
 
     // 双持贝瑞塔独立左右枪体弹簧后坐与套筒动画
     if (m.dualWield && m.rightGun && m.leftGun) {
@@ -1070,6 +2231,55 @@ class ViewModel {
       } else {
         m.belt.position.copy(m.beltBase);
       }
+    }
+
+    // W03 杠杆步枪射后独立杠杆循环摆动动画
+    if (m.lever && m.leverRot) {
+      const lcLeft = (actor && actor.weapon && actor.weapon.id === 'lever_rifle') ? (actor.weapon.leverCycleLeft || 0) : 0;
+      const lcDur = (actor && actor.weapon && actor.weapon.leverCycleDur) || 0.72;
+      if (lcLeft > 0.001 && lcDur > 0) {
+        const u = 1 - clamp(lcLeft / lcDur, 0, 1);
+        const swing = Math.sin(u * Math.PI);
+        m.lever.rotation.x = m.leverRot.x - swing * 0.92;
+        rot.z += swing * 0.12;
+        rot.x += swing * 0.06;
+      } else if (this.leverAnim > 0) {
+        this.leverAnim = Math.max(0, this.leverAnim - dt * 2.2);
+        const swing = Math.sin(this.leverAnim * Math.PI);
+        m.lever.rotation.x = m.leverRot.x - swing * 0.85;
+      } else {
+        m.lever.rotation.copy(m.leverRot);
+      }
+    }
+
+    // W05 第一人称战术防暴盾举盾/收盾姿态插值（视野清晰区分：举盾防弹窗居中护面，收盾侧移露出手枪）
+    if (def.riotShield && m.shieldBody && m.shieldBase && m.shieldRot) {
+      const wantShield = !!(actor && (actor.shieldRaised || (actor.weapon && actor.weapon.shieldRaised)));
+      this.shieldBlend = damp(this.shieldBlend || 0, wantShield ? 1 : 0, 14, dt);
+      const sb = this.shieldBlend;
+      m.shieldBody.position.set(
+        lerp(m.shieldBase.x - 0.14, 0.01, sb),
+        lerp(m.shieldBase.y - 0.12, 0.06, sb),
+        lerp(m.shieldBase.z + 0.06, -0.05, sb),
+      );
+      m.shieldBody.rotation.set(
+        lerp(m.shieldRot.x + 0.14, 0.0, sb),
+        lerp(m.shieldRot.y + 0.58, 0.0, sb),
+        lerp(m.shieldRot.z + 0.24, 0.0, sb),
+      );
+      pos.x += lerp(0.03, -0.06, sb);
+      pos.y += lerp(-0.02, 0.04, sb);
+      this._vmShieldState = wantShield ? 'raised' : 'stowed';
+    }
+
+    // W08 飞刀投掷前冲与甩腕动画
+    if (id === 'throwing_knife' && this.tkThrowAnim > 0) {
+      this.tkThrowAnim = Math.max(0, this.tkThrowAnim - dt * 3.4);
+      const u = 1 - this.tkThrowAnim;
+      const snap = Math.sin(u * Math.PI);
+      pos.z -= snap * 0.24;
+      pos.y += snap * 0.05;
+      rot.x -= snap * 1.15;
     }
 
     // M82A1 巴雷特标志性短后坐重枪管向后缓冲复进
@@ -1120,15 +2330,35 @@ class ViewModel {
       m.slide.position.z = m.slideBase.z + (this.slideBack ? 0.035 : 0);
     }
 
-    // 通用检视 + 赤霄唐刀纳鞘检视 + 战术战斧单手旋斧检视
+    // G04 开镜立即打断检视，防止镜内遮挡
+    if (this.inspect >= 0 && (actor.scoped || ob > 0.05 || (actor.zoom || 0) > 0)) {
+      this.inspect = -1;
+    }
+    // G04 分枪类自然检视编排（保留冷兵器专属检视不变）
+    let inspectCharmImpulse = 0;
     if (this.inspect >= 0) {
-      this.inspect += dt / 2.8;
-      const T = this.inspect;
-      const a = smoothstep(0, 0.2, T) * (1 - smoothstep(0.45, 0.6, T));
-      const b = smoothstep(0.5, 0.65, T) * (1 - smoothstep(0.85, 1, T));
-      rot.y += a * 0.9 - b * 0.5; rot.z += a * 0.6 - b * 0.9; rot.x += a * 0.2 + b * 0.25;
-      pos.x -= a * 0.06 + b * 0.03; pos.z += a * 0.05;
-      if (T >= 1) this.inspect = -1;
+      const feelOn = S.v8FeelFx !== false;
+      if (!feelOn) {
+        this.inspect += dt / 2.8;
+        const T = this.inspect;
+        const a = smoothstep(0, 0.2, T) * (1 - smoothstep(0.45, 0.6, T));
+        const b = smoothstep(0.5, 0.65, T) * (1 - smoothstep(0.85, 1, T));
+        rot.y += a * 0.9 - b * 0.5; rot.z += a * 0.6 - b * 0.9; rot.x += a * 0.2 + b * 0.25;
+        pos.x -= a * 0.06 + b * 0.03; pos.z += a * 0.05;
+        if (T >= 1) this.inspect = -1;
+      } else {
+        const preview = ViewModel.computeFirearmInspect(id, type, clamp(this.inspect, 0, 1), lh);
+        this.inspect += dt / preview.dur;
+        const T = clamp(this.inspect, 0, 1);
+        const ins = ViewModel.computeFirearmInspect(id, type, T, lh);
+        pos.x += ins.px; pos.y += ins.py; pos.z += ins.pz;
+        rot.x += ins.rx; rot.y += ins.ry; rot.z += ins.rz;
+        if (ins.revSpin > 0 && m.cylinder) {
+          this.revCylTarget += dt * 4.5 * ins.revSpin;
+        }
+        inspectCharmImpulse = ins.charmPulse || 0;
+        if (T >= 1) this.inspect = -1;
+      }
     }
     if (this.katanaInspect >= 0 && id === 'katana') {
       this.katanaInspect += dt / 3.1;
@@ -1664,15 +2894,15 @@ class ViewModel {
       m.karambit.rotation.x = ang;
     }
 
-    // 2 自由度弹簧挂件物理更新（响应平移/前后加速/跳跃/甩枪角速度/开火后坐）
+    // 2 自由度弹簧挂件物理更新（响应平移/前后加速/跳跃/甩枪角速度/开火后坐 + G04 检视摆动脉冲）
     if (m.charmPivot && typeof Gunsmith !== 'undefined' && Gunsmith.updateCharmPhysics) {
       Gunsmith.updateCharmPhysics(
         m.charmPivot,
         dt,
-        latV * 2.4 + this.swayX * 6.0,
+        latV * 2.4 + this.swayX * 6.0 + inspectCharmImpulse * 4.5,
         actor.vel.y * 0.4 + ky * 2.2,
         fwdV * 2.0 + kz * 5.0,
-        -sxIn * 0.055 + kry * 1.4,
+        -sxIn * 0.055 + kry * 1.4 + inspectCharmImpulse * 2.5,
         -syIn * 0.055 + krx * 1.6,
       );
     }
@@ -1712,6 +2942,25 @@ class ViewModel {
     m.group.rotation.set(rot.x, rot.y, rot.z, 'YXZ');
     m.group.updateMatrix();
     m.group.matrixWorldNeedsUpdate = true;
+    // G02 局部热浪面片在当帧矩阵更新后精准贴附枪口上方（零 1 帧滞后）
+    if (this.heatShimmerMesh && this.heatShimmerMat) {
+      const showShim = this.barrelHeat > 0.40
+        && S.v8FeelFx !== false
+        && S.v8HeatShimmer !== false
+        && S.quality !== 'low'
+        && !this.hidden
+        && ob < 0.35
+        && (actor.zoom || 0) === 0
+        && m.muzzle;
+      this.heatShimmerMesh.visible = !!showShim;
+      if (showShim) {
+        this.heatShimmerMat.uniforms.uTime.value = this.t;
+        this.heatShimmerMat.uniforms.uHeat.value = this.barrelHeat;
+        _vmA.copy(m.muzzle.position).applyMatrix4(m.group.matrix);
+        this.heatShimmerMesh.position.set(_vmA.x, _vmA.y + 0.055, _vmA.z);
+        this.heatShimmerMesh.lookAt(0, 0, 0);
+      }
+    }
 
     // 手臂装配（生化利爪直接使用异变手爪，隐藏人类战术手套袖管）
     if (m.isClaws) {
@@ -1804,21 +3053,70 @@ class ViewModel {
     if (this.cur && this.cur.dualWield) return this.dualSide === 1 ? -1 : 1;
     return (typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand) ? -1 : 1;
   }
+  _tickPendingShells(dt, actor, camQuat) {
+    if (!this.pendingShells.length) return;
+    const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+    const q = (camQuat && camQuat.quaternion) ? camQuat.quaternion : (camQuat || this.camera.quaternion);
+    const wPos = this._worldCamPos(actor, _vmT2);
+    for (let i = this.pendingShells.length - 1; i >= 0; i--) {
+      const p = this.pendingShells[i];
+      if (!actor || !actor.alive || p.gen !== this.shellGen || p.wid !== this.curId) {
+        this.pendingShells.splice(i, 1);
+        continue;
+      }
+      p.t -= dt;
+      if (p.t <= 0) {
+        this.pendingShells.splice(i, 1);
+        const prof = ViewModel.getShellProfile(p.wid);
+        const lh = !!S.leftHand;
+        const sx = lh ? -1 : 1;
+        const origin = new THREE.Vector3();
+        if (this.hidden) {
+          origin.copy(wPos);
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+          const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+          const up = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+          origin.addScaledVector(fwd, 0.34).addScaledVector(right, 0.14 * sx).addScaledVector(up, -0.10);
+        } else {
+          this.ejectWorld(origin).add(wPos);
+        }
+        const rightV = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+        const upV = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+        const fwdV = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+        const vel = new THREE.Vector3()
+          .addScaledVector(rightV, prof.spdR * sx * (0.9 + Math.random() * 0.25))
+          .addScaledVector(upV, prof.spdU * (0.85 + Math.random() * 0.30))
+          .addScaledVector(fwdV, prof.spdB * (0.8 + Math.random() * 0.40));
+        Effects.shell(origin, vel, p.kind !== 'pistol', { fromBolt: true, kind: p.kind, wid: p.wid });
+      }
+    }
+  }
   ejectWorld(out) {
     if (!this.cur || !this.cur.eject) return out.set(0, 0, 0);
     const m = this.cur;
+    const lh = (typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand) ? true : false;
     if (m.dualWield && m.ejectL && m.ejectR) {
       const ep = this.dualSide === 1
         ? _vmA.copy(m.ejectL.position).add(m.leftGun.position)
         : _vmA.copy(m.ejectR.position).add(m.rightGun.position);
       ep.applyMatrix4(m.group.matrix);
-      return out.copy(ep).applyMatrix4(this.camera.matrixWorld);
+      out.copy(ep).applyMatrix4(this.camera.matrixWorld);
+    } else {
+      const sx = this.ejectSign();
+      const ep = _vmA.copy(m.eject.position);
+      ep.x *= sx;
+      ep.applyMatrix4(m.group.matrix);
+      out.copy(ep).applyMatrix4(this.camera.matrixWorld);
     }
-    const sx = this.ejectSign();
-    const ep = _vmA.copy(m.eject.position);
-    ep.x *= sx;
-    ep.applyMatrix4(m.group.matrix);
-    return out.copy(ep).applyMatrix4(this.camera.matrixWorld);
+    this.lastEjectMeta = {
+      wid: this.curId,
+      gen: this.shellGen,
+      lh,
+      dualSide: this.dualSide,
+      pos: out.clone().add(this._worldCamPos(this._lastActor, _vmT2)),
+      time: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    };
+    return out;
   }
   muzzleWorld(out) {
     if (!this.cur) return out.set(0, 0, 0);
@@ -1864,6 +3162,17 @@ ViewModel.POSE = {
   grenade:      { p: [0.14, -0.15, -0.3], r: [0.2, 0.2, -0.2], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
   molotov:      { p: [0.145, -0.115, -0.31], r: [0.1, 0.16, -0.14], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
   c4:           { p: [0.0, -0.18, -0.36], r: [0.55, 0, 0], er: [0.14, -0.2, 0.22], el: [-0.14, -0.2, 0.22] },
+  // Batch 5 W01–W08 1P 持枪基准姿态
+  mk14_dmr:       { p: [0.132, -0.150, -0.35], r: [0.0, 0.046, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  db_shotgun:     { p: [0.138, -0.145, -0.34], r: [0.0, 0.050, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  lever_rifle:    { p: [0.132, -0.140, -0.34], r: [0.0, 0.048, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  mp5sd:          { p: [0.122, -0.128, -0.32], r: [0.0, 0.048, 0], er: [0.12, -0.2, 0.24], el: [-0.12, -0.22, 0.20] },
+  riot_shield:    { p: [0.020, -0.145, -0.34], r: [0.0, 0.020, 0], er: [0.14, -0.2, 0.24], el: [-0.14, -0.2, 0.22] },
+  shield:         { p: [0.020, -0.145, -0.34], r: [0.0, 0.020, 0], er: [0.14, -0.2, 0.24], el: [-0.14, -0.2, 0.22] },
+  crossbow:       { p: [0.128, -0.144, -0.33], r: [0.0, 0.042, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  flare_gun:      { p: [0.102, -0.120, -0.33], r: [0.0, 0.068, 0], er: [0.12, -0.2, 0.26], el: [-0.13, -0.2, 0.24] },
+  flare:          { p: [0.102, -0.120, -0.33], r: [0.0, 0.068, 0], er: [0.12, -0.2, 0.26], el: [-0.13, -0.2, 0.24] },
+  throwing_knife: { p: [0.140, -0.135, -0.28], r: [0.18, -0.22, -0.20], er: [0.10, -0.2, 0.24], el: [-0.10, -0.2, 0.20] },
 };
 const _vmP = new THREE.Vector3(), _vmR = new THREE.Vector3(), _vmL = new THREE.Vector3(), _vmT = new THREE.Vector3(), _vmT2 = new THREE.Vector3(), _vmT3 = new THREE.Vector3();
 const _vmA = new THREE.Vector3(), _vmB = new THREE.Vector3(), _vmC = new THREE.Vector3(), _vmD = new THREE.Vector3();

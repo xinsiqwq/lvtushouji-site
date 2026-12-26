@@ -1,0 +1,28 @@
+[c08-verify] timestamp=2026-12-23T16:05:59.216Z
+[c08-verify] server=http://127.0.0.1:55898 (isolated ephemeral port, not 4173)
+[c08-verify] registered_maps=19
+[c08-verify] map=dust               status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=220.1 ok=true
+[c08-verify] map=frost              status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=13.4 ok=true
+[c08-verify] map=harbor             status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=14.4 ok=true
+[c08-verify] map=mars               status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=12.2 ok=true
+[c08-verify] map=ship               status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=159.5 ok=true
+[c08-verify] map=skyline            status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=54.8 ok=true
+[c08-verify] map=biolab             status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=34.1 ok=true
+[c08-verify] map=orbital            status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=20.8 ok=true
+[c08-verify] map=citadel            status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=139.8 ok=true
+[c08-verify] map=iwanna             status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=58.4 ok=true
+[c08-verify] map=neon_harbor        status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=17.3 ok=true
+[c08-verify] map=polar_outpost      status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=14 ok=true
+[c08-verify] map=abandoned_mall     status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=41.7 ok=true
+[c08-verify] map=subway_station     status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=19.2 ok=true
+[c08-verify] map=island_resort      status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=23.1 ok=true
+[c08-verify] map=foundry_factory    status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=25.1 ok=true
+[c08-verify] map=ancient_courtyard  status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=25.7 ok=true
+[c08-verify] map=abyssal_base       status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=23.4 ok=true
+[c08-verify] map=lost_station       status=200 mime=image/webp dim=1280x720 fallback=0 loadMs=11.6 ok=true
+[c08-verify] roster_update=ok:true ct_has_delta=true t_has_viper=true hide_sync=true hideMs=0.1
+[c08-verify] broken_url_fallback status=404 event=error imgHidden=true fallbackActive=1 fbClassActive=true ok=true
+[c08-verify] extra_loading_screen_webgl_inits=0
+[c08-verify] normal_404_count=0
+[c08-verify] page_error_count=0
+[c08-verify] summary=19/19 maps HTTP 200 image/webp 1280x720, broken_fallback=true, roster=true, extra_webgl=0, normal_404s=0

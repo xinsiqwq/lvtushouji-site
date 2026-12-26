@@ -1,0 +1,70 @@
+{
+  "generatedAt": "2026-12-24T12:09:25.831Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "mapId": "skyline",
+  "videoFile": "l03-skyline-continuous.webm",
+  "videoBytes": 1858682,
+  "totalFrames": 225,
+  "durationSec": 9.901,
+  "codec": "video/webm;codecs=vp9",
+  "maxGlError": 0,
+  "nanBlackBlockCount": 0,
+  "transitions": [
+    {
+      "timecodeSec": 0.063,
+      "phase": "3F Helipad & Glass Skylight",
+      "floorId": "3F",
+      "radarLabel": "B 货舱停机坪 · 3F 楼顶停机坪",
+      "pos": [
+        -28,
+        7.4,
+        -12
+      ],
+      "onGround": true,
+      "glError": 0
+    },
+    {
+      "timecodeSec": 2.204,
+      "phase": "3F->2F Walk & Fall",
+      "floorId": "2F",
+      "radarLabel": "2F 西翼停机坪 · 2F 玻璃天桥与翼台",
+      "pos": [
+        -28,
+        6.15,
+        -8.33
+      ],
+      "onGround": false,
+      "glError": 0
+    },
+    {
+      "timecodeSec": 8.088,
+      "phase": "2F->1F Walk & Fall",
+      "floorId": "1F",
+      "radarLabel": "地下维修管廊 · 1F 全息中庭",
+      "pos": [
+        -18.39,
+        3.05,
+        -5.66
+      ],
+      "onGround": false,
+      "glError": 0
+    }
+  ],
+  "finalFloor": "1F",
+  "finalRadar": "1F 全息中庭 · 1F 全息中庭",
+  "finalPos": [
+    -13.93,
+    0,
+    -5.66
+  ],
+  "visitedFloors": [
+    "3F",
+    "2F",
+    "1F"
+  ],
+  "radarFloorSwitchVerified": true,
+  "allGlZero": true,
+  "zeroNanBlackBlocks": true,
+  "pageErrors": 0,
+  "consoleErrors": 0
+}

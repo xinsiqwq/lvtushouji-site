@@ -9,13 +9,23 @@ import {
 } from '../../shared/arena-utils';
 import { ApiError } from '../../shared/errors';
 import {
+  computeRoomActiveRuleTags,
+  isSandstormWeatherLocked,
   isValidSandstormMap,
   isValidSandstormWeapon,
+  isV9ModeId,
   mapSandstormWireMode,
   normalizeSandstormMapId,
   SANDSTORM_MAP_IDS,
+  SANDSTORM_MAX_ACTIVE_NADES,
   SANDSTORM_ONLINE_MODE_IDS,
   sanitizeSandstormMutators,
+  sanitizeSniperDuelRules,
+  sameLoadoutError,
+  SANDSTORM_KIT_VERSION,
+  SANDSTORM_KIT_VERSION_V9,
+  validateSniperDuelRoom,
+  type SandstormSniperDuelRules,
 } from '../../shared/sandstorm-catalog';
 import { computeSandstormRank } from '../../shared/sandstorm-ranks';
 import type {
@@ -47,7 +57,9 @@ import {
   deleteArenaLobbyRow,
   hashRoomPassword,
   insertArenaMatchAndPrune,
+  normalizeSandstormWeatherPreset,
   type ArenaLobbySummaryV65,
+  type SandstormWeatherPreset,
 } from '../arena/ArenaRoomDO';
 import { writeAppLog } from '../lib/app-logger';
 import { areUsersFriends, emitUserNotification } from '../lib/authz';
@@ -61,7 +73,11 @@ import {
   requireCloudUser,
 } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
-import { getUserSandstormRankId, recordSandstormMatchResults } from './sandstorm';
+import {
+  getUserSandstormRankId,
+  recordSandstormMatchResults,
+  resolveSandstormCanonicalMvp,
+} from './sandstorm';
 
 export const arenaRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
@@ -97,6 +113,13 @@ type ArenaLobbyExtraParsed = {
   activeUserIds: string[];
   ctSize?: number;
   tSize?: number;
+  sameLoadout?: boolean;
+  kitVersion?: number;
+  extendedKits?: boolean;
+  infiniteNades?: boolean;
+  maxActiveNades?: number;
+  sniperDuel?: SandstormSniperDuelRules;
+  activeRuleTags?: string[];
   allVsAi?: boolean;
   startMoney?: number;
   halftimeSwap?: boolean;
@@ -127,6 +150,34 @@ function parseLobbyExtraJson(raw: unknown): ArenaLobbyExtraParsed {
     }
     if (typeof parsed.tSize === 'number' && Number.isInteger(parsed.tSize) && parsed.tSize >= 1 && parsed.tSize <= 5) {
       out.tSize = parsed.tSize;
+    }
+    if (parsed.sameLoadout === true && typeof parsed.kitVersion === 'number') {
+      out.sameLoadout = true;
+      out.kitVersion = parsed.kitVersion;
+    }
+    if (typeof parsed.extendedKits === 'boolean') {
+      out.extendedKits = parsed.extendedKits;
+    }
+    if (typeof parsed.infiniteNades === 'boolean') {
+      out.infiniteNades = parsed.infiniteNades;
+    }
+    if (
+      typeof parsed.maxActiveNades === 'number' &&
+      Number.isInteger(parsed.maxActiveNades) &&
+      parsed.maxActiveNades >= 1 &&
+      parsed.maxActiveNades <= SANDSTORM_MAX_ACTIVE_NADES
+    ) {
+      out.maxActiveNades = parsed.maxActiveNades;
+    }
+    if (parsed.sniperDuel && typeof parsed.sniperDuel === 'object' && !Array.isArray(parsed.sniperDuel)) {
+      out.sniperDuel = sanitizeSniperDuelRules(parsed.sniperDuel);
+    }
+    if (Array.isArray(parsed.activeRuleTags)) {
+      const cleanTags = parsed.activeRuleTags
+        .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        .map((t) => t.trim().slice(0, 32))
+        .slice(0, 8);
+      if (cleanTags.length > 0) out.activeRuleTags = cleanTags;
     }
     if (typeof parsed.allVsAi === 'boolean') {
       out.allVsAi = parsed.allVsAi;
@@ -367,6 +418,12 @@ function mapLobbyRow(row: ArenaLobbyRow): ArenaLobbySummaryV65 {
     region,
     ...(extra.ctSize !== undefined ? { ctSize: extra.ctSize } : {}),
     ...(extra.tSize !== undefined ? { tSize: extra.tSize } : {}),
+    ...(extra.sameLoadout ? { sameLoadout: true, kitVersion: extra.kitVersion } : {}),
+    ...(extra.extendedKits !== undefined ? { extendedKits: extra.extendedKits } : {}),
+    ...(extra.infiniteNades !== undefined ? { infiniteNades: extra.infiniteNades } : {}),
+    ...(extra.maxActiveNades !== undefined ? { maxActiveNades: extra.maxActiveNades } : {}),
+    ...(extra.sniperDuel ? { sniperDuel: extra.sniperDuel } : {}),
+    ...(extra.activeRuleTags && extra.activeRuleTags.length > 0 ? { activeRuleTags: extra.activeRuleTags } : {}),
     ...(extra.allVsAi !== undefined ? { allVsAi: extra.allVsAi } : {}),
     ...(extra.startMoney !== undefined ? { startMoney: extra.startMoney } : {}),
     ...(extra.halftimeSwap !== undefined ? { halftimeSwap: extra.halftimeSwap } : {}),
@@ -1143,7 +1200,64 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     }
     coopMode = body.coopMode;
   }
-  const isRankedStandard = !presetId && mutators.length === 0 && !coopMode;
+  let extendedKits = false;
+  if (body.extendedKits !== undefined) {
+    if (typeof body.extendedKits !== 'boolean') {
+      throw new ApiError('扩展同装套装标识必须为布尔值', 400);
+    }
+    extendedKits = body.extendedKits;
+  }
+  let infiniteNades = false;
+  if (body.infiniteNades !== undefined) {
+    if (typeof body.infiniteNades !== 'boolean') {
+      throw new ApiError('无限投掷娱乐规则标识必须为布尔值', 400);
+    }
+    infiniteNades = body.infiniteNades;
+  }
+  const maxActiveNades =
+    body.maxActiveNades !== undefined && body.maxActiveNades !== null
+      ? parseIntInRange(body.maxActiveNades, '同屏投掷物上限', 1, SANDSTORM_MAX_ACTIVE_NADES)
+      : infiniteNades
+        ? SANDSTORM_MAX_ACTIVE_NADES
+        : undefined;
+  const sniperErr = validateSniperDuelRoom(mode, body.sniperDuel, body.mutators ?? mutators);
+  if (sniperErr) throw new ApiError(sniperErr, 400);
+  const sniperDuelRules = mode === 'sniper_duel' ? sanitizeSniperDuelRules(body.sniperDuel) : undefined;
+  const kitError = sameLoadoutError(body.sameLoadout, body.kitVersion, mode, body.mutators ?? mutators, {
+    extendedKits,
+    infiniteNades,
+    selectedKitId: typeof body.kitId === 'string' ? body.kitId : undefined,
+  });
+  if (kitError) throw new ApiError(kitError, 400);
+  const effectiveKitVersion =
+    extendedKits || infiniteNades ? SANDSTORM_KIT_VERSION_V9 : SANDSTORM_KIT_VERSION;
+  const activeRuleTags = computeRoomActiveRuleTags({
+    mode,
+    sniperDuel: sniperDuelRules,
+    sameLoadout: Boolean(body.sameLoadout),
+    extendedKits,
+    infiniteNades,
+    maxActiveNades,
+  });
+  const isRankedStandard =
+    !body.sameLoadout &&
+    !extendedKits &&
+    !infiniteNades &&
+    !isV9ModeId(mode) &&
+    !presetId &&
+    mutators.length === 0 &&
+    !coopMode;
+  let weatherPreset: SandstormWeatherPreset = 'default';
+  if (body.weatherPreset !== undefined && body.weatherPreset !== null && body.weatherPreset !== '') {
+    if (typeof body.weatherPreset !== 'string') {
+      throw new ApiError('天气预设必须为字符串', 400);
+    }
+    const normalizedWeather = normalizeSandstormWeatherPreset(body.weatherPreset);
+    if (normalizedWeather === 'default' && body.weatherPreset.trim().toLowerCase() !== 'default') {
+      throw new ApiError('天气预设无效，可选 default/noon/sunset/rainstorm/night/morning_fog/sandstorm', 400);
+    }
+    weatherPreset = isSandstormWeatherLocked(mode, mapId, isRankedStandard) ? 'default' : normalizedWeather;
+  }
 
   const region = parseRegionHint(body.region);
   let isPublic = true;
@@ -1264,6 +1378,11 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         mode,
         mapId,
         mutators,
+        ...(body.sameLoadout ? { sameLoadout: true, kitVersion: effectiveKitVersion } : {}),
+        ...(extendedKits ? { extendedKits: true } : {}),
+        ...(infiniteNades ? { infiniteNades: true, maxActiveNades: maxActiveNades ?? SANDSTORM_MAX_ACTIVE_NADES } : {}),
+        ...(sniperDuelRules ? { sniperDuel: sniperDuelRules } : {}),
+        ...(activeRuleTags.length > 0 ? { activeRuleTags } : {}),
         isPublic,
         maxHumans,
         botCount,
@@ -1273,6 +1392,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         isRankedStandard,
         presetId,
         coopMode,
+        weatherPreset,
         region,
         locked,
         ...(passwordHash ? { passwordHash } : {}),
@@ -1571,7 +1691,16 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
 
   const scoreRed = parseIntInRange(body.scoreRed, '红队比分', 0, 100);
   const scoreBlue = parseIntInRange(body.scoreBlue, '蓝队比分', 0, 100);
-  let mvpName = sanitizeArenaPlayerName(body.mvpName, '火星特勤');
+  const rawMvpName = typeof body.mvpName === 'string' ? body.mvpName.trim() : '';
+  let mvpName = rawMvpName ? sanitizeArenaPlayerName(rawMvpName, '') : '';
+  let mvpActorId: string | null =
+    typeof body.mvpActorId === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(body.mvpActorId.trim())
+      ? body.mvpActorId.trim()
+      : null;
+  let mvpUserId: string | null =
+    typeof body.mvpUserId === 'string' && body.mvpUserId.trim().length > 0
+      ? body.mvpUserId.trim().slice(0, 80)
+      : null;
   const mvpKills = parseIntInRange(body.mvpKills, 'MVP 击杀数', 0, 200);
   const mvpDeaths = parseIntInRange(body.mvpDeaths, 'MVP 阵亡数', 0, 200);
   const mvpHeadshots = parseIntInRange(body.mvpHeadshots, 'MVP 爆头数', 0, mvpKills);
@@ -1596,6 +1725,10 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     const maxPlausibleDamage = Math.min(100_000, Math.max(10_000, kills * 1_500 + assists * 500 + 10_000));
     const damage = parseIntInRange(p.damage, '总伤害', 0, maxPlausibleDamage);
     const score = parseIntInRange(p.score, '个人积分', 0, 2_000);
+    const mvps =
+      p.mvps !== undefined && p.mvps !== null
+        ? parseIntInRange(p.mvps, '回合 MVP 数', 0, 100)
+        : undefined;
     const playerId =
       typeof p.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(p.id) ? p.id : `p_${idx + 1}`;
     const weaponKills = sanitizePlayerWeaponKills(p.weaponKills ?? p.weapons, kills);
@@ -1611,6 +1744,7 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
       headshots,
       damage,
       score,
+      ...(mvps !== undefined ? { mvps } : {}),
       ...(weaponKills ? { weaponKills } : {}),
     };
     return stat;
@@ -1732,8 +1866,17 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
       if (matched) {
         claimedPids.add(matched.pid);
         const verifiedName = sanitizeArenaPlayerName(matched.displayName, player.name);
-        if (mvpName === player.name) {
+        const matchesMvpById =
+          (mvpActorId !== null && mvpActorId === player.id) ||
+          (mvpUserId !== null && (mvpUserId === matched.userId || (userHint !== '' && mvpUserId === userHint)));
+        const matchesMvpByLegacyName =
+          mvpActorId === null && mvpUserId === null && mvpName !== '' && mvpName === player.name;
+        if (matchesMvpById || matchesMvpByLegacyName) {
           mvpName = verifiedName;
+          if (matchesMvpById) {
+            mvpUserId = matched.userId;
+            mvpActorId = player.id;
+          }
         }
         player.name = verifiedName;
         player.userId = matched.userId;
@@ -1753,8 +1896,17 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     const firstHuman = players.find((p) => !p.isBot);
     if (firstHuman) {
       const verifiedName = sanitizeArenaPlayerName(user.displayName, firstHuman.name);
-      if (mvpName === firstHuman.name) {
+      const matchesMvpById =
+        (mvpActorId !== null && mvpActorId === firstHuman.id) ||
+        (mvpUserId !== null && mvpUserId === user.id);
+      const matchesMvpByLegacyName =
+        mvpActorId === null && mvpUserId === null && mvpName !== '' && mvpName === firstHuman.name;
+      if (matchesMvpById || matchesMvpByLegacyName) {
         mvpName = verifiedName;
+        if (matchesMvpById) {
+          mvpUserId = user.id;
+          mvpActorId = firstHuman.id;
+        }
       }
       firstHuman.name = verifiedName;
       firstHuman.userId = user.id;
@@ -1762,6 +1914,24 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
       firstHuman.verified = true;
     }
   }
+
+  // R06 (#14): Resolve canonical MVP consistently with client UI & settlement:
+  // all-0-kill/0-mvp/0-damage draw has NO MVP (mvpName='', mvpActorId=null, mvpUserId=null).
+  const canonicalMvp = resolveSandstormCanonicalMvp(players, {
+    winnerTeam,
+    draw: winnerTeam === 'draw',
+    mvpUserId,
+    mvpActorId,
+    mvpName,
+    mvpKills,
+    mvpDeaths,
+  });
+  const finalMvpName = canonicalMvp ? canonicalMvp.name : '';
+  const finalMvpActorId = canonicalMvp ? canonicalMvp.id : null;
+  const finalMvpUserId = canonicalMvp?.userId ? canonicalMvp.userId : null;
+  const finalMvpKills = canonicalMvp ? canonicalMvp.kills : 0;
+  const finalMvpDeaths = canonicalMvp ? canonicalMvp.deaths : 0;
+  const finalMvpHeadshots = canonicalMvp ? canonicalMvp.headshots : 0;
 
   const matchSource: 'online' | 'solo' = isOnline ? 'online' : 'solo';
   const createdAt = new Date().toISOString();
@@ -1775,10 +1945,12 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     winnerTeam,
     scoreRed,
     scoreBlue,
-    mvpName,
-    mvpKills,
-    mvpDeaths,
-    mvpHeadshots,
+    mvpName: finalMvpName,
+    mvpActorId: finalMvpActorId,
+    mvpUserId: finalMvpUserId,
+    mvpKills: finalMvpKills,
+    mvpDeaths: finalMvpDeaths,
+    mvpHeadshots: finalMvpHeadshots,
     durationMs,
     playerCount,
     botCount,

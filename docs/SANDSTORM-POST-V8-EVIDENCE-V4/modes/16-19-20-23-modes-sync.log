@@ -1,0 +1,4 @@
+# Findings #16 / #19 / #20 / #23 — Cross-Client Loadout Sync, Stale Infect Guard, PropHull Soft-Push & Flare Lifecycle
+# Source test: tests/unit/sandstorm-postv8-v4-net-game.test.ts (9 tests, clean-export pass)
+# Evidence tier: VM/模拟传输 + 单元测试
+ [32m鉁?[39m [30m[42m assets [49m[39m tests/unit/sandstorm-postv8-v4-net-game.test.ts [2m([22m[2m9 tests[22m[2m)[22m[33m 10292[2mms[22m[39m

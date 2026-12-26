@@ -1,0 +1,53 @@
+{
+  "generatedAt": "2026-12-24T05:52:34.795Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "mapId": "skyline",
+  "sequence": [
+    {
+      "file": "l03-floor-3f.webp",
+      "bytes": 120958,
+      "pos": [
+        -28,
+        7.4,
+        -12
+      ],
+      "floorId": "3F",
+      "floorLabel": "3F 楼顶停机坪",
+      "radarLabel": "B 货舱停机坪 · 3F 楼顶停机坪",
+      "glError": 0,
+      "meanLum": 91.3,
+      "nanBlackBlockSuspect": false
+    },
+    {
+      "file": "l03-floor-2f.webp",
+      "bytes": 186528,
+      "pos": [
+        -28,
+        4.2,
+        -5.66
+      ],
+      "floorId": "2F",
+      "floorLabel": "2F 玻璃天桥与翼台",
+      "radarLabel": "2F 西翼停机坪 · 2F 玻璃天桥与翼台",
+      "glError": 0,
+      "meanLum": 75.6,
+      "nanBlackBlockSuspect": false
+    },
+    {
+      "file": "l03-floor-1f.webp",
+      "bytes": 218254,
+      "pos": [
+        -14.55,
+        0,
+        -5.66
+      ],
+      "floorId": "1F",
+      "floorLabel": "1F 全息中庭",
+      "radarLabel": "1F 全息中庭 · 1F 全息中庭",
+      "glError": 0,
+      "meanLum": 89.3,
+      "nanBlackBlockSuspect": false
+    }
+  ],
+  "floorSwitchVerified": true
+}

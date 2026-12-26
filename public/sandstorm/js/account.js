@@ -6,12 +6,18 @@
 
 const SANDSTORM_SYNC_META_KEY = 'sandstorm_sync_meta_v1';
 const SANDSTORM_GUEST_DELTA_KEY = 'sandstorm_guest_delta_v1';
+const SANDSTORM_GUEST_CLAIMS_KEY = 'sandstorm_guest_claims_v1';
 const SANDSTORM_CAREER_KEY = 'sandstorm_career_v1';
+const SANDSTORM_MAX_PARKED_CLAIMS = 16;
+const SANDSTORM_MAX_ABSORBED_BATCH_IDS = 64;
+const SANDSTORM_MAX_MEM_ABSORBED_BATCH_IDS = 256;
+const SANDSTORM_LEGACY_UNBATCHED_ID = 'ub_legacy_unbatched';
 
 const SANDSTORM_FREE_SKINS = new Set([
   'default', 'asiimov', 'fade', 'dragon', 'doppler', 'printstream', 'cyber', 'arctic', 'gold',
   'case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic',
   'mars_forge', 'nebula_carbon', 'orbital_white',
+  'reactive_ember', 'reactive_plasma', 'reactive_prism',
 ]);
 const SANDSTORM_FREE_CHARMS = new Set([
   'none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm_dice',
@@ -21,6 +27,7 @@ const SANDSTORM_ALL_SKINS = new Set([
   'case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic',
   'magma', 'singularity', 'biovenom', 'royal_aurora',
   'mars_forge', 'nebula_carbon', 'orbital_white',
+  'reactive_ember', 'reactive_plasma', 'reactive_prism',
 ]);
 const SANDSTORM_ALL_CHARMS = new Set([
   'none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm_dice', 'charm_virus', 'charm_crown',
@@ -84,6 +91,43 @@ const SandstormAccount = {
   _applyingCloud: false,
   _saveTimer: null,
   _syncInFlight: null,
+  _authSessionGen: 0,
+  _profileReqSeq: 0,
+  _lastAppliedProfileSeq: 0,
+  _pendingSaveOwnerId: '',
+  _pendingSaveGen: 0,
+  _deferredGuestDelta: null,
+  _deferredPendingBatchId: '',
+  _deferredPendingBatchIds: null,
+  _deferredIncludesLegacyCareer: false,
+  _absorbedPendingBatchIds: null,
+  _pendingBatchSeq: 0,
+  _deferredGuestMatchTokens: null,
+  _consumedGuestMatchTokens: null,
+  _guestMatchTokenSeq: 0,
+  _legacyCareerAbsorbed: false,
+  _unpersistedCareerCache: null,
+
+  _bumpAuthSessionGen() {
+    this._authSessionGen = (Number(this._authSessionGen) || 0) + 1;
+    return this._authSessionGen;
+  },
+
+  _cancelPendingSaves() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    this._pendingSaveOwnerId = '';
+    this._pendingSaveGen = 0;
+  },
+
+  _isSessionCurrent(ownerId, authSessionGen) {
+    if (authSessionGen !== this._authSessionGen) return false;
+    const curId = this.getUserId();
+    if (!ownerId) return !curId;
+    return curId === ownerId;
+  },
 
   isEmbedded() {
     try {
@@ -125,6 +169,30 @@ const SandstormAccount = {
   isItemUnlocked(type, rawId) {
     const id = typeof rawId === 'string' ? rawId.trim().toLowerCase() : '';
     if (!id) return false;
+    const rawType = typeof type === 'string' ? type.trim().toLowerCase() : '';
+    if (
+      (rawType === 'dogtag' || rawType === 'dogtagstyle' || rawType === 'dogtag_style' || rawType === 'music' || rawType === 'mvpmusickit' || rawType === 'mvp_music' || rawType === 'mvp_music_kit' || rawType === 'mvp') &&
+      typeof window !== 'undefined' &&
+      window.AchievementsV9 &&
+      typeof window.AchievementsV9.isCosmeticUnlocked === 'function'
+    ) {
+      return window.AchievementsV9.isCosmeticUnlocked(rawType, id, {
+        isAdmin: this.isAdmin(),
+        profile: this.profile,
+      });
+    }
+    if (
+      (rawType === 'glove' || rawType === 'gloves' || rawType === 'sticker' || rawType === 'stickers') &&
+      typeof window !== 'undefined' &&
+      window.CosmeticsV9 &&
+      typeof window.CosmeticsV9.isCosmeticUnlocked === 'function'
+    ) {
+      const k = rawType.startsWith('glove') ? 'glove' : 'sticker';
+      return window.CosmeticsV9.isCosmeticUnlocked(k, id, {
+        isAdmin: this.isAdmin(),
+        profile: this.profile,
+      });
+    }
     const normKind = type === 'skins' || type === 'skin'
       ? 'skin'
       : (type === 'charms' || type === 'charm')
@@ -276,25 +344,77 @@ const SandstormAccount = {
     return this.csrfToken || '';
   },
 
+  _normalizeAbsorbedBatchIds(list, cap) {
+    const limit = typeof cap === 'number' && cap > 0 ? cap : SANDSTORM_MAX_ABSORBED_BATCH_IDS;
+    const ordered = [];
+    if (Array.isArray(list)) {
+      for (let i = 0; i < list.length; i += 1) {
+        const id = typeof list[i] === 'string' ? list[i].trim() : '';
+        if (!id) continue;
+        const idx = ordered.indexOf(id);
+        if (idx >= 0) ordered.splice(idx, 1);
+        ordered.push(id);
+      }
+    }
+    return ordered.length > limit ? ordered.slice(ordered.length - limit) : ordered;
+  },
+
+  _mergeAbsorbedBatchIds(baseList, extraList, cap) {
+    const limit = typeof cap === 'number' && cap > 0 ? cap : SANDSTORM_MAX_ABSORBED_BATCH_IDS;
+    const combined = [];
+    const appendAll = (src) => {
+      if (!src) return;
+      const arr = Array.isArray(src) ? src : Array.from(src);
+      for (let i = 0; i < arr.length; i += 1) {
+        const id = typeof arr[i] === 'string' ? arr[i].trim() : '';
+        if (!id) continue;
+        const idx = combined.indexOf(id);
+        if (idx >= 0) combined.splice(idx, 1);
+        combined.push(id);
+      }
+    };
+    appendAll(baseList);
+    appendAll(extraList);
+    return combined.length > limit ? combined.slice(combined.length - limit) : combined;
+  },
+
   getSyncMeta() {
     const parsed = safeJsonParseObject(localStorage.getItem(SANDSTORM_SYNC_META_KEY));
-    if (!parsed) return { ownerUserId: '', legacyMigrated: false };
+    if (!parsed) return { ownerUserId: '', legacyMigrated: false, absorbedPendingBatchIds: [] };
     return {
       ownerUserId: typeof parsed.ownerUserId === 'string' ? parsed.ownerUserId : '',
       legacyMigrated: Boolean(parsed.legacyMigrated),
+      absorbedPendingBatchIds: this._normalizeAbsorbedBatchIds(parsed.absorbedPendingBatchIds, SANDSTORM_MAX_ABSORBED_BATCH_IDS),
     };
   },
 
   setSyncMeta(meta) {
     try {
-      localStorage.setItem(
-        SANDSTORM_SYNC_META_KEY,
-        JSON.stringify({
-          ownerUserId: typeof meta.ownerUserId === 'string' ? meta.ownerUserId : '',
-          legacyMigrated: Boolean(meta.legacyMigrated),
-        }),
+      const prev = this.getSyncMeta();
+      const input = meta && typeof meta === 'object' ? meta : {};
+      const mergedAbsorbed = this._mergeAbsorbedBatchIds(
+        prev.absorbedPendingBatchIds,
+        input.absorbedPendingBatchIds,
+        SANDSTORM_MAX_ABSORBED_BATCH_IDS,
       );
-    } catch (e) { /* ignore */ }
+      const payload = {
+        ownerUserId: typeof input.ownerUserId === 'string' ? input.ownerUserId : prev.ownerUserId,
+        legacyMigrated: input.legacyMigrated !== undefined ? Boolean(input.legacyMigrated) : prev.legacyMigrated,
+        absorbedPendingBatchIds: mergedAbsorbed,
+      };
+      return this._writeStorageJsonStrict(
+        SANDSTORM_SYNC_META_KEY,
+        payload,
+        (reread) =>
+          String(reread.ownerUserId || '') === payload.ownerUserId &&
+          Boolean(reread.legacyMigrated) === payload.legacyMigrated &&
+          mergedAbsorbed.every(
+            (bid) => Array.isArray(reread.absorbedPendingBatchIds) && reread.absorbedPendingBatchIds.includes(bid),
+          ),
+      );
+    } catch (e) {
+      return false;
+    }
   },
 
   getGuestDelta() {
@@ -305,52 +425,1026 @@ const SandstormAccount = {
     try { localStorage.removeItem(SANDSTORM_GUEST_DELTA_KEY); } catch (e) { /* ignore */ }
   },
 
-  recordGuestDelta(matchDelta) {
-    if (this.isAuthenticated() || !matchDelta) return;
+  // V5 #15: 严格持久化并回读校验，禁止 localStorage 写满/抛错时在内存中假装认领成功
+  _writeStorageJsonStrict(key, obj, verifyFn) {
     try {
-      const cur = this.getGuestDelta() || {
-        matches: 0,
-        wins: 0,
-        kills: 0,
-        deaths: 0,
-        assists: 0,
-        headshots: 0,
-        damage: 0,
-        mvps: 0,
-        weapons: {},
-        maps: {},
-        updatedAt: '',
-      };
-      cur.matches = (cur.matches || 0) + (matchDelta.matches || 0);
-      cur.wins = (cur.wins || 0) + (matchDelta.wins || 0);
-      cur.kills = (cur.kills || 0) + (matchDelta.kills || 0);
-      cur.deaths = (cur.deaths || 0) + (matchDelta.deaths || 0);
-      cur.assists = (cur.assists || 0) + (matchDelta.assists || 0);
-      cur.headshots = (cur.headshots || 0) + (matchDelta.headshots || 0);
-      cur.damage = (cur.damage || 0) + (matchDelta.damage || 0);
-      cur.mvps = (cur.mvps || 0) + (matchDelta.mvps || 0);
-      cur.weapons = cur.weapons && typeof cur.weapons === 'object' ? cur.weapons : {};
-      if (matchDelta.weapons && typeof matchDelta.weapons === 'object') {
-        for (const wid of Object.keys(matchDelta.weapons)) {
-          const cnt = Number(matchDelta.weapons[wid] || 0);
-          if (cnt > 0) cur.weapons[wid] = (cur.weapons[wid] || 0) + cnt;
+      localStorage.setItem(key, JSON.stringify(obj));
+      const reread = safeJsonParseObject(localStorage.getItem(key));
+      if (!reread) return false;
+      if (typeof verifyFn === 'function' && !verifyFn(reread)) return false;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  },
+
+  _hasUnownedLegacyCareer() {
+    const legacyCareer = this.readCareerCache();
+    if (!legacyCareer || legacyCareer._ownerUserId || !this._hasGuestDeltaStats(legacyCareer)) {
+      return false;
+    }
+    if (this._isUnownedCareerMarkerAbsorbed(legacyCareer)) {
+      return false;
+    }
+    if (this._hasLegacyIncludedClaim()) {
+      return false;
+    }
+    return true;
+  },
+
+  _hasGuestDeltaStats(delta) {
+    if (!delta || typeof delta !== 'object') return false;
+    return (
+      Number(delta.matches || 0) > 0 ||
+      Number(delta.wins || 0) > 0 ||
+      Number(delta.kills || 0) > 0 ||
+      Number(delta.deaths || 0) > 0 ||
+      Number(delta.assists || 0) > 0 ||
+      Number(delta.headshots || 0) > 0 ||
+      Number(delta.damage || 0) > 0 ||
+      Number(delta.mvps || 0) > 0
+    );
+  },
+
+  _generateGuestMigrationId(userId) {
+    const uidPart = String(userId || 'u').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12) || 'u';
+    const tsPart = Date.now().toString(36);
+    const randPart = Math.random().toString(36).slice(2, 10).padEnd(8, '0');
+    return `gm_${tsPart}_${randPart}_${uidPart}`;
+  },
+
+  // 剥离全部客户端内部元数据（claimId / claimedBy / claimedAt / promotedFromLegacy /
+  // batchId / absorbedPendingBatchIds / includesLegacyCareer），深拷贝 10 类统计字段，确保发往 /api/sandstorm/sync 的载荷 100% 干净
+  _stripGuestDeltaMeta(delta) {
+    if (!delta || typeof delta !== 'object') return null;
+    const weapons = {};
+    if (delta.weapons && typeof delta.weapons === 'object') {
+      for (const wid of Object.keys(delta.weapons)) {
+        const cnt = Number(delta.weapons[wid] || 0);
+        if (cnt > 0) weapons[wid] = cnt;
+      }
+    }
+    const maps = {};
+    if (delta.maps && typeof delta.maps === 'object') {
+      for (const mid of Object.keys(delta.maps)) {
+        const src = delta.maps[mid];
+        if (src && typeof src === 'object') {
+          maps[mid] = { played: Number(src.played || 0), wins: Number(src.wins || 0) };
         }
       }
-      cur.maps = cur.maps && typeof cur.maps === 'object' ? cur.maps : {};
-      if (matchDelta.maps && typeof matchDelta.maps === 'object') {
-        for (const mid of Object.keys(matchDelta.maps)) {
-          const src = matchDelta.maps[mid];
+    }
+    const out = {
+      matches: Number(delta.matches || 0),
+      wins: Number(delta.wins || 0),
+      kills: Number(delta.kills || 0),
+      deaths: Number(delta.deaths || 0),
+      assists: Number(delta.assists || 0),
+      headshots: Number(delta.headshots || 0),
+      damage: Number(delta.damage || 0),
+      mvps: Number(delta.mvps || 0),
+      weapons,
+      maps,
+    };
+    if (typeof delta.updatedAt === 'string' && delta.updatedAt) {
+      out.updatedAt = delta.updatedAt;
+    }
+    return out;
+  },
+
+  _cloneGuestDeltaEntry(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    const out = this._stripGuestDeltaMeta(entry);
+    if (typeof entry.claimId === 'string' && entry.claimId.trim()) {
+      out.claimId = entry.claimId.trim();
+    }
+    if (typeof entry.claimedBy === 'string' && entry.claimedBy.trim()) {
+      out.claimedBy = entry.claimedBy.trim();
+    }
+    if (Number(entry.claimedAt) > 0) {
+      out.claimedAt = Number(entry.claimedAt);
+    }
+    if (entry.promotedFromLegacy) {
+      out.promotedFromLegacy = true;
+    }
+    if (entry.includesLegacyCareer) {
+      out.includesLegacyCareer = true;
+    }
+    if (typeof entry.batchId === 'string' && entry.batchId.trim()) {
+      out.batchId = entry.batchId.trim();
+    }
+    const absorbed = this._normalizeAbsorbedBatchIds(entry.absorbedPendingBatchIds, SANDSTORM_MAX_ABSORBED_BATCH_IDS);
+    if (absorbed.length > 0) {
+      out.absorbedPendingBatchIds = absorbed;
+    }
+    return out;
+  },
+
+  _readParkedGuestClaims() {
+    const raw = safeJsonParseObject(localStorage.getItem(SANDSTORM_GUEST_CLAIMS_KEY));
+    return raw || {};
+  },
+
+  _writeParkedGuestClaims(map) {
+    try {
+      const keys = map && typeof map === 'object' ? Object.keys(map) : [];
+      if (!keys.length) {
+        localStorage.removeItem(SANDSTORM_GUEST_CLAIMS_KEY);
+        return localStorage.getItem(SANDSTORM_GUEST_CLAIMS_KEY) == null;
+      }
+      const nextMap = {};
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        const cloned = this._cloneGuestDeltaEntry(map[k]);
+        if (cloned) nextMap[k] = cloned;
+      }
+      const nextKeys = Object.keys(nextMap);
+      if (!nextKeys.length) {
+        localStorage.removeItem(SANDSTORM_GUEST_CLAIMS_KEY);
+        return localStorage.getItem(SANDSTORM_GUEST_CLAIMS_KEY) == null;
+      }
+      // V6 #15: 若暂存表已满，不再静默裁掉最早未结算 claim 并返回 true，而是拒绝写入并上报 parked_capacity_full
+      if (nextKeys.length > SANDSTORM_MAX_PARKED_CLAIMS) {
+        this._lastGuestClaimError = 'parked_capacity_full';
+        return false;
+      }
+      return this._writeStorageJsonStrict(
+        SANDSTORM_GUEST_CLAIMS_KEY,
+        nextMap,
+        (reread) => Object.keys(nextMap).every((k) => {
+          const expected = nextMap[k];
+          const got = reread[k];
+          if (!got) return false;
+          if (String(got.claimId || '') !== String(expected.claimId || '')) return false;
+          if (String(got.claimedBy || '') !== String(expected.claimedBy || '')) return false;
+          if (expected.includesLegacyCareer && got.includesLegacyCareer !== true) return false;
+          if (Array.isArray(expected.absorbedPendingBatchIds) && expected.absorbedPendingBatchIds.length > 0) {
+            if (!Array.isArray(got.absorbedPendingBatchIds)) return false;
+            if (!expected.absorbedPendingBatchIds.every((bid) => got.absorbedPendingBatchIds.includes(bid))) return false;
+          }
+          return true;
+        }),
+      );
+    } catch (e) {
+      return false;
+    }
+  },
+
+  _parkClaimedGuestDelta(claimedDelta) {
+    if (!claimedDelta || typeof claimedDelta !== 'object') return false;
+    if (!claimedDelta.claimId || !claimedDelta.claimedBy || !this._hasGuestDeltaStats(claimedDelta)) return false;
+    const map = this._readParkedGuestClaims();
+    const cid = String(claimedDelta.claimId);
+    map[cid] = this._cloneGuestDeltaEntry(claimedDelta);
+    const ok = this._writeParkedGuestClaims(map);
+    if (!ok) {
+      if (this._lastGuestClaimError !== 'parked_capacity_full') {
+        this._lastGuestClaimError = 'park_persist_failed';
+      }
+    }
+    return ok;
+  },
+
+  _mergeGuestDeltaStats(base, add) {
+    const cur = base && typeof base === 'object'
+      ? {
+          matches: Number(base.matches || 0),
+          wins: Number(base.wins || 0),
+          kills: Number(base.kills || 0),
+          deaths: Number(base.deaths || 0),
+          assists: Number(base.assists || 0),
+          headshots: Number(base.headshots || 0),
+          damage: Number(base.damage || 0),
+          mvps: Number(base.mvps || 0),
+          weapons: base.weapons && typeof base.weapons === 'object' ? Object.assign({}, base.weapons) : {},
+          maps: {},
+          updatedAt: typeof base.updatedAt === 'string' ? base.updatedAt : '',
+        }
+      : {
+          matches: 0,
+          wins: 0,
+          kills: 0,
+          deaths: 0,
+          assists: 0,
+          headshots: 0,
+          damage: 0,
+          mvps: 0,
+          weapons: {},
+          maps: {},
+          updatedAt: '',
+        };
+    if (base && base.maps && typeof base.maps === 'object') {
+      for (const mid of Object.keys(base.maps)) {
+        const src = base.maps[mid];
+        if (src && typeof src === 'object') {
+          cur.maps[mid] = { played: Number(src.played || 0), wins: Number(src.wins || 0) };
+        }
+      }
+    }
+    if (add && typeof add === 'object') {
+      cur.matches += Number(add.matches || 0);
+      cur.wins += Number(add.wins || 0);
+      cur.kills += Number(add.kills || 0);
+      cur.deaths += Number(add.deaths || 0);
+      cur.assists += Number(add.assists || 0);
+      cur.headshots += Number(add.headshots || 0);
+      cur.damage += Number(add.damage || 0);
+      cur.mvps += Number(add.mvps || 0);
+      if (add.weapons && typeof add.weapons === 'object') {
+        for (const wid of Object.keys(add.weapons)) {
+          const cnt = Number(add.weapons[wid] || 0);
+          if (cnt > 0) cur.weapons[wid] = Number(cur.weapons[wid] || 0) + cnt;
+        }
+      }
+      if (add.maps && typeof add.maps === 'object') {
+        for (const mid of Object.keys(add.maps)) {
+          const src = add.maps[mid];
           if (!src || typeof src !== 'object') continue;
           const prev = cur.maps[mid] || { played: 0, wins: 0 };
           cur.maps[mid] = {
-            played: (prev.played || 0) + (src.played || 0),
-            wins: (prev.wins || 0) + (src.wins || 0),
+            played: Number(prev.played || 0) + Number(src.played || 0),
+            wins: Number(prev.wins || 0) + Number(src.wins || 0),
           };
         }
       }
-      cur.updatedAt = new Date().toISOString();
-      localStorage.setItem(SANDSTORM_GUEST_DELTA_KEY, JSON.stringify(cur));
+    }
+    cur.updatedAt = new Date().toISOString();
+    return cur;
+  },
+
+  _ensureGuestMatchTokenSets() {
+    if (!(this._deferredGuestMatchTokens instanceof Set)) {
+      this._deferredGuestMatchTokens = new Set();
+    }
+    if (!(this._consumedGuestMatchTokens instanceof Set)) {
+      this._consumedGuestMatchTokens = new Set();
+    }
+  },
+
+  createGuestMatchToken() {
+    this._guestMatchTokenSeq = (Number(this._guestMatchTokenSeq) || 0) + 1;
+    const tsPart = Date.now().toString(36);
+    const randPart = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
+    return `gmt_${tsPart}_${this._guestMatchTokenSeq}_${randPart}`;
+  },
+
+  isGuestMatchConsumed(matchToken) {
+    if (!matchToken || typeof matchToken !== 'string') return false;
+    const tok = matchToken.trim();
+    if (!tok) return false;
+    return Boolean(this._consumedGuestMatchTokens instanceof Set && this._consumedGuestMatchTokens.has(tok));
+  },
+
+  _isGuestMatchDeferred(matchToken) {
+    if (!matchToken || typeof matchToken !== 'string') return false;
+    const tok = matchToken.trim();
+    if (!tok) return false;
+    return Boolean(this._deferredGuestMatchTokens instanceof Set && this._deferredGuestMatchTokens.has(tok));
+  },
+
+  _markGuestMatchTokensConsumed(extraTokens) {
+    this._ensureGuestMatchTokenSets();
+    for (const tok of this._deferredGuestMatchTokens) {
+      if (tok) this._consumedGuestMatchTokens.add(tok);
+    }
+    this._deferredGuestMatchTokens.clear();
+    if (extraTokens) {
+      const list = typeof extraTokens === 'string' ? [extraTokens] : Array.from(extraTokens);
+      for (const tok of list) {
+        if (typeof tok === 'string' && tok.trim()) {
+          this._consumedGuestMatchTokens.add(tok.trim());
+        }
+      }
+    }
+    // 防止单页超长会话内存无界增长：保留最近 512 笔已消费单局凭据
+    while (this._consumedGuestMatchTokens.size > 512) {
+      const oldest = this._consumedGuestMatchTokens.values().next().value;
+      if (oldest === undefined) break;
+      this._consumedGuestMatchTokens.delete(oldest);
+    }
+  },
+
+  _ensurePendingBatchSets() {
+    if (!(this._deferredPendingBatchIds instanceof Set)) {
+      this._deferredPendingBatchIds = new Set();
+    }
+    if (!(this._absorbedPendingBatchIds instanceof Set)) {
+      this._absorbedPendingBatchIds = new Set();
+    }
+  },
+
+  createPendingBatchId() {
+    this._pendingBatchSeq = (Number(this._pendingBatchSeq) || 0) + 1;
+    const tsPart = Date.now().toString(36);
+    const randPart = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
+    return `ub_${tsPart}_${this._pendingBatchSeq}_${randPart}`;
+  },
+
+  getDeferredPendingBatchId() {
+    if (typeof this._deferredPendingBatchId === 'string' && this._deferredPendingBatchId.trim()) {
+      return this._deferredPendingBatchId.trim();
+    }
+    if (this._deferredGuestDelta && this._hasGuestDeltaStats(this._deferredGuestDelta)) {
+      const nextId = this.createPendingBatchId();
+      this._deferredPendingBatchId = nextId;
+      this._ensurePendingBatchSets();
+      this._deferredPendingBatchIds.add(nextId);
+      return nextId;
+    }
+    return '';
+  },
+
+  _recordMemoryAbsorbedBatchIds(ids) {
+    if (!ids) return;
+    this._ensurePendingBatchSets();
+    const list = typeof ids === 'string' ? [ids] : Array.from(ids);
+    for (let i = 0; i < list.length; i += 1) {
+      const id = typeof list[i] === 'string' ? list[i].trim() : '';
+      if (!id) continue;
+      if (this._absorbedPendingBatchIds.has(id)) {
+        this._absorbedPendingBatchIds.delete(id);
+      }
+      this._absorbedPendingBatchIds.add(id);
+    }
+    while (this._absorbedPendingBatchIds.size > SANDSTORM_MAX_MEM_ABSORBED_BATCH_IDS) {
+      const oldest = this._absorbedPendingBatchIds.values().next().value;
+      if (oldest === undefined) break;
+      this._absorbedPendingBatchIds.delete(oldest);
+    }
+  },
+
+  _isPendingBatchAbsorbed(batchId) {
+    if (!batchId || typeof batchId !== 'string') return false;
+    const bid = batchId.trim();
+    if (!bid) return false;
+    // (a) in-memory Set (capped 256)
+    if (this._absorbedPendingBatchIds instanceof Set && this._absorbedPendingBatchIds.has(bid)) {
+      return true;
+    }
+    // (b) primary guest delta slot
+    const primary = this.getGuestDelta();
+    if (primary && Array.isArray(primary.absorbedPendingBatchIds) && primary.absorbedPendingBatchIds.includes(bid)) {
+      return true;
+    }
+    // (c) every parked guest claim entry
+    const parked = this._readParkedGuestClaims();
+    for (const k of Object.keys(parked)) {
+      const entry = parked[k];
+      if (entry && Array.isArray(entry.absorbedPendingBatchIds) && entry.absorbedPendingBatchIds.includes(bid)) {
+        return true;
+      }
+    }
+    // (d) durable sync meta (capped 64)
+    const meta = this.getSyncMeta();
+    if (meta && Array.isArray(meta.absorbedPendingBatchIds) && meta.absorbedPendingBatchIds.includes(bid)) {
+      return true;
+    }
+    return false;
+  },
+
+  _queueUnpersistedGuestDelta(matchDelta, matchToken) {
+    if (!matchDelta || !this._hasGuestDeltaStats(matchDelta)) return false;
+    this._deferredGuestDelta = this._mergeGuestDeltaStats(this._deferredGuestDelta, matchDelta);
+    this._ensurePendingBatchSets();
+    const nextBatchId = this.createPendingBatchId();
+    this._deferredPendingBatchId = nextBatchId;
+    this._deferredPendingBatchIds.add(nextBatchId);
+    if (typeof matchToken === 'string' && matchToken.trim()) {
+      this._ensureGuestMatchTokenSets();
+      this._deferredGuestMatchTokens.add(matchToken.trim());
+    }
+    return true;
+  },
+
+  _readCareerUnpersistedEntry() {
+    const cached = this.readCareerCache();
+    if (!cached || cached._ownerUserId) return null;
+    if (cached._unpersistedGuestDelta && this._hasGuestDeltaStats(cached._unpersistedGuestDelta)) {
+      const rawBatchId = typeof cached._unpersistedGuestDelta.batchId === 'string'
+        ? cached._unpersistedGuestDelta.batchId.trim()
+        : '';
+      const effectiveBatchId = rawBatchId || SANDSTORM_LEGACY_UNBATCHED_ID;
+      if (this._isPendingBatchAbsorbed(effectiveBatchId)) {
+        return null;
+      }
+      return {
+        delta: this._stripGuestDeltaMeta(cached._unpersistedGuestDelta),
+        batchId: effectiveBatchId,
+        includesLegacyCareer: Boolean(cached._unpersistedGuestDelta.includesLegacyCareer),
+      };
+    }
+    // 兼容旧格式：仅有 _unpersistedGuestMatches > 0 但尚无精确分账字段的本地无主缓存
+    if (Number(cached._unpersistedGuestMatches || 0) > 0 && this._hasGuestDeltaStats(cached)) {
+      if (this._isPendingBatchAbsorbed(SANDSTORM_LEGACY_UNBATCHED_ID)) {
+        return null;
+      }
+      return {
+        delta: this._stripGuestDeltaMeta(cached),
+        batchId: SANDSTORM_LEGACY_UNBATCHED_ID,
+        includesLegacyCareer: true,
+      };
+    }
+    return null;
+  },
+
+  _readCareerUnpersistedDelta() {
+    const entry = this._readCareerUnpersistedEntry();
+    return entry ? entry.delta : null;
+  },
+
+  _hasPromotedLegacyClaim() {
+    const cur = this.getGuestDelta();
+    if (cur && cur.promotedFromLegacy) return true;
+    const parked = this._readParkedGuestClaims();
+    for (const k of Object.keys(parked)) {
+      if (parked[k] && parked[k].promotedFromLegacy) return true;
+    }
+    return false;
+  },
+
+  _hasLegacyIncludedClaim() {
+    const cur = this.getGuestDelta();
+    if (cur && (cur.promotedFromLegacy || cur.includesLegacyCareer)) return true;
+    const parked = this._readParkedGuestClaims();
+    for (const k of Object.keys(parked)) {
+      if (parked[k] && (parked[k].promotedFromLegacy || parked[k].includesLegacyCareer)) return true;
+    }
+    return false;
+  },
+
+  _isUnownedCareerMarkerAbsorbed(careerObj) {
+    if (!careerObj || typeof careerObj !== 'object' || careerObj._ownerUserId) return false;
+    const unp = careerObj._unpersistedGuestDelta;
+    if (unp && typeof unp === 'object') {
+      const rawBid = typeof unp.batchId === 'string' ? unp.batchId.trim() : '';
+      const effectiveBid = rawBid || SANDSTORM_LEGACY_UNBATCHED_ID;
+      if (this._isPendingBatchAbsorbed(effectiveBid)) return true;
+    } else if (Number(careerObj._unpersistedGuestMatches || 0) > 0) {
+      if (this._isPendingBatchAbsorbed(SANDSTORM_LEGACY_UNBATCHED_ID)) return true;
+    }
+    const legacyBid = typeof careerObj._legacyAbsorbedBatchId === 'string'
+      ? careerObj._legacyAbsorbedBatchId.trim()
+      : '';
+    return Boolean(legacyBid && this._isPendingBatchAbsorbed(legacyBid));
+  },
+
+  // V9/V10 #15: 判断本机历史无主旧档是否已被纳入本次迁移链路（内存待恢复队列 / 已持久化主槽 / 已提升或含旧档暂存 / 已吸收批次 / 已结算），
+  // 杜绝双键写入失败或跨键清理失败后磁盘旧档未清标记导致后续新局再次合并或提升同一份旧档！
+  hasAbsorbedLegacyCareer() {
+    const diskCareer = this.readCareerCache();
+    return Boolean(
+      this._legacyCareerAbsorbed ||
+      this._deferredIncludesLegacyCareer ||
+      this.getSyncMeta().legacyMigrated ||
+      this.getGuestDelta() ||
+      this._hasLegacyIncludedClaim() ||
+      this._isUnownedCareerMarkerAbsorbed(diskCareer) ||
+      this.hasPendingUnpersistedGuestDelta(),
+    );
+  },
+
+  getEffectiveCareerCache(ownerUserId) {
+    const mem = this._unpersistedCareerCache;
+    if (mem && typeof mem === 'object') {
+      const matchOwner = ownerUserId
+        ? String(mem._ownerUserId || '') === String(ownerUserId)
+        : !mem._ownerUserId;
+      if (matchOwner) {
+        try { return JSON.parse(JSON.stringify(mem)); } catch (e) { /* fallback to disk */ }
+      }
+    }
+    return this.readCareerCache();
+  },
+
+  _setUnpersistedCareerCache(careerObj) {
+    if (!careerObj || typeof careerObj !== 'object') {
+      this._unpersistedCareerCache = null;
+      return;
+    }
+    try {
+      this._unpersistedCareerCache = JSON.parse(JSON.stringify(careerObj));
+    } catch (e) {
+      this._unpersistedCareerCache = Object.assign({}, careerObj);
+    }
+  },
+
+  _clearUnpersistedCareerCache() {
+    this._unpersistedCareerCache = null;
+  },
+
+  _clearCareerUnpersistedDelta() {
+    if (this._unpersistedCareerCache && !this._unpersistedCareerCache._ownerUserId) {
+      delete this._unpersistedCareerCache._unpersistedGuestDelta;
+      delete this._unpersistedCareerCache._unpersistedGuestMatches;
+    }
+    try {
+      const cached = this.readCareerCache();
+      if (!cached || cached._ownerUserId) return;
+      const unp = cached._unpersistedGuestDelta && typeof cached._unpersistedGuestDelta === 'object'
+        ? cached._unpersistedGuestDelta
+        : null;
+      const rawBid = unp && typeof unp.batchId === 'string' ? unp.batchId.trim() : '';
+      const bid = rawBid || ((unp || Number(cached._unpersistedGuestMatches || 0) > 0) ? SANDSTORM_LEGACY_UNBATCHED_ID : '');
+      if (bid) {
+        const meta = this.getSyncMeta();
+        if (Array.isArray(meta.absorbedPendingBatchIds) && meta.absorbedPendingBatchIds.includes(bid)) {
+          // 该待恢复批次已在服务端结算并写入 sync_meta：直接删除陈旧无主缓存，绝不剥离 batchId 后留下裸旧档被重复提升
+          localStorage.removeItem(SANDSTORM_CAREER_KEY);
+          return;
+        }
+      }
+      if (cached._unpersistedGuestDelta || Number(cached._unpersistedGuestMatches || 0) > 0) {
+        const hadIncludesLegacy = Boolean(unp && unp.includesLegacyCareer);
+        delete cached._unpersistedGuestDelta;
+        delete cached._unpersistedGuestMatches;
+        if (bid && hadIncludesLegacy) {
+          cached._legacyAbsorbedBatchId = bid;
+        }
+        localStorage.setItem(SANDSTORM_CAREER_KEY, JSON.stringify(cached));
+      }
     } catch (e) { /* ignore */ }
+  },
+
+  _collectPendingUnpersistedEntry() {
+    const diskEntry = this._readCareerUnpersistedEntry();
+    const mem = this._deferredGuestDelta && this._hasGuestDeltaStats(this._deferredGuestDelta)
+      ? this._stripGuestDeltaMeta(this._deferredGuestDelta)
+      : null;
+    if (mem) {
+      const memIds = [];
+      if (this._deferredPendingBatchIds instanceof Set) {
+        for (const bid of this._deferredPendingBatchIds) {
+          if (typeof bid === 'string' && bid.trim()) memIds.push(bid.trim());
+        }
+      }
+      if (typeof this._deferredPendingBatchId === 'string' && this._deferredPendingBatchId.trim()) {
+        memIds.push(this._deferredPendingBatchId.trim());
+      }
+      if (diskEntry && diskEntry.batchId) {
+        memIds.push(diskEntry.batchId);
+      }
+      return {
+        delta: mem,
+        batchIds: this._normalizeAbsorbedBatchIds(memIds, SANDSTORM_MAX_ABSORBED_BATCH_IDS),
+        includesLegacyCareer: Boolean(this._deferredIncludesLegacyCareer || (diskEntry && diskEntry.includesLegacyCareer)),
+      };
+    }
+    if (!diskEntry) return null;
+    return {
+      delta: diskEntry.delta,
+      batchIds: diskEntry.batchId ? [diskEntry.batchId] : [],
+      includesLegacyCareer: Boolean(diskEntry.includesLegacyCareer),
+    };
+  },
+
+  _collectPendingUnpersistedGuestDelta() {
+    const entry = this._collectPendingUnpersistedEntry();
+    return entry ? entry.delta : null;
+  },
+
+  _hasPersistedCareerUnpersistedDelta() {
+    return Boolean(this._readCareerUnpersistedEntry());
+  },
+
+  hasPendingUnpersistedGuestDelta() {
+    return Boolean(this._collectPendingUnpersistedEntry());
+  },
+
+  _persistGuestDeltaPayload(matchDelta, opts) {
+    const existing = this.getGuestDelta();
+    // V4/V5/V6/V7/V10 #15: 若当前主槽已被某账号领取（在途或待重试），先将其原样可靠转存到暂存表；
+    // 若暂存写失败（如配额满），严禁覆盖主槽，保护原有已领取增量不被破坏或丢失！
+    let base = existing;
+    if (existing && (existing.claimedBy || existing.claimId)) {
+      if (!this._parkClaimedGuestDelta(existing)) {
+        return false;
+      }
+      base = null;
+    }
+    const next = this._mergeGuestDeltaStats(base, matchDelta);
+    delete next.claimId;
+    delete next.claimedBy;
+    delete next.claimedAt;
+    delete next.promotedFromLegacy;
+    delete next.batchId;
+
+    const existingAbsorbed = base && Array.isArray(base.absorbedPendingBatchIds)
+      ? base.absorbedPendingBatchIds
+      : [];
+    const newAbsorbed = opts && opts.absorbedBatchIds
+      ? this._normalizeAbsorbedBatchIds(Array.from(opts.absorbedBatchIds), SANDSTORM_MAX_ABSORBED_BATCH_IDS)
+      : [];
+    const mergedAbsorbed = this._mergeAbsorbedBatchIds(
+      existingAbsorbed,
+      newAbsorbed,
+      SANDSTORM_MAX_ABSORBED_BATCH_IDS,
+    );
+    if (mergedAbsorbed.length > 0) {
+      next.absorbedPendingBatchIds = mergedAbsorbed;
+    } else {
+      delete next.absorbedPendingBatchIds;
+    }
+
+    const includesLegacy = Boolean(
+      (base && base.includesLegacyCareer) ||
+      (opts && opts.includesLegacyCareer),
+    );
+    if (includesLegacy) {
+      next.includesLegacyCareer = true;
+    } else {
+      delete next.includesLegacyCareer;
+    }
+
+    const ok = this._writeStorageJsonStrict(
+      SANDSTORM_GUEST_DELTA_KEY,
+      next,
+      (reread) =>
+        Number(reread.matches || 0) === Number(next.matches || 0) &&
+        Number(reread.wins || 0) === Number(next.wins || 0) &&
+        Number(reread.kills || 0) === Number(next.kills || 0) &&
+        Number(reread.deaths || 0) === Number(next.deaths || 0) &&
+        Number(reread.assists || 0) === Number(next.assists || 0) &&
+        Number(reread.headshots || 0) === Number(next.headshots || 0) &&
+        Number(reread.damage || 0) === Number(next.damage || 0) &&
+        Number(reread.mvps || 0) === Number(next.mvps || 0) &&
+        (!includesLegacy || reread.includesLegacyCareer === true) &&
+        mergedAbsorbed.every(
+          (bid) => Array.isArray(reread.absorbedPendingBatchIds) && reread.absorbedPendingBatchIds.includes(bid),
+        ),
+    );
+    if (!ok) {
+      this._lastGuestClaimError = 'guest_delta_persist_failed';
+    }
+    return ok;
+  },
+
+  // V6/V7/V8/V10 #15: 恢复存储空间后（无论同页还是跨整页刷新），把此前因暂存/主槽写失败留在内存或
+  // sandstorm_career_v1._unpersistedGuestDelta 中的精确未落盘新局安全刷入主游客增量槽，并在同一次原子写入中
+  // 记录 absorbedPendingBatchIds 与 includesLegacyCareer，确保即使随后清标记失败或崩溃也绝不重复合并！
+  flushDeferredGuestDelta() {
+    const entry = this._collectPendingUnpersistedEntry();
+    if (!entry) {
+      this._deferredGuestDelta = null;
+      this._deferredPendingBatchId = '';
+      if (this._deferredPendingBatchIds instanceof Set) this._deferredPendingBatchIds.clear();
+      this._deferredIncludesLegacyCareer = false;
+      this._clearCareerUnpersistedDelta();
+      return true;
+    }
+    if (this._persistGuestDeltaPayload(entry.delta, {
+      absorbedBatchIds: entry.batchIds,
+      includesLegacyCareer: entry.includesLegacyCareer,
+    })) {
+      this._recordMemoryAbsorbedBatchIds(entry.batchIds);
+      if (entry.includesLegacyCareer) this._legacyCareerAbsorbed = true;
+      this._deferredGuestDelta = null;
+      this._deferredPendingBatchId = '';
+      if (this._deferredPendingBatchIds instanceof Set) this._deferredPendingBatchIds.clear();
+      this._deferredIncludesLegacyCareer = false;
+      this._lastGuestClaimError = null;
+      this._markGuestMatchTokensConsumed();
+      this._clearCareerUnpersistedDelta();
+      return true;
+    }
+    return false;
+  },
+
+  _getParkedGuestClaim(userId) {
+    if (!userId) return null;
+    const map = this._readParkedGuestClaims();
+    let best = null;
+    for (const k of Object.keys(map)) {
+      const entry = map[k];
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.claimedBy !== userId || !entry.claimId || !this._hasGuestDeltaStats(entry)) continue;
+      if (!best || Number(entry.claimedAt || 0) < Number(best.claimedAt || 0)) {
+        best = entry;
+      }
+    }
+    return best;
+  },
+
+  _claimGuestDeltaForUser(userId) {
+    if (!userId) return null;
+    // 1. 先检查该用户因登出/切号后产生新游客对局而被暂存的未结算 claim，保持原 claimId 重试以保证幂等
+    const parked = this._getParkedGuestClaim(userId);
+    if (parked) {
+      this._lastGuestClaimError = null;
+      return { claimId: String(parked.claimId), delta: parked, source: 'parked', promotedFromLegacy: Boolean(parked.promotedFromLegacy) };
+    }
+    // 2. 检查主游客增量键：若已被其他用户领取，严禁重复领取或随当前用户发出！
+    const cur = this.getGuestDelta();
+    if (!cur || !this._hasGuestDeltaStats(cur)) {
+      // V7 #15: 若主槽尚空但本地仍有跨刷新未落盘的精确 _unpersistedGuestDelta，先刷入主槽再走统一严格认领
+      if (this.hasPendingUnpersistedGuestDelta()) {
+        this.flushDeferredGuestDelta();
+      }
+      const afterFlush = this.getGuestDelta();
+      if (!afterFlush || !this._hasGuestDeltaStats(afterFlush)) return null;
+      return this._claimGuestDeltaForUser(userId);
+    }
+    if (cur.claimedBy && String(cur.claimedBy) !== userId) {
+      return null;
+    }
+    // 若已由本用户可靠落盘认领，直接复用原 claimId 与 claimedAt（保证重试幂等）
+    if (
+      String(cur.claimedBy || '') === userId &&
+      typeof cur.claimId === 'string' &&
+      cur.claimId.trim() &&
+      Number(cur.claimedAt) > 0
+    ) {
+      this._lastGuestClaimError = null;
+      return { claimId: cur.claimId.trim(), delta: cur, source: 'primary', promotedFromLegacy: Boolean(cur.promotedFromLegacy) };
+    }
+    const claimId = (typeof cur.claimId === 'string' && cur.claimId.trim())
+      ? cur.claimId.trim()
+      : this._generateGuestMigrationId(userId);
+    const claimedAt = Number(cur.claimedAt) > 0 ? Number(cur.claimedAt) : Date.now();
+    // V5/V10 #15: 先构造深拷贝副本严格落盘并回读校验（完整保留 absorbedPendingBatchIds 与 includesLegacyCareer）；
+    // 持久化失败时保持原未认领数据完整并拒绝返回成功！
+    const nextCur = this._cloneGuestDeltaEntry(cur);
+    nextCur.claimId = claimId;
+    nextCur.claimedBy = userId;
+    nextCur.claimedAt = claimedAt;
+    const expectedAbsorbed = Array.isArray(nextCur.absorbedPendingBatchIds) ? nextCur.absorbedPendingBatchIds : [];
+    const persisted = this._writeStorageJsonStrict(
+      SANDSTORM_GUEST_DELTA_KEY,
+      nextCur,
+      (reread) =>
+        String(reread.claimId || '') === claimId &&
+        String(reread.claimedBy || '') === userId &&
+        (!nextCur.includesLegacyCareer || reread.includesLegacyCareer === true) &&
+        expectedAbsorbed.every(
+          (bid) => Array.isArray(reread.absorbedPendingBatchIds) && reread.absorbedPendingBatchIds.includes(bid),
+        ),
+    );
+    if (!persisted) {
+      this._lastGuestClaimError = 'storage_persist_failed';
+      return null;
+    }
+    this._lastGuestClaimError = null;
+    return { claimId, delta: nextCur, source: 'primary', promotedFromLegacy: Boolean(nextCur.promotedFromLegacy) };
+  },
+
+  _promoteLegacyCareerForUser(userId) {
+    if (!userId) return null;
+    const meta = this.getSyncMeta();
+    if (meta.legacyMigrated || this.getGuestDelta() || this._hasLegacyIncludedClaim()) return null;
+    const legacyCareer = this.readCareerCache();
+    if (!legacyCareer || legacyCareer._ownerUserId || !this._hasGuestDeltaStats(legacyCareer)) return null;
+    if (this._isUnownedCareerMarkerAbsorbed(legacyCareer)) return null;
+    const claimId = this._generateGuestMigrationId(userId);
+    const claimedAt = Date.now();
+    const promoted = Object.assign({}, this._stripGuestDeltaMeta(legacyCareer), {
+      claimId,
+      claimedBy: userId,
+      claimedAt,
+      promotedFromLegacy: true,
+      includesLegacyCareer: true,
+    });
+    const persisted = this._writeStorageJsonStrict(
+      SANDSTORM_GUEST_DELTA_KEY,
+      promoted,
+      (reread) =>
+        String(reread.claimId || '') === claimId &&
+        String(reread.claimedBy || '') === userId &&
+        reread.includesLegacyCareer === true,
+    );
+    if (!persisted) {
+      this._lastGuestClaimError = 'legacy_promote_persist_failed';
+      return null;
+    }
+    this._legacyCareerAbsorbed = true;
+    this._lastGuestClaimError = null;
+    return { claimId, delta: promoted, source: 'primary', promotedFromLegacy: true };
+  },
+
+  _settleGuestDeltaClaim(claimId, ownerId) {
+    if (!claimId) return false;
+    const cur = this.getGuestDelta();
+    const matchPrimary = Boolean(
+      cur &&
+      String(cur.claimId || '') === String(claimId) &&
+      (!ownerId || String(cur.claimedBy || '') === String(ownerId)),
+    );
+    const map = this._readParkedGuestClaims();
+    const matchParked = Boolean(
+      map[claimId] &&
+      (!ownerId || String(map[claimId].claimedBy || '') === String(ownerId)),
+    );
+    if (!matchPrimary && !matchParked) return false;
+
+    const wasLegacyPromotion = Boolean(
+      (matchPrimary && (cur.promotedFromLegacy || cur.includesLegacyCareer)) ||
+      (matchParked && (map[claimId].promotedFromLegacy || map[claimId].includesLegacyCareer)),
+    );
+    const settledAbsorbedIds = this._mergeAbsorbedBatchIds(
+      matchPrimary ? cur.absorbedPendingBatchIds : null,
+      matchParked ? map[claimId].absorbedPendingBatchIds : null,
+      SANDSTORM_MAX_ABSORBED_BATCH_IDS,
+    );
+
+    // 先将本笔已结算批次 ID 记入内存吸收集，确保后续未入账检测把本笔批次视为已吸收
+    if (settledAbsorbedIds.length > 0) {
+      this._recordMemoryAbsorbedBatchIds(settledAbsorbedIds);
+    }
+    if (wasLegacyPromotion) {
+      this._legacyCareerAbsorbed = true;
+    }
+
+    const legacyCareer = this.readCareerCache();
+    const hadUnownedMemCareer = Boolean(this._unpersistedCareerCache && !this._unpersistedCareerCache._ownerUserId);
+    const hasDeferredNewMatch = this.hasPendingUnpersistedGuestDelta();
+    const remainingPrimary = matchPrimary ? null : cur;
+    const hasRemainingUnclaimed = Boolean(
+      remainingPrimary &&
+      this._hasGuestDeltaStats(remainingPrimary) &&
+      !remainingPrimary.claimedBy,
+    );
+    const legacyHasUnaccountedStats = Boolean(
+      !wasLegacyPromotion &&
+      Boolean(this._readCareerUnpersistedEntry()),
+    );
+    const prevMeta = this.getSyncMeta();
+    const nextLegacyMigrated = Boolean(
+      prevMeta.legacyMigrated ||
+      wasLegacyPromotion ||
+      ((hadUnownedMemCareer || (legacyCareer && !legacyCareer._ownerUserId)) &&
+        !hasDeferredNewMatch &&
+        !hasRemainingUnclaimed &&
+        !legacyHasUnaccountedStats),
+    );
+    const nextMetaPayload = {
+      ownerUserId: prevMeta.ownerUserId || (ownerId ? String(ownerId) : ''),
+      legacyMigrated: nextLegacyMigrated,
+      absorbedPendingBatchIds: settledAbsorbedIds,
+    };
+
+    // V10 #15: Write-Ahead 持久化——在删除主槽/暂存槽之前，先把已吸收批次 ID 与 legacyMigrated
+    // 原子写入 sandstorm_sync_meta_v1；即使随后删除槽位后崩溃或清理 career 失败，刷新后旧标记也绝不复活！
+    let metaPersisted = this.setSyncMeta(nextMetaPayload);
+
+    const diskCareerNeedsProofBeforeDelete = () => {
+      const diskNow = this.readCareerCache();
+      if (!diskNow || diskNow._ownerUserId || !this._hasGuestDeltaStats(diskNow)) return false;
+      if (wasLegacyPromotion && !prevMeta.legacyMigrated) return true;
+      if (!settledAbsorbedIds.length) return false;
+      const unp = diskNow._unpersistedGuestDelta && typeof diskNow._unpersistedGuestDelta === 'object'
+        ? diskNow._unpersistedGuestDelta
+        : null;
+      if (unp) {
+        const bid = (typeof unp.batchId === 'string' && unp.batchId.trim())
+          ? unp.batchId.trim()
+          : SANDSTORM_LEGACY_UNBATCHED_ID;
+        if (settledAbsorbedIds.includes(bid)) return true;
+      } else if (Number(diskNow._unpersistedGuestMatches || 0) > 0) {
+        if (settledAbsorbedIds.includes(SANDSTORM_LEGACY_UNBATCHED_ID)) return true;
+      }
+      return false;
+    };
+
+    // 若 write-ahead sync_meta 写入失败且磁盘上仍存在引用本笔批次/旧档的陈旧无主 career，
+    // 先尝试移除/清理陈旧 career（同时释放配额）并重试 sync_meta；若两者皆失败，则暂不删除
+    // guest_delta/parked 槽位（服务端已按 claimId 幂等记账），防止删除磁盘上唯一一份吸收证明！
+    if (!metaPersisted && diskCareerNeedsProofBeforeDelete()) {
+      if (!hasDeferredNewMatch && !hasRemainingUnclaimed && !legacyHasUnaccountedStats) {
+        try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
+      } else {
+        this._clearCareerUnpersistedDelta();
+      }
+      metaPersisted = this.setSyncMeta(nextMetaPayload);
+      if (!metaPersisted && diskCareerNeedsProofBeforeDelete()) {
+        return false;
+      }
+    }
+
+    if (matchPrimary) {
+      this.clearGuestDelta();
+      const stillPrimary = this.getGuestDelta();
+      if (stillPrimary && String(stillPrimary.claimId || '') === String(claimId)) {
+        return false;
+      }
+    }
+    if (matchParked) {
+      delete map[claimId];
+      if (!this._writeParkedGuestClaims(map)) {
+        return false;
+      }
+    }
+
+    if (!metaPersisted) {
+      metaPersisted = this.setSyncMeta(nextMetaPayload);
+    }
+
+    // 清理同一游客会话留下的无主本地缓存；若仍有尚未入账的新游客局或未认领主槽，严禁删除待入账统计
+    if (legacyCareer && !legacyCareer._ownerUserId && !hasDeferredNewMatch && !hasRemainingUnclaimed && !legacyHasUnaccountedStats) {
+      try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
+    } else if (legacyCareer && !legacyCareer._ownerUserId && this._isUnownedCareerMarkerAbsorbed(legacyCareer)) {
+      this._clearCareerUnpersistedDelta();
+    }
+    if (hadUnownedMemCareer && !hasDeferredNewMatch && !hasRemainingUnclaimed && !legacyHasUnaccountedStats) {
+      this._clearUnpersistedCareerCache();
+    }
+
+    if (!metaPersisted) {
+      this.setSyncMeta(nextMetaPayload);
+    }
+
+    return true;
+  },
+
+  recordGuestDelta(matchDelta, matchCtx) {
+    const matchToken = (matchCtx && typeof matchCtx === 'object' && typeof matchCtx.matchToken === 'string')
+      ? matchCtx.matchToken.trim()
+      : '';
+    // V8 #15: 单局凭据已被消费（例如已由 flushDeferredGuestDelta / applyAuthState / 后续新局合并刷盘）时，
+    // 严格幂等返回 true，绝不再重放计账！
+    if (matchToken && this.isGuestMatchConsumed(matchToken)) {
+      return true;
+    }
+    if (this.isAuthenticated() || !matchDelta) return false;
+    // RW2 #10: 仅当本次对局显式处于训练模式（含传入 matchCtx 或 matchDelta.isTraining）时跳过游客增量；
+    // 绝不无参调用 RetakeEditor.shouldExcludeFromFormalStats()，避免仅保存过回防配置导致后续普通正式局跳过迁移！
+    if (matchDelta.isTraining || matchDelta.training || matchDelta.excludeFromFormalStats) {
+      return false;
+    }
+    if (matchCtx && typeof matchCtx === 'object') {
+      if (matchCtx.isTraining || matchCtx.training || matchCtx.excludeFromFormalStats) {
+        return false;
+      }
+      if (
+        typeof window !== 'undefined' &&
+        window.RetakeEditor &&
+        typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' &&
+        window.RetakeEditor.shouldExcludeFromFormalStats(matchCtx)
+      ) {
+        return false;
+      }
+    } else if (typeof matchDelta.mode === 'string' && matchDelta.mode.trim()) {
+      const m = matchDelta.mode.trim().toLowerCase();
+      if (m === 'range' || m === 'training') return false;
+      if (
+        m === 'retake' &&
+        typeof window !== 'undefined' &&
+        window.RetakeEditor &&
+        typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' &&
+        window.RetakeEditor.shouldExcludeFromFormalStats({ mode: m })
+      ) {
+        return false;
+      }
+    }
+    try {
+      // V8 #15: 若该单局凭据已在待刷盘队列中，直接刷盘既有队列而不重复合并 matchDelta
+      if (matchToken && this._isGuestMatchDeferred(matchToken)) {
+        return this.flushDeferredGuestDelta();
+      }
+      // V6/V7/V8/V9/V10 #15: 若之前有未落盘的新游客局（无论在内存 _deferredGuestDelta 还是跨刷新持久化的
+      // sandstorm_career_v1._unpersistedGuestDelta），必须一并与本次新局合并落盘，并在同一次原子写入中
+      // 记录 absorbedPendingBatchIds 与 includesLegacyCareer 证明！
+      const includesLegacy = Boolean(matchCtx && typeof matchCtx === 'object' && matchCtx.includesLegacyCareer);
+      const priorEntry = this._collectPendingUnpersistedEntry();
+      const combined = priorEntry
+        ? this._mergeGuestDeltaStats(priorEntry.delta, matchDelta)
+        : this._mergeGuestDeltaStats(null, matchDelta);
+      const absorbedBatchIds = priorEntry ? priorEntry.batchIds : [];
+      const combinedIncludesLegacy = Boolean(includesLegacy || (priorEntry && priorEntry.includesLegacyCareer));
+
+      if (this._persistGuestDeltaPayload(combined, {
+        absorbedBatchIds,
+        includesLegacyCareer: combinedIncludesLegacy,
+      })) {
+        this._recordMemoryAbsorbedBatchIds(absorbedBatchIds);
+        this._deferredGuestDelta = null;
+        this._deferredPendingBatchId = '';
+        if (this._deferredPendingBatchIds instanceof Set) this._deferredPendingBatchIds.clear();
+        this._deferredIncludesLegacyCareer = false;
+        this._lastGuestClaimError = null;
+        if (combinedIncludesLegacy) this._legacyCareerAbsorbed = true;
+        this._markGuestMatchTokensConsumed(matchToken ? [matchToken] : null);
+        this._clearCareerUnpersistedDelta();
+        return true;
+      }
+      // 持久化失败：仅当显式允许缓存待重试（真实 Game.recordCareerLocal 会传入 { _deferOnFailure: true, matchToken }）
+      // 更新内存待重试快照为合并后的完整未落盘集合，分配新的待恢复批次 ID 并保留所有先前已并入批次 ID。
+      if (matchCtx && matchCtx._deferOnFailure) {
+        this._deferredGuestDelta = this._mergeGuestDeltaStats(null, combined);
+        this._ensurePendingBatchSets();
+        for (let i = 0; i < absorbedBatchIds.length; i += 1) {
+          this._deferredPendingBatchIds.add(absorbedBatchIds[i]);
+        }
+        const nextBatchId = this.createPendingBatchId();
+        this._deferredPendingBatchId = nextBatchId;
+        this._deferredPendingBatchIds.add(nextBatchId);
+        if (combinedIncludesLegacy) {
+          this._deferredIncludesLegacyCareer = true;
+          this._legacyCareerAbsorbed = true;
+        }
+        if (matchToken) {
+          this._ensureGuestMatchTokenSets();
+          this._deferredGuestMatchTokens.add(matchToken);
+        }
+      }
+      return false;
+    } catch (e) { return false; }
   },
 
   readCareerCache() {
@@ -360,10 +1454,25 @@ const SandstormAccount = {
   writeCareerCache(careerTotal, ownerUserId) {
     if (!careerTotal || typeof careerTotal !== 'object') return;
     try {
+      // V5/V6/V7 #15: 当因配额不足暂缓无主旧缓存提升，或仍有未落盘的新游客局等待恢复时，
+      // 禁止云端缓存覆写无主本地缓存导致未入账新局/旧档展示丢失
+      const existing = this.readCareerCache();
+      if (this._legacyPromotionDeferred || this.hasPendingUnpersistedGuestDelta()) {
+        if (existing && !existing._ownerUserId && this._hasGuestDeltaStats(existing)) {
+          return;
+        }
+      }
       const payload = { ...careerTotal };
       if (ownerUserId) payload._ownerUserId = ownerUserId;
       else delete payload._ownerUserId;
       localStorage.setItem(SANDSTORM_CAREER_KEY, JSON.stringify(payload));
+      if (
+        !this._unpersistedCareerCache ||
+        this._unpersistedCareerCache._ownerUserId ||
+        (!this.hasPendingUnpersistedGuestDelta() && !this._legacyPromotionDeferred)
+      ) {
+        this._clearUnpersistedCareerCache();
+      }
     } catch (e) { /* ignore */ }
   },
 
@@ -426,12 +1535,14 @@ const SandstormAccount = {
 
   async fetchMe(opts) {
     const force = !!(opts && opts.force);
+    const reqGen = this._authSessionGen;
     try {
       const res = await fetch('/api/account/me', {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (this._authSessionGen !== reqGen) return null;
       if (!res.ok) {
         if (force && res.status === 401) {
           await this.applyAuthState({ user: null }, { fromParent: false });
@@ -440,6 +1551,7 @@ const SandstormAccount = {
         return null;
       }
       const data = await res.json();
+      if (this._authSessionGen !== reqGen) return null;
       const hasServerUser = Boolean(data && data.user && data.user.id);
       if (force || !this._receivedParentState || (hasServerUser && !this.isAuthenticated())) {
         await this.applyAuthState({
@@ -453,6 +1565,7 @@ const SandstormAccount = {
       this._markReady();
       return data;
     } catch (e) {
+      if (this._authSessionGen !== reqGen) return null;
       if (typeof SandstormLog !== 'undefined') {
         SandstormLog.warn('sandstorm', 'account fetchMe failed', { path: '/api/account/me', method: 'GET', meta: { err: e && e.message } });
       }
@@ -468,14 +1581,18 @@ const SandstormAccount = {
 
   async ensureCsrfToken(forceRefresh) {
     if (!forceRefresh && this.csrfToken) return this.csrfToken;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     try {
       const res = await fetch('/api/account/me', {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return '';
       if (res.ok) {
         const data = await res.json();
+        if (!this._isSessionCurrent(ownerId, reqGen)) return '';
         if (data && typeof data.csrfToken === 'string') {
           this.csrfToken = data.csrfToken;
         }
@@ -484,6 +1601,7 @@ const SandstormAccount = {
         }
       }
     } catch (e) { /* ignore */ }
+    if (!this._isSessionCurrent(ownerId, reqGen)) return '';
     return this.csrfToken || '';
   },
 
@@ -497,28 +1615,74 @@ const SandstormAccount = {
 
   _applyProfileToLocal(profile, userId, applySettings) {
     if (!profile || typeof profile !== 'object') return;
+    const curUid = this.getUserId();
+    if (userId && curUid && userId !== curUid) return;
+    if (profile.userId && curUid && String(profile.userId) !== curUid) return;
     this.profile = profile;
     if (profile.careerTotal) {
       this.writeCareerCache(profile.careerTotal, userId);
     }
-    if (
-      applySettings !== false &&
-      typeof Settings !== 'undefined' &&
-      typeof Settings.applyCloud === 'function'
-    ) {
-      const cloudSettings = Object.assign(
-        {},
-        (profile.settings && typeof profile.settings === 'object') ? profile.settings : {},
-      );
-      if (profile.unlockedItems && typeof profile.unlockedItems === 'object') {
-        cloudSettings.unlockedItems = profile.unlockedItems;
+    const prevApplying = this._applyingCloud;
+    this._applyingCloud = true;
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        window.AchievementsV9 &&
+        typeof window.AchievementsV9.mergeCloudState === 'function' &&
+        profile.settings &&
+        typeof profile.settings === 'object'
+      ) {
+        const cloudAch = profile.settings.achievementsV9 || {
+          dogtagStyle: profile.settings.dogtagStyle,
+          mvpMusicKit: profile.settings.mvpMusicKit,
+          mvpMusicMute: profile.settings.mvpMusicMute,
+        };
+        window.AchievementsV9.mergeCloudState(cloudAch, {
+          ownerUserId: userId || '',
+          preferCloudCosmetics: applySettings !== false,
+        });
       }
-      if (typeof profile.parkourBestMs === 'number' && profile.parkourBestMs > 0) {
-        cloudSettings.parkourBestMs = profile.parkourBestMs;
+      if (
+        typeof window !== 'undefined' &&
+        window.CosmeticsV9
+      ) {
+        if (userId && typeof window.CosmeticsV9.setAccountScope === 'function') {
+          window.CosmeticsV9.setAccountScope(userId);
+        }
+        if (
+          typeof window.CosmeticsV9.mergeCloudState === 'function' &&
+          profile.settings &&
+          typeof profile.settings === 'object' &&
+          profile.settings.cosmeticsV9 &&
+          typeof profile.settings.cosmeticsV9 === 'object'
+        ) {
+          window.CosmeticsV9.mergeCloudState(profile.settings.cosmeticsV9, {
+            ownerUserId: userId || '',
+            preferCloud: applySettings !== false,
+          });
+        }
       }
-      if (Object.keys(cloudSettings).length > 0) {
-        Settings.applyCloud(cloudSettings);
+      if (
+        applySettings !== false &&
+        typeof Settings !== 'undefined' &&
+        typeof Settings.applyCloud === 'function'
+      ) {
+        const cloudSettings = Object.assign(
+          {},
+          (profile.settings && typeof profile.settings === 'object') ? profile.settings : {},
+        );
+        if (profile.unlockedItems && typeof profile.unlockedItems === 'object') {
+          cloudSettings.unlockedItems = profile.unlockedItems;
+        }
+        if (typeof profile.parkourBestMs === 'number' && profile.parkourBestMs > 0) {
+          cloudSettings.parkourBestMs = profile.parkourBestMs;
+        }
+        if (Object.keys(cloudSettings).length > 0) {
+          Settings.applyCloud(cloudSettings);
+        }
       }
+    } finally {
+      this._applyingCloud = prevApplying;
     }
   },
 
@@ -544,15 +1708,66 @@ const SandstormAccount = {
     const prevUserId = this.user ? this.user.id : '';
 
     if (!nextUser) {
-      if (this._saveTimer) {
-        clearTimeout(this._saveTimer);
-        this._saveTimer = null;
-      }
+      // V3 #15: 登出立即递增会话代次、取消未执行保存并解除在途同步绑定，防止旧响应污染登出后的游客/下个账号
+      this._bumpAuthSessionGen();
+      this._cancelPendingSaves();
+      this._syncInFlight = null;
+      this._lastAppliedProfileSeq = this._profileReqSeq;
       const meta = this.getSyncMeta();
       const cachedCareer = this.readCareerCache();
-      if (wasAuth || meta.ownerUserId || (cachedCareer && cachedCareer._ownerUserId)) {
-        try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
-        this.setSyncMeta({ ownerUserId: '', legacyMigrated: true });
+      const cosScope = (
+        typeof window !== 'undefined' &&
+        window.CosmeticsV9 &&
+        typeof window.CosmeticsV9.getAccountScope === 'function'
+      ) ? window.CosmeticsV9.getAccountScope() : 'guest';
+      const hadOwnedState = Boolean(
+        wasAuth ||
+        meta.ownerUserId ||
+        (cachedCareer && cachedCareer._ownerUserId) ||
+        (cosScope && cosScope !== 'guest'),
+      );
+      if (hadOwnedState) {
+        // V7/V9/V10 #15: 若本地已有带属主缓存则清除，避免切到游客态误展示上一账号本地生涯；
+        // 但严禁破坏无主且尚带未落盘统计、暂缓提升或跨刷新尚未迁移的游客旧档缓存。
+        const hasUnmigratedLegacyOnDisk = Boolean(
+          !meta.legacyMigrated &&
+          cachedCareer &&
+          !cachedCareer._ownerUserId &&
+          this._hasGuestDeltaStats(cachedCareer) &&
+          !this._isUnownedCareerMarkerAbsorbed(cachedCareer) &&
+          !this._hasLegacyIncludedClaim() &&
+          !this.getGuestDelta(),
+        );
+        const keepUnownedCareer = Boolean(
+          this.hasPendingUnpersistedGuestDelta() ||
+          this._legacyPromotionDeferred ||
+          hasUnmigratedLegacyOnDisk,
+        );
+        if (!cachedCareer || cachedCareer._ownerUserId || !keepUnownedCareer) {
+          try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
+        }
+        if (
+          this._unpersistedCareerCache &&
+          (this._unpersistedCareerCache._ownerUserId || !keepUnownedCareer)
+        ) {
+          this._clearUnpersistedCareerCache();
+        }
+        this.setSyncMeta({
+          ownerUserId: '',
+          legacyMigrated: Boolean(meta.legacyMigrated || !keepUnownedCareer),
+        });
+        if (typeof Settings !== 'undefined' && Settings.data) {
+          Settings.data.cosmeticsV9 = null;
+          Settings.data.achievementsV9 = null;
+        }
+        if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.resetForLogout === 'function') {
+          window.AchievementsV9.resetForLogout();
+        }
+        if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.resetForLogout === 'function') {
+          window.CosmeticsV9.resetForLogout();
+        }
+      } else if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.cancelAllDrafts === 'function') {
+        window.CosmeticsV9.cancelAllDrafts();
       }
       this.user = null;
       this.profile = null;
@@ -563,18 +1778,66 @@ const SandstormAccount = {
       return;
     }
 
+    const meta = this.getSyncMeta();
+    const prevOwnedUserId = prevUserId || meta.ownerUserId || '';
+    const isDirectAccountSwitch = Boolean(prevOwnedUserId && prevOwnedUserId !== nextUser.id);
+    const userChanged = prevUserId !== nextUser.id || (meta.ownerUserId && meta.ownerUserId !== nextUser.id);
+
+    // V3 #15: 登录或切换账号立即递增会话代次、中止旧账号待保存定时器与在途同步
+    if (userChanged || isDirectAccountSwitch) {
+      this._bumpAuthSessionGen();
+      this._cancelPendingSaves();
+      this._syncInFlight = null;
+      this._lastAppliedProfileSeq = this._profileReqSeq;
+    }
+
     this.user = nextUser;
     if (nextCsrf) this.csrfToken = nextCsrf;
 
-    const meta = this.getSyncMeta();
-    const userChanged = prevUserId !== nextUser.id || (meta.ownerUserId && meta.ownerUserId !== nextUser.id);
-    if (meta.ownerUserId && meta.ownerUserId !== nextUser.id) {
-      try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
+    // RW2 #15: 直接从账号 A 切到账号 B（未经登出态）时，立即中止 A 的待保存定时器、丢弃未提交草稿与内存态，严禁 A 的饰品/生涯并入 B！
+    if (isDirectAccountSwitch) {
+      this._cancelPendingSaves();
+      this.profile = null;
+      try {
+        const cachedCareer = this.readCareerCache();
+        if (cachedCareer && cachedCareer._ownerUserId) {
+          localStorage.removeItem(SANDSTORM_CAREER_KEY);
+        }
+      } catch (e) { /* ignore */ }
+      if (this._unpersistedCareerCache && this._unpersistedCareerCache._ownerUserId) {
+        this._clearUnpersistedCareerCache();
+      }
+      if (typeof Settings !== 'undefined' && Settings.data) {
+        Settings.data.cosmeticsV9 = null;
+        Settings.data.achievementsV9 = null;
+      }
+      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.resetForLogout === 'function') {
+        window.AchievementsV9.resetForLogout();
+      }
+    }
+    if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.setAccountScope === 'function') {
+      window.CosmeticsV9.setAccountScope(nextUser.id, {
+        discardGuest: isDirectAccountSwitch,
+        claimGuest: !isDirectAccountSwitch,
+      });
     }
 
-    const hasGuestDelta = Boolean(this.getGuestDelta());
+    if (this.hasPendingUnpersistedGuestDelta()) {
+      this.flushDeferredGuestDelta();
+    }
+    const hasGuestDelta = Boolean(
+      this.getGuestDelta() ||
+      this._getParkedGuestClaim(nextUser.id) ||
+      this.hasPendingUnpersistedGuestDelta(),
+    );
     const legacyCareer = this.readCareerCache();
-    const hasUnownedLegacyCareer = Boolean(legacyCareer && !legacyCareer._ownerUserId && !meta.legacyMigrated);
+    const hasUnownedLegacyCareer = Boolean(
+      legacyCareer &&
+      !legacyCareer._ownerUserId &&
+      !meta.legacyMigrated &&
+      !this._hasLegacyIncludedClaim() &&
+      !this._isUnownedCareerMarkerAbsorbed(legacyCareer),
+    );
 
     if (nextProfile) {
       const skipSettingsWhileSaving = Boolean(this._saveTimer);
@@ -605,29 +1868,68 @@ const SandstormAccount = {
     if (!this.isAuthenticated()) return null;
     if (this._syncInFlight) return this._syncInFlight;
 
-    this._syncInFlight = (async () => {
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
+    const reqSeq = ++this._profileReqSeq;
+
+    const myPromise = (async () => {
       this.syncStatus = 'syncing';
       this._emit();
 
       // If embedded in ArenaPage, allow AuthProvider's syncLocalDataToCloud a brief head start
       if (this.isEmbedded() && this._receivedParentState && this.getGuestDelta()) {
         await new Promise((r) => setTimeout(r, 300));
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       }
 
       try {
         const csrf = await this.ensureCsrfToken();
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
+        // V6 #15: 每次同步前先尝试将内存待重试新游客局刷入持久化槽位（空间已恢复则立即可靠落盘）
+        this.flushDeferredGuestDelta();
         const meta = this.getSyncMeta();
-        const guestDelta = this.getGuestDelta();
-        const legacyCareer = !meta.legacyMigrated ? this.readCareerCache() : null;
-        const rawDelta = guestDelta || (legacyCareer && !legacyCareer._ownerUserId ? legacyCareer : null);
-        const settingsData = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+        this._legacyPromotionDeferred = false;
+        // V4/V5/V6 #15: 单一领取者可靠落盘绑定（Single-Claim）——在 await fetch 之前严格落盘并回读校验 claimId + claimedBy；
+        // 若持久化失败（如配额满），绝不发送未可靠认领的游客增量，保留原始数据待恢复空间后重试！
+        let claimed = this._claimGuestDeltaForUser(ownerId);
+        if (!claimed && !this.getGuestDelta() && !this.hasPendingUnpersistedGuestDelta() && !meta.legacyMigrated && this._hasUnownedLegacyCareer()) {
+          claimed = this._promoteLegacyCareerForUser(ownerId);
+          if (!claimed) {
+            this._legacyPromotionDeferred = true;
+          }
+        }
+        const sentClaimId = claimed ? claimed.claimId : '';
+        const rawDelta = claimed ? this._stripGuestDeltaMeta(claimed.delta) : null;
+        const settingsData = typeof Settings !== 'undefined' && Settings.data ? Object.assign({}, Settings.data) : {};
         const rangeBest = settingsData && settingsData.rangeBest ? settingsData.rangeBest : undefined;
+        let achExport = null;
+        if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.exportSyncState === 'function') {
+          achExport = window.AchievementsV9.exportSyncState();
+          settingsData.achievementsV9 = achExport;
+          settingsData.dogtagStyle = achExport.dogtagStyle;
+          settingsData.mvpMusicKit = achExport.mvpMusicKit;
+          settingsData.mvpMusicMute = achExport.mvpMusicMute;
+        }
+
+        let cosExport = null;
+        if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.exportSyncState === 'function') {
+          if (typeof window.CosmeticsV9.setAccountScope === 'function' && typeof window.CosmeticsV9.getAccountScope === 'function' && window.CosmeticsV9.getAccountScope() !== ownerId) {
+            window.CosmeticsV9.setAccountScope(ownerId);
+          }
+          cosExport = window.CosmeticsV9.exportSyncState();
+          settingsData.cosmeticsV9 = cosExport;
+        }
 
         const payload = { settings: settingsData };
+        if (achExport) payload.achievementsV9 = achExport;
+        if (cosExport) payload.cosmeticsV9 = cosExport;
         if (rangeBest) payload.rangeBest = rangeBest;
         if (settingsData && settingsData.unlockedItems) payload.unlockedItems = settingsData.unlockedItems;
         if (settingsData && settingsData.parkourBestMs > 0) payload.parkourBestMs = settingsData.parkourBestMs;
-        if (rawDelta) payload.careerDelta = rawDelta;
+        if (rawDelta) {
+          payload.careerDelta = rawDelta;
+          if (sentClaimId) payload.guestMigrationId = sentClaimId;
+        }
 
         const res = await fetch('/api/sandstorm/sync', {
           method: 'POST',
@@ -638,6 +1940,20 @@ const SandstormAccount = {
           },
           body: JSON.stringify(payload),
         });
+
+        // V4/V6/V10 #15: 若服务端 HTTP 2xx 确认已提交该笔 sentClaimId，无论当前会话是否已切走，
+        // 仅精准清理匹配的这一笔已结算 claim（严禁触碰新会话的 profile/饰品或新游客增量），
+        // 并在安全完成结算后立即尝试将此前受阻留在 _deferredGuestDelta 中的新游客局落盘！
+        let settledThisClaim = false;
+        if (res && res.ok && sentClaimId) {
+          settledThisClaim = Boolean(this._settleGuestDeltaClaim(sentClaimId, ownerId));
+          if (settledThisClaim && this.hasPendingUnpersistedGuestDelta()) {
+            this.flushDeferredGuestDelta();
+          }
+        }
+
+        // V3 #15: 若在途期间发生切号或登出，立即静默丢弃过期响应，绝不覆盖新会话状态！
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
 
         if (res.status === 401) {
           this.syncStatus = 'error';
@@ -654,12 +1970,44 @@ const SandstormAccount = {
         }
 
         const json = await res.json();
-        this.clearGuestDelta();
-        this.setSyncMeta({ ownerUserId: this.user.id, legacyMigrated: true });
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
 
         const mergedProf = this._mergeProfileEnvelope(json);
+        if (mergedProf && mergedProf.userId && String(mergedProf.userId) !== ownerId) {
+          return null;
+        }
+        if (reqSeq < this._lastAppliedProfileSeq) {
+          return null;
+        }
+
+        const prevMetaAfterSync = this.getSyncMeta();
+        const nextLegacyMigrated = (
+          this._legacyPromotionDeferred ||
+          this.hasPendingUnpersistedGuestDelta() ||
+          (claimed && !settledThisClaim)
+        ) ? Boolean(prevMetaAfterSync.legacyMigrated) : true;
+        this.setSyncMeta({ ownerUserId: ownerId, legacyMigrated: nextLegacyMigrated });
+
+        // V6/V7/V10 #15: 仅当本笔 claim 已安全完成结算且还有待继续迁移的新游客局时，
+        // 先立即刷盘并继续完成剩余迁移，再将最新云档写入本地（未安全结算时严禁递归死循环）！
+        if (claimed && settledThisClaim && this._isSessionCurrent(ownerId, reqGen)) {
+          if (this.hasPendingUnpersistedGuestDelta()) {
+            this.flushDeferredGuestDelta();
+          }
+          const nextUnclaimed = this.getGuestDelta();
+          const hasNextForMe = Boolean(
+            (nextUnclaimed && this._hasGuestDeltaStats(nextUnclaimed) && (!nextUnclaimed.claimedBy || String(nextUnclaimed.claimedBy) === ownerId)) ||
+            this._getParkedGuestClaim(ownerId),
+          );
+          if (hasNextForMe) {
+            if (this._syncInFlight === myPromise) this._syncInFlight = null;
+            return await this.syncOnLogin();
+          }
+        }
+
         if (mergedProf) {
-          this._applyProfileToLocal(mergedProf, this.user.id, true);
+          this._lastAppliedProfileSeq = reqSeq;
+          this._applyProfileToLocal(mergedProf, ownerId, true);
           this.syncStatus = 'synced';
           this._notifyParentProfileUpdated(mergedProf);
         } else {
@@ -668,6 +2016,7 @@ const SandstormAccount = {
         this._emit();
         return json;
       } catch (e) {
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
         if (typeof SandstormLog !== 'undefined') {
           SandstormLog.warn('sandstorm', 'account syncOnLogin network error', { path: '/api/sandstorm/sync', method: 'POST', meta: { err: e && e.message } });
         }
@@ -675,28 +2024,58 @@ const SandstormAccount = {
         this._emit();
         return null;
       } finally {
-        this._syncInFlight = null;
+        if (this._syncInFlight === myPromise) {
+          this._syncInFlight = null;
+        }
       }
     })();
 
-    return this._syncInFlight;
+    this._syncInFlight = myPromise;
+    return myPromise;
   },
 
   scheduleSettingsSave() {
     if (!this.isAuthenticated() || this._applyingCloud) return;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     if (this._saveTimer) clearTimeout(this._saveTimer);
+    this._pendingSaveOwnerId = ownerId;
+    this._pendingSaveGen = reqGen;
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
+      if (!this._isSessionCurrent(ownerId, reqGen)) return;
       void this.saveSettingsNow();
     }, 1500);
   },
 
   async saveSettingsNow() {
     if (!this.isAuthenticated()) return null;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
+    const reqSeq = ++this._profileReqSeq;
     try {
       const csrf = await this.ensureCsrfToken();
-      const settingsData = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
+      const settingsData = typeof Settings !== 'undefined' && Settings.data ? Object.assign({}, Settings.data) : {};
+      let achExport = null;
+      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.exportSyncState === 'function') {
+        achExport = window.AchievementsV9.exportSyncState();
+        settingsData.achievementsV9 = achExport;
+        settingsData.dogtagStyle = achExport.dogtagStyle;
+        settingsData.mvpMusicKit = achExport.mvpMusicKit;
+        settingsData.mvpMusicMute = achExport.mvpMusicMute;
+      }
+      let cosExport = null;
+      if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.exportSyncState === 'function') {
+        if (typeof window.CosmeticsV9.setAccountScope === 'function' && typeof window.CosmeticsV9.getAccountScope === 'function' && window.CosmeticsV9.getAccountScope() !== ownerId) {
+          window.CosmeticsV9.setAccountScope(ownerId);
+        }
+        cosExport = window.CosmeticsV9.exportSyncState();
+        settingsData.cosmeticsV9 = cosExport;
+      }
       const payload = { settings: settingsData };
+      if (achExport) payload.achievementsV9 = achExport;
+      if (cosExport) payload.cosmeticsV9 = cosExport;
       if (settingsData.rangeBest) payload.rangeBest = settingsData.rangeBest;
       if (settingsData.unlockedItems) payload.unlockedItems = settingsData.unlockedItems;
       if (settingsData.parkourBestMs > 0) payload.parkourBestMs = settingsData.parkourBestMs;
@@ -711,6 +2090,8 @@ const SandstormAccount = {
         body: JSON.stringify(payload),
       });
 
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
+
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
@@ -723,8 +2104,12 @@ const SandstormAccount = {
       }
 
       const json = await res.json();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const mergedProf = this._mergeProfileEnvelope(json);
       if (mergedProf) {
+        if (mergedProf.userId && String(mergedProf.userId) !== ownerId) return null;
+        if (reqSeq < this._lastAppliedProfileSeq) return null;
+        this._lastAppliedProfileSeq = reqSeq;
         this.profile = mergedProf;
         this.syncStatus = 'synced';
         this._notifyParentProfileUpdated(mergedProf);
@@ -738,22 +2123,30 @@ const SandstormAccount = {
 
   async refreshProfile() {
     if (!this.isAuthenticated()) return null;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
+    const reqSeq = ++this._profileReqSeq;
     try {
       const res = await fetch('/api/sandstorm/profile', {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
       }
       if (!res.ok) return null;
       const json = await res.json();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const mergedProf = this._mergeProfileEnvelope(json);
       if (mergedProf) {
+        if (mergedProf.userId && String(mergedProf.userId) !== ownerId) return null;
+        if (reqSeq < this._lastAppliedProfileSeq) return null;
+        this._lastAppliedProfileSeq = reqSeq;
         const applySettings = !this._saveTimer;
-        this._applyProfileToLocal(mergedProf, this.user.id, applySettings);
+        this._applyProfileToLocal(mergedProf, ownerId, applySettings);
         this.syncStatus = 'synced';
         this._notifyParentProfileUpdated(mergedProf);
         this._emit();
@@ -860,8 +2253,11 @@ const SandstormAccount = {
     }
 
     if (!this.isAuthenticated() || !payload.runToken) return { localOnly: true, timeMs, mapId, track };
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     try {
       const csrf = await this.ensureCsrfToken();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const res = await fetch('/api/sandstorm/parkour', {
         method: 'POST',
         credentials: 'same-origin',
@@ -879,6 +2275,7 @@ const SandstormAccount = {
           peakSpeed,
         }),
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
@@ -890,10 +2287,13 @@ const SandstormAccount = {
         return null;
       }
       const json = await res.json().catch(() => null);
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (json && json.profile) {
-        this._applyProfileToLocal(json.profile, this.user.id, false);
-        this._notifyParentProfileUpdated(json.profile);
-        this._emit();
+        if (!json.profile.userId || String(json.profile.userId) === ownerId) {
+          this._applyProfileToLocal(json.profile, ownerId, false);
+          this._notifyParentProfileUpdated(json.profile);
+          this._emit();
+        }
       }
       return json;
     } catch (e) {
@@ -958,8 +2358,11 @@ const SandstormAccount = {
 
   async startWeeklyRun() {
     if (!this.isAuthenticated()) return null;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     try {
       const csrf = await this.ensureCsrfToken();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const res = await fetch('/api/sandstorm/weekly/start', {
         method: 'POST',
         credentials: 'same-origin',
@@ -969,6 +2372,7 @@ const SandstormAccount = {
         },
         body: '{}',
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
@@ -982,8 +2386,11 @@ const SandstormAccount = {
 
   async submitWeeklyRun(payload) {
     if (!this.isAuthenticated() || !payload || typeof payload !== 'object') return null;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     try {
       const csrf = await this.ensureCsrfToken();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const res = await fetch('/api/sandstorm/weekly/submit', {
         method: 'POST',
         credentials: 'same-origin',
@@ -993,11 +2400,13 @@ const SandstormAccount = {
         },
         body: JSON.stringify(payload),
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
       }
       const json = await res.json().catch(() => null);
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (!res.ok) {
         if (typeof SandstormLog !== 'undefined') {
           SandstormLog.warn('sandstorm', 'submitWeeklyRun failed', { path: '/api/sandstorm/weekly/submit', method: 'POST', status: res.status, meta: { error: json && json.error } });

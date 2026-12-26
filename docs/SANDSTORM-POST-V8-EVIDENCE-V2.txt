@@ -1,0 +1,1120 @@
+# ==============================================================================
+# SANDSTORM POST-V8 REWORK WAVE 5 — FINAL RAW VERIFICATION EVIDENCE LOG (V2)
+# ==============================================================================
+Generated UTC:       2026-12-23T13:51:52Z
+Verification Window: 2026-12-23T13:36:38Z .. 2026-12-23T13:51:52Z
+Candidate Code SHA:  f1e037fa15fcfe7043be5f30e29c59a81ab889b0 (f1e037f)
+Pre-Gate Catches:    1) 1e13879 -> Chrome replay-browser.mjs caught ach_v9 vs V8 ev double-award; fixed in 01d4d81.
+                     2) 01d4d81 -> 6-round GPU benchmark measured +5.33% P95 (7.9 ms vs 7.5 ms); diagnosed 4 hot-path
+                        alloc/JSON regressions (~13,380/s allocs + per-bullet JSON clone) and eliminated them in f1e037f
+                        with zero behavioral change, bringing P95 to 6.9 ms (0.00% vs 6ac3b82, -8.00% vs 1b8faef).
+1st Submission SHA:  6ac3b8218e7f77246f3b88f4448b9ada56fb9e80 (6ac3b82)
+V8.0 Baseline SHA:   1b8faefb1945dfeac80de2588193e69882b4f89a (1b8faef)
+Local main SHA:      71a67b5e64772499c1a5f0b4b783bb354ac85db5 (71a67b5, untouched)
+Remote origin Refs:  main=71a67b5e64772499c1a5f0b4b783bb354ac85db5, codex/sandstorm-v8-rules=1b8faefb1945dfeac80de2588193e69882b4f89a (untouched)
+Isolation Guards:    Port 4173 untouched (isolated ephemeral preview on 127.0.0.1:4179, stopped cleanly: listen=0);
+                     C:/Users/asus/Desktop/html strictly read-only (pre=32M/60??, post=32M/60??);
+                     Production strictly read-only (GET + wrangler deployments list --json);
+                     All temp directories (clean-export-f1e037f, rollback-proof) removed; zero personal emails/tokens retained.
+
+# ==============================================================================
+# SECTION 1 — CLEAN-EXPORT FULL GATE (git archive f1e037f) & WORKTREE SHA-256 PARITY
+# ==============================================================================
+Export Command: git archive --format=tar f1e037fa15fcfe7043be5f30e29c59a81ab889b0 -> extracted to fresh temp dir clean-export-f1e037f
+npm ci --prefer-offline --no-audit --no-fund: added 255 packages in 25s | EXIT_CODE: 0
+npm run typecheck (tsc --noEmit): EXIT_CODE: 0
+npm run test:unit (vitest run): EXIT_CODE: 0
+ Test Files  87 passed (87)
+      Tests  593 passed (593)
+   Start at  21:37:30
+   Duration  81.91s (transform 56%, tests 36%, import 6%, worker 2%)
+
+    Isolate  87 workers spawned · ~3.03s startup each (spawn + environment, per file)
+             at least ~5.47s faster with isolate: false — reuses workers across files instead of one per file
+Delta vs 6ac3b82 (77 files / 522 tests): +10 test files, +71 tests (100% pass: 87/87 files, 593/593 tests).
+npm run build (clean export): EXIT_CODE: 0
+
+===== dist/client/sandstorm/index.html asset links =====
+bundle-style.c2b9a842.css
+bundle-lib.899f9897.js
+bundle-app.8ed601bc.js
+===== node --check dist/client/sandstorm/bundle-app.8ed601bc.js =====
+
+EXIT_CODE: 0
+===== CLEAN EXPORT DIST HASHES =====
+dist/client/sandstorm/bundle-app.8ed601bc.js | bytes=4155166 | sha256=8ed601bcd66b6b1c3733026e8180a452f52a259feb66db21922700608f674953
+dist/client/sandstorm/bundle-style.c2b9a842.css | bytes=184789 | sha256=c2b9a842debc83f7dab4f4ccec7ec1fa9d3cfe0ec3c186f1695763a011f33d5a
+dist/client/sandstorm/bundle-lib.899f9897.js | bytes=752119 | sha256=899f98979721cd950eaca7375c8d7a6d15ee8756f9a19317d1b5fcbd0f5ab13d
+dist/client/sw.js | bytes=6260 | sha256=f270ed1e14c3b52a3d945d53a5d40978c0539824da1f08beec1a2f2dbb1c6041
+HAS_LOOSE_CSS_LINK: False
+
+Worktree Build Parity Check (C:/Users/asus/.gemini/antigravity/worktrees/html/sandstorm_backlog_implementation @ f1e037f):
+===== WORKTREE node --check dist/client/sandstorm/bundle-app.8ed601bc.js =====
+
+EXIT_CODE: 0
+===== WORKTREE DIST HASHES =====
+dist/client/sandstorm/bundle-app.8ed601bc.js | bytes=4155166 | sha256=8ed601bcd66b6b1c3733026e8180a452f52a259feb66db21922700608f674953
+dist/client/sandstorm/bundle-style.c2b9a842.css | bytes=184789 | sha256=c2b9a842debc83f7dab4f4ccec7ec1fa9d3cfe0ec3c186f1695763a011f33d5a
+dist/client/sandstorm/bundle-lib.899f9897.js | bytes=752119 | sha256=899f98979721cd950eaca7375c8d7a6d15ee8756f9a19317d1b5fcbd0f5ab13d
+dist/client/sw.js | bytes=6260 | sha256=f270ed1e14c3b52a3d945d53a5d40978c0539824da1f08beec1a2f2dbb1c6041
+HAS_LOOSE_CSS_LINK: False
+
+SHA-256 PARITY RESULT (Clean Export f1e037f vs Worktree f1e037f):
+- bundle-app.8ed601bc.js   : 4155166 B | sha256=8ed601bcd66b6b1c3733026e8180a452f52a259feb66db21922700608f674953 | IDENTICAL=TRUE
+- bundle-style.c2b9a842.css:  184789 B | sha256=c2b9a842debc83f7dab4f4ccec7ec1fa9d3cfe0ec3c186f1695763a011f33d5a | IDENTICAL=TRUE
+- bundle-lib.899f9897.js   :  752119 B | sha256=899f98979721cd950eaca7375c8d7a6d15ee8756f9a19317d1b5fcbd0f5ab13d | IDENTICAL=TRUE
+- sw.js                    :    6260 B | sha256=f270ed1e14c3b52a3d945d53a5d40978c0539824da1f08beec1a2f2dbb1c6041 | IDENTICAL=TRUE
+- index.html loose css/style.css link: False (all 3 hashed bundles linked).
+
+# ==============================================================================
+# SECTION 2 — E01 WEAK-NET 4 PRESETS (--seed 19542, clean-export-f1e037f)
+# ==============================================================================
+===== node scripts/sandstorm-weaknet-bench.mjs --seed 19542 --preset clean =====
+=== SANDSTORM Weak-Net Regression Bench (PASS) ===
+Seed:      19542  |  Preset: clean
+Transport: up=15ms down=15ms jitter=±0ms loss=0.0% reorder=0.0% dup=0.0% disconnect=off (measuredRTT=31ms)
+FirstShot: host=1109.38ms client=1101.56ms delta=7.81ms
+FinalAmmo: host=22 client=22 diff=0
+PosCorr:   count=0 avg=0m max=0m finalDrift=0.0005m
+Events:    duplicatesApplied=0 suppressed=1 (kills=1, medals=1, breakables=1)
+Packets:   sent=590 delivered=588 dropped=0 (blackout=0) reordered=0 duplicated=0 retransmits=0
+Checks:    firstShotRecorded=OK shotsFired=OK finalAmmoConverged=OK zeroDuplicateEvents=OK breakablesSynced=OK positionCorrectionBounded=OK reconnectRecovered=OK
+EXIT_CODE: 0
+===== node scripts/sandstorm-weaknet-bench.mjs --seed 19542 --preset wifi-jitter =====
+=== SANDSTORM Weak-Net Regression Bench (PASS) ===
+Seed:      19542  |  Preset: wifi-jitter
+Transport: up=32ms down=24ms jitter=±18ms loss=2.0% reorder=3.0% dup=2.0% disconnect=off (measuredRTT=80ms)
+FirstShot: host=1109.38ms client=1062.5ms delta=46.88ms
+FinalAmmo: host=22 client=22 diff=0
+PosCorr:   count=0 avg=0m max=0m finalDrift=0.0005m
+Events:    duplicatesApplied=0 suppressed=1 (kills=1, medals=1, breakables=1)
+Packets:   sent=677 delivered=678 dropped=6 (blackout=0) reordered=228 duplicated=13 retransmits=1
+Checks:    firstShotRecorded=OK shotsFired=OK finalAmmoConverged=OK zeroDuplicateEvents=OK breakablesSynced=OK positionCorrectionBounded=OK reconnectRecovered=OK
+EXIT_CODE: 0
+===== node scripts/sandstorm-weaknet-bench.mjs --seed 19542 --preset cellular =====
+=== SANDSTORM Weak-Net Regression Bench (PASS) ===
+Seed:      19542  |  Preset: cellular
+Transport: up=75ms down=45ms jitter=±35ms loss=6.0% reorder=8.0% dup=5.0% disconnect=2300ms+650ms (measuredRTT=176ms)
+FirstShot: host=1109.38ms client=1078.13ms delta=31.25ms
+FinalAmmo: host=22 client=22 diff=0
+PosCorr:   count=8 avg=1.3672m max=3.9548m finalDrift=0.0002m
+Events:    duplicatesApplied=0 suppressed=1 (kills=1, medals=1, breakables=1)
+Packets:   sent=665 delivered=559 dropped=127 (blackout=82) reordered=318 duplicated=31 retransmits=6
+Checks:    firstShotRecorded=OK shotsFired=OK finalAmmoConverged=OK zeroDuplicateEvents=OK breakablesSynced=OK positionCorrectionBounded=OK reconnectRecovered=OK
+EXIT_CODE: 0
+===== node scripts/sandstorm-weaknet-bench.mjs --seed 19542 --preset harsh-loss =====
+=== SANDSTORM Weak-Net Regression Bench (PASS) ===
+Seed:      19542  |  Preset: harsh-loss
+Transport: up=110ms down=65ms jitter=±55ms loss=15.0% reorder=18.0% dup=15.0% disconnect=2200ms+900ms (measuredRTT=149ms)
+FirstShot: host=1125ms client=1046.88ms delta=78.13ms
+FinalAmmo: host=21 client=21 diff=0
+PosCorr:   count=3 avg=3.8196m max=5.9785m finalDrift=0.0005m
+Events:    duplicatesApplied=0 suppressed=1 (kills=1, medals=1, breakables=1)
+Packets:   sent=647 delivered=533 dropped=176 (blackout=115) reordered=404 duplicated=75 retransmits=14
+Checks:    firstShotRecorded=OK shotsFired=OK finalAmmoConverged=OK zeroDuplicateEvents=OK breakablesSynced=OK positionCorrectionBounded=OK reconnectRecovered=OK
+EXIT_CODE: 0
+
+# ==============================================================================
+# SECTION 3 — ISOLATED PREVIEW (127.0.0.1:4179), MIME, 40s/5120 STEPS, CHROME FIXTURES & RW4 AUDIT
+# ==============================================================================
+===== vitest sandstorm-v8-rules.test.ts (40s/5120 steps & RTT) =====
+
+ RUN  v5.1.1 C:/Users/asus/.gemini/antigravity/brain/72c208af-09dd-40d7-ac0b-8daaa6cc3f0f/scratch/clean-export-f1e037f
+
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A01 offline replay > normal 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A01 offline replay > legacy 0ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A01 offline replay > duplicate 0ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A01 offline replay > nextRound 0ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A02 interactions > selects the same reachable drop, preserves zero and suppresses legacy defaults 26ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A02 interactions > only credits the current defuser and clears observer state 8ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A04 same loadout > validates both the server catalog and the local rule 8ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A04 same loadout > draws once, resets survivors and preserves inventory across reconnects 12ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A03 authoritative combat confirmations > uses the actual remaining fuse 0 2ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A03 authoritative combat confirmations > uses the actual remaining fuse 0.999999 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A03 authoritative combat confirmations > uses the actual remaining fuse 1 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A03 authoritative combat confirmations > uses the actual remaining fuse -0.01 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A03 authoritative combat confirmations > uses the actual remaining fuse NaN 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A03 authoritative combat confirmations > deduplicates per victim event and rejects stale, replayed and pre-resync kills 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A03 authoritative combat confirmations > feeds the confirmed flags before HUD can guess from a switched or empty weapon 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A03 authoritative combat confirmations > captures the pre-shot magazine once for all pellets and consumes only one shell 2ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A05 authoritative world > validates map ids before allocating collision boxes 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A05 authoritative world > commits once, merges deltas, restores late joins and rejects old rounds 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A05 authoritative world > deduplicates WS and brk for spectator=false 5ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A05 authoritative world > deduplicates WS and brk for spectator=true 2ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A05 authoritative world > keeps the three local G05 probes isolated from the authoritative ray 1ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A06 live rule regression > 15 FPS respects the fixed fuse and tie priority 16ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A06 live rule regression > 30 FPS respects the fixed fuse and tie priority 18ms
+RTT, magazines, round, host/client first fire (ms) 80 [
+  30,  29,  29, 29,
+   3, 951, 911
+]
+RTT, magazines, round, host/client first fire (ms) 180 [
+  30,  29,  29, 29,
+   3, 951, 861
+]
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A06 live rule regression > 60 FPS respects the fixed fuse and tie priority 15ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A06 live rule regression > 144 FPS respects the fixed fuse and tie priority 15ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A06 live rule regression > RTT 80 ms: no extra round after a duplicate, late packet or rejoin 17ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A06 live rule regression > RTT 180 ms: no extra round after a duplicate, late packet or rejoin 10ms
+ ✓  assets  tests/unit/sandstorm-v8-rules.test.ts > A06 drops pre-swap interpolation samples before rendering the next kit 8ms
+
+ Test Files  1 passed (1)
+      Tests  28 passed (28)
+   Start at  21:39:39
+   Duration  359ms (tests 83%, import 10%, transform 5%, worker 1%)
+EXIT_CODE: 0
+===== ISOLATED PREVIEW 127.0.0.1:4179 HTTP & MIME VERIFICATION =====
+http://127.0.0.1:4179/sandstorm/ -> HTTP 200 | Content-Type: text/html; charset=utf-8 | bytes: 61265
+http://127.0.0.1:4179/sandstorm/bundle-app.8ed601bc.js -> HTTP 200 | Content-Type: text/javascript; charset=utf-8 | bytes: 4155166
+http://127.0.0.1:4179/sandstorm/bundle-style.c2b9a842.css -> HTTP 200 | Content-Type: text/css; charset=utf-8 | bytes: 184789
+http://127.0.0.1:4179/sandstorm/bundle-lib.899f9897.js -> HTTP 200 | Content-Type: text/javascript; charset=utf-8 | bytes: 752119
+http://127.0.0.1:4179/sw.js -> HTTP 200 | Content-Type: text/javascript; charset=utf-8 | bytes: 6260
+===== CHROME FIXTURE (via 127.0.0.1:4179): tests/fixtures/sandstorm-v8/replay-browser.mjs =====
+{"h":[[1,"sniper01","CT","awp",5,0],[1,"sniper01","CT","aug",1,1],[1,"sniper01","CT","aug",0,1],[2,"shotgun01","T","xm1014",7,0]],"clients":[{"out":[[1,"sniper01","CT","awp",5,0],[1,"sniper01","CT","aug",1,1],[1,"sniper01","CT","aug",0,1],[2,"shotgun01","T","xm1014",7,0]],"events":["last_bullet","clutch_defuse"]},{"out":[[1,"sniper01","CT","awp",5,0],[1,"sniper01","CT","aug",1,1],[1,"sniper01","CT","aug",0,1],[2,"shotgun01","T","xm1014",7,0]],"events":[]}],"counts":[["round_start","ctr","ro","st","util_sync","replay_sync","worldInit","score","ev","st","s","st","s","s"],["breakable_break","ro","st","util_sync","replay_sync","worldInit","ev","st","s","s","s"],["ctr","ach_v9","ach_v9","replay_sync","ctr","score","ev","st","s","s","s"],["ctr","round_start","ctr","score","ro","ev","st","s","st","s","s"]]}
+EXIT_CODE: 0
+===== CHROME FIXTURE (via 127.0.0.1:4179): tests/fixtures/sandstorm-v8/check-optics.mjs =====
+1366 {
+  mode: 'comp',
+  kit: {
+    enabled: true,
+    rule: 'sameLoadout',
+    round: 1,
+    kitId: 'light01',
+    kitVersion: 1,
+    buyLocked: true
+  },
+  actors: 10,
+  gear: [ 'famas/glock/25/100/false' ],
+  buy: false,
+  card: '同装对决 · 第 1 回合 · 轻装战术\n' +
+    'light01 v1\n' +
+    'FAMAS · Glock-18 · 防弹衣 · flash/smoke\n' +
+    '同装对决 · 本回合禁止购买',
+  glass: 14
+}
+swap [ 'CT', 'T', 'light01', 'rifle01', 2 ]
+optic 1366 vector 1 [ 'vector', 1, '43.48', false, 0 ]
+optic 1366 p90 1 [ 'p90', 1, '43.48', false, 0 ]
+optic 1366 aug 1 [ 'aug', 1, '36.95', false, 0 ]
+optic 1366 sg553 1 [ 'sg553', 1, '24.27', false, 0 ]
+optic 1366 ssg08 1 [ 'ssg08', 1, '30.51', true, 0 ]
+optic 1366 ssg08 2 [ 'ssg08', 2, '11.28', true, 0 ]
+optic 1366 awp 1 [ 'awp', 1, '30.54', true, 0 ]
+optic 1366 awp 2 [ 'awp', 2, '9.01', true, 0 ]
+optic 1366 scar20 1 [ 'scar20', 1, '30.54', true, 0 ]
+optic 1366 scar20 2 [ 'scar20', 2, '11.28', true, 0 ]
+optic 1366 barrett 1 [ 'barrett', 1, '27.39', true, 0 ]
+optic 1366 barrett 2 [ 'barrett', 2, '7.51', true, 0 ]
+optic 1366 mk14_dmr 1 [ 'mk14_dmr', 1, '43.48', false, 0 ]
+optic 1366 mk14_dmr 2 [ 'mk14_dmr', 2, '16.59', false, 0 ]
+optic 1366 crossbow 1 [ 'crossbow', 1, '40.18', false, 0 ]
+1920 {
+  mode: 'retake',
+  kit: {
+    enabled: true,
+    rule: 'sameLoadout',
+    round: 1,
+    kitId: 'smg01',
+    kitVersion: 1,
+    buyLocked: true
+  },
+  actors: 10,
+  gear: [ 'p90/usp/50/100/true' ],
+  buy: false,
+  card: '同装对决 · 第 1 回合 · 冲锋突击\n' +
+    'smg01 v1\n' +
+    'P90 · USP-S · 头盔+防弹衣 · flash/flash\n' +
+    '同装对决 · 本回合禁止购买',
+  glass: 14
+}
+swap [ 'CT', 'T', 'smg01', 'sniper01', 2 ]
+optic 1920 vector 1 [ 'vector', 1, '43.48', false, 0 ]
+optic 1920 p90 1 [ 'p90', 1, '43.48', false, 0 ]
+optic 1920 aug 1 [ 'aug', 1, '36.95', false, 0 ]
+optic 1920 sg553 1 [ 'sg553', 1, '24.27', false, 0 ]
+optic 1920 ssg08 1 [ 'ssg08', 1, '30.51', true, 0 ]
+optic 1920 ssg08 2 [ 'ssg08', 2, '11.28', true, 0 ]
+optic 1920 awp 1 [ 'awp', 1, '30.54', true, 0 ]
+optic 1920 awp 2 [ 'awp', 2, '9.01', true, 0 ]
+optic 1920 scar20 1 [ 'scar20', 1, '30.54', true, 0 ]
+optic 1920 scar20 2 [ 'scar20', 2, '11.28', true, 0 ]
+optic 1920 barrett 1 [ 'barrett', 1, '27.39', true, 0 ]
+optic 1920 barrett 2 [ 'barrett', 2, '7.51', true, 0 ]
+optic 1920 mk14_dmr 1 [ 'mk14_dmr', 1, '43.48', false, 0 ]
+optic 1920 mk14_dmr 2 [ 'mk14_dmr', 2, '16.59', false, 0 ]
+optic 1920 crossbow 1 [ 'crossbow', 1, '40.18', false, 0 ]
+844 {
+  mode: 'wingman',
+  kit: {
+    enabled: true,
+    rule: 'sameLoadout',
+    round: 1,
+    kitId: 'shotgun01',
+    kitVersion: 1,
+    buyLocked: true
+  },
+  actors: 4,
+  gear: [ 'xm1014/p250/7/100/true' ],
+  buy: false,
+  card: '同装对决 · 第 1 回合 · 近战破点\n' +
+    'shotgun01 v1\n' +
+    'XM1014 · P250 · 头盔+防弹衣 · smoke/he\n' +
+    '同装对决 · 本回合禁止购买',
+  glass: 14
+}
+swap [ 'CT', 'T', 'shotgun01', 'light01', 2 ]
+optic 844 vector 1 [ 'vector', 1, '43.48', false, 0 ]
+optic 844 p90 1 [ 'p90', 1, '43.48', false, 0 ]
+optic 844 aug 1 [ 'aug', 1, '36.95', false, 0 ]
+optic 844 sg553 1 [ 'sg553', 1, '24.27', false, 0 ]
+optic 844 ssg08 1 [ 'ssg08', 1, '30.52', true, 0 ]
+optic 844 ssg08 2 [ 'ssg08', 2, '11.28', true, 0 ]
+optic 844 awp 1 [ 'awp', 1, '30.54', true, 0 ]
+optic 844 awp 2 [ 'awp', 2, '9.01', true, 0 ]
+optic 844 scar20 1 [ 'scar20', 1, '30.54', true, 0 ]
+optic 844 scar20 2 [ 'scar20', 2, '11.28', true, 0 ]
+optic 844 barrett 1 [ 'barrett', 1, '27.39', true, 0 ]
+optic 844 barrett 2 [ 'barrett', 2, '7.51', true, 0 ]
+optic 844 mk14_dmr 1 [ 'mk14_dmr', 1, '43.48', false, 0 ]
+optic 844 mk14_dmr 2 [ 'mk14_dmr', 2, '16.59', false, 0 ]
+optic 844 crossbow 1 [ 'crossbow', 1, '40.18', false, 0 ]
+EXIT_CODE: 0
+===== CHROME FIXTURE (via 127.0.0.1:4179): tests/fixtures/sandstorm-v8/check-touch.mjs =====
+844-390-0-1 {"errors":[],"gl":0,"panel":[0,0]}
+844-390-0-1.35 {"errors":[],"gl":0,"panel":[0,0]}
+844-390-0-0.75 {"errors":[],"gl":0,"panel":[0,0]}
+568-320-0-1 {"errors":[],"gl":0,"panel":[0,0]}
+568-320-0-1.35 {"errors":[],"gl":0,"panel":[0,0]}
+568-320-0-0.75 {"errors":[],"gl":0,"panel":[0,0]}
+640-360-0-1 {"errors":[],"gl":0,"panel":[0,0]}
+640-360-0-1.35 {"errors":[],"gl":0,"panel":[0,0]}
+640-360-0-0.75 {"errors":[],"gl":0,"panel":[0,0]}
+667-375-0-1 {"errors":[],"gl":0,"panel":[0,0]}
+667-375-0-1.35 {"errors":[],"gl":0,"panel":[0,0]}
+667-375-0-0.75 {"errors":[],"gl":0,"panel":[0,0]}
+740-360-0-1 {"errors":[],"gl":0,"panel":[0,0]}
+740-360-0-1.35 {"errors":[],"gl":0,"panel":[0,0]}
+740-360-0-0.75 {"errors":[],"gl":0,"panel":[0,0]}
+812-375-44-1 {"errors":[],"gl":0,"panel":[44,21]}
+812-375-44-1.35 {"errors":[],"gl":0,"panel":[44,21]}
+812-375-44-0.75 {"errors":[],"gl":0,"panel":[44,21]}
+932-430-59-1 {"errors":[],"gl":0,"panel":[59,21]}
+932-430-59-1.35 {"errors":[],"gl":0,"panel":[59,21]}
+932-430-59-0.75 {"errors":[],"gl":0,"panel":[59,21]}
+960-480-0-1 {"errors":[],"gl":0,"panel":[0,0]}
+960-480-0-1.35 {"errors":[],"gl":0,"panel":[0,0]}
+960-480-0-0.75 {"errors":[],"gl":0,"panel":[0,0]}
+1024-600-0-1 {"errors":[],"gl":0,"panel":[0,0]}
+1024-600-0-1.35 {"errors":[],"gl":0,"panel":[0,0]}
+1024-600-0-0.75 {"errors":[],"gl":0,"panel":[0,0]}
+844-390-47-1 {"errors":[],"gl":0,"panel":[47,21]}
+844-390-47-1.35 {"errors":[],"gl":0,"panel":[47,21]}
+844-390-47-0.75 {"errors":[],"gl":0,"panel":[47,21]}
+touch switch primary -> secondary
+failures 0
+EXIT_CODE: 0
+===== PORT 4179 CLEANUP =====
+PORT_4179_LISTEN_COUNT: 0
+
+===== RW4 FULL AUDIT SUMMARY (npx vitest run tests/unit/sandstorm-postv8-rw4-maps-e04.test.ts --reporter=verbose --disableConsoleIntercept @ f1e037f) =====
+[RW4_AUDIT_SUMMARY] {"finding25_L07":{"xPipeCount":2,"zPipeCount":2,"xPipeY":[[5.8,6.4],[5.8,6.4]],"zPipeY":[[6.5,7.1],[6.5,7.1]],"minVertGap":0.1,"overlapAreaM2":0,"furnaceEmissive":1.24},"finding36_L03":{"cols2FCount":8,"minGap2F_m":0.03,"cols3FCount":6,"minGap3F_m":0.02,"floorIds":["B1","1F","2F","3F"]},"finding37_E04":{"tickHz":128,"degradedTier":3,"stallMultiStepFrames":180,"deadbandTier":3,"recEarlyTier":3,"recToT2Tier":2,"recToT1Tier":1,"recToT0Tier":0,"oneStepFramesAt100Fps":1360,"twoStepFramesAt100Fps":530,"backlogStepsLastAt100Fps":0,"expectedStepsLastAt100Fps":2,"beforeBacklogTier":1,"afterBacklogHoldTier":1,"disabledImmediate":0,"disabledAfterStallTier":0},"all19Maps":[{"id":"dust","spawnPairs":961,"sightlines":26,"disposedGeos":153,"disposedMats":98,"leakedChildren":0,"botStuck":false},{"id":"frost","spawnPairs":910,"sightlines":199,"disposedGeos":115,"disposedMats":81,"leakedChildren":0,"botStuck":false},{"id":"harbor","spawnPairs":1080,"sightlines":0,"disposedGeos":103,"disposedMats":72,"leakedChildren":0,"botStuck":false},{"id":"mars","spawnPairs":1050,"sightlines":620,"disposedGeos":107,"disposedMats":75,"leakedChildren":0,"botStuck":false},{"id":"ship","spawnPairs":576,"sightlines":36,"disposedGeos":18,"disposedMats":14,"leakedChildren":0,"botStuck":false},{"id":"skyline","spawnPairs":441,"sightlines":0,"disposedGeos":234,"disposedMats":134,"leakedChildren":0,"botStuck":false},{"id":"biolab","spawnPairs":504,"sightlines":273,"disposedGeos":142,"disposedMats":76,"leakedChildren":0,"botStuck":false},{"id":"orbital","spawnPairs":16,"sightlines":12,"disposedGeos":229,"disposedMats":149,"leakedChildren":0,"botStuck":false},{"id":"citadel","spawnPairs":441,"sightlines":85,"disposedGeos":66,"disposedMats":54,"leakedChildren":0,"botStuck":false},{"id":"iwanna","spawnPairs":16,"sightlines":16,"disposedGeos":274,"disposedMats":201,"leakedChildren":0,"botStuck":false},{"id":"neon_harbor","spawnPairs":196,"sightlines":0,"disposedGeos":48,"disposedMats":34,"leakedChildren":0,"botStuck":false},{"id":"polar_outpost","spawnPairs":196,"sightlines":0,"disposedGeos":31,"disposedMats":21,"leakedChildren":0,"botStuck":false},{"id":"abandoned_mall","spawnPairs":196,"sightlines":0,"disposedGeos":39,"disposedMats":29,"leakedChildren":0,"botStuck":false},{"id":"subway_station","spawnPairs":196,"sightlines":0,"disposedGeos":24,"disposedMats":17,"leakedChildren":0,"botStuck":false},{"id":"island_resort","spawnPairs":196,"sightlines":0,"disposedGeos":18,"disposedMats":17,"leakedChildren":0,"botStuck":false},{"id":"foundry_factory","spawnPairs":196,"sightlines":0,"disposedGeos":12,"disposedMats":11,"leakedChildren":0,"botStuck":false},{"id":"ancient_courtyard","spawnPairs":196,"sightlines":0,"disposedGeos":11,"disposedMats":9,"leakedChildren":0,"botStuck":false},{"id":"abyssal_base","spawnPairs":196,"sightlines":0,"disposedGeos":54,"disposedMats":33,"leakedChildren":0,"botStuck":false},{"id":"lost_station","spawnPairs":196,"sightlines":0,"disposedGeos":29,"disposedMats":23,"leakedChildren":0,"botStuck":false}],"travelTimings":[{"id":"neon_harbor","ctMidSec":5.34,"tMidSec":5.02,"ctASec":5.11,"tASec":8.94,"ctBSec":3.11,"tBSec":7.53},{"id":"polar_outpost","ctMidSec":5.2,"tMidSec":5.06,"ctASec":5,"tASec":9,"ctBSec":2.2,"tBSec":7.52},{"id":"skyline","ctMidSec":6.01,"tMidSec":3.73,"ctASec":5.63,"tASec":9.81,"ctBSec":3.09,"tBSec":7.08},{"id":"abandoned_mall","ctMidSec":6,"tMidSec":3.98,"ctASec":5.53,"tASec":8.71,"ctBSec":3.02,"tBSec":6.81},{"id":"subway_station","ctMidSec":6.27,"tMidSec":5.88,"ctASec":5.38,"tASec":9.72,"ctBSec":2.82,"tBSec":6.73},{"id":"island_resort","ctMidSec":5.49,"tMidSec":3.87,"ctASec":5.09,"tASec":7.94,"ctBSec":2.34,"tBSec":6.32,"retakeABSec":6},{"id":"foundry_factory","ctMidSec":5.2,"tMidSec":4.85,"ctASec":5.46,"tASec":8.97,"ctBSec":2.76,"tBSec":6.92},{"id":"ancient_courtyard","ctMidSec":6.55,"tMidSec":4.38,"ctASec":5.23,"tASec":8.6,"ctBSec":2.6,"tBSec":6.77},{"id":"abyssal_base","ctMidSec":6.08,"tMidSec":4.33,"ctASec":5.21,"tASec":8.59,"ctBSec":2.52,"tBSec":7.07},{"id":"lost_station","ctMidSec":5.9,"tMidSec":4.23,"ctASec":5.82,"tASec":8.87,"ctBSec":3.13,"tBSec":7.02}],"reconnectL09":{"mapId":"abyssal_base","distinctWorlds":true,"crackHostStage":1,"crackGuestStage":1,"crackGuestStillSolid":true,"shatterHostBroken":true,"shatterGuestBroken":true,"doorMatch":true},"reconnectL03":{"mapId":"skyline","distinctWorlds":true,"crackHostStage":1,"crackGuestStage":1,"crackGuestStillSolid":true,"shatterHostBroken":true,"shatterGuestBroken":true,"doorMatch":true},"l10DualInstance":{"host":{"isClient":false,"maxYLowG":3.4471,"inZoneState":{"inLow":true,"mul":0.42,"zoneId":"lost_grav_atrium"},"outZoneState":{"inLow":false,"mul":1,"zoneId":null},"boundarySafe":true},"guest":{"isClient":true,"maxYLowG":3.4471,"inZoneState":{"inLow":true,"mul":0.42,"zoneId":"lost_grav_atrium"},"outZoneState":{"inLow":false,"mul":1,"zoneId":null},"boundarySafe":true}},"concepts":{"l01":{"hemi":0.44,"waterZones":2,"openRoutes":3},"l02":{"weather":"snow","fogDensity":0.0046,"flankOccluded":true},"l04":{"maxVisibleFromAny2F":2,"totalGroundTargets":6,"vantagesTested":8},"l08":{"arcClear":true,"l08EavesClear":true},"l09":{"l09HullPortholes":4,"l09BreakableGlass":4,"l09TransparentMeshes":15}}}
+ ✓  assets  tests/unit/sandstorm-postv8-rw4-maps-e04.test.ts > SANDSTORM Post-V8 RW4 — #25 L07 Pipes, #36 L03 Gaps, #37 E04 128Hz Recovery & #38 All-19-Map Audit > #38 measures real 128Hz Actor.simulate() travel timing across L01–L10, independent Host/Guest reconnect parity, L10 dual-instance 0.42g sync, and L01–L09 concept checks 34041ms
+
+ Test Files  1 passed (1)
+      Tests  5 passed (5)
+   Start at  21:36:52
+   Duration  93.68s (tests 100%)
+
+# ==============================================================================
+# SECTION 4 — 6-ROUND SAME-MACHINE GPU PERFORMANCE BENCHMARK (6ac3b82 vs f1e037f)
+# ==============================================================================
+===== BENCHMARK START UTC: 2026-12-23T13:41:13Z =====
+===== 3 ROUNDS BASE (6ac3b82): node tests/fixtures/sandstorm-v8/benchmark.mjs base =====
+[
+  'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'tdm',
+  10,
+  'high',
+  'dust'
+]
+{"name":"base","i":0,"frames":9885,"p50":6,"p95":6.9,"p99":7.6,"gl":0,"bursts":31,"reloads":10,"shots":234,"time":75.25,"over":false,"errors":[]}
+[
+  'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'tdm',
+  10,
+  'high',
+  'dust'
+]
+{"name":"base","i":1,"frames":9870,"p50":6,"p95":7,"p99":7.6,"gl":0,"bursts":30,"reloads":9,"shots":232,"time":75.0859375,"over":false,"errors":[]}
+[
+  'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'tdm',
+  10,
+  'high',
+  'dust'
+]
+{"name":"base","i":2,"frames":9896,"p50":6,"p95":6.9,"p99":7.6,"gl":0,"bursts":31,"reloads":9,"shots":237,"time":75.0859375,"over":false,"errors":[]}
+EXIT_CODE: 0
+===== 3 ROUNDS CANDIDATE (f1e037f): node tests/fixtures/sandstorm-v8/benchmark.mjs cand =====
+[
+  'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'tdm',
+  10,
+  'high',
+  'dust'
+]
+{"name":"cand","i":0,"frames":9889,"p50":6,"p95":6.9,"p99":7.5,"gl":0,"bursts":30,"reloads":9,"shots":234,"time":75.265625,"over":false,"errors":[]}
+[
+  'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'tdm',
+  10,
+  'high',
+  'dust'
+]
+{"name":"cand","i":1,"frames":9878,"p50":6,"p95":6.9,"p99":7.6,"gl":0,"bursts":30,"reloads":10,"shots":229,"time":75.078125,"over":false,"errors":[]}
+[
+  'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'tdm',
+  10,
+  'high',
+  'dust'
+]
+{"name":"cand","i":2,"frames":9898,"p50":6,"p95":6.9,"p99":7.5,"gl":0,"bursts":31,"reloads":10,"shots":240,"time":75.1015625,"over":false,"errors":[]}
+EXIT_CODE: 0
+===== BENCHMARK END UTC: 2026-12-23T13:49:15Z =====
+
+===== BENCHMARK MEDIAN SUMMARY (FINAL: f1e037f vs 6ac3b82 & 1b8faef) =====
+{
+  "hardware": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "scenario": "1920x1080 tdm/10/high/dust (15s warmup + 60s capture, seed=19542)",
+  "baseRef": "6ac3b8218e7f77246f3b88f4448b9ada56fb9e80",
+  "candRef": "f1e037fa15fcfe7043be5f30e29c59a81ab889b0",
+  "v8BaselineRef": "1b8faefb1945dfeac80de2588193e69882b4f89a",
+  "v8BaselineP95Ms": 7.5,
+  "baseCount": 3,
+  "candCount": 3,
+  "baseMedian": {
+    "p50": 6,
+    "p95": 6.9,
+    "p99": 7.6,
+    "frames": 9885,
+    "framesMean": 9883.7
+  },
+  "candMedian": {
+    "p50": 6,
+    "p95": 6.9,
+    "p99": 7.5,
+    "frames": 9889,
+    "framesMean": 9888.3
+  },
+  "p95DeltaVs6ac_ms": 0,
+  "p95DeltaVs6ac_pct": 0,
+  "p95DeltaVs1b8_ms": -0.6,
+  "p95DeltaVs1b8_pct": -8,
+  "p99DeltaVs6ac_ms": -0.1,
+  "framesMeanDeltaPct": 0.05,
+  "within5PctBudget": true,
+  "glErrorsAll6Rounds": 0,
+  "consoleOrPageErrorsAll6Rounds": 0
+}
+
+Benchmark Optimization Trace (01d4d81 -> f1e037f):
+- Pre-optimization 01d4d81 ran 6 rounds on the same RTX 4060 Laptop D3D11 machine (1920x1080 tdm/10/high/dust):
+  base (6ac3b82) P50=6.0 / P95=7.5 / P99=8.6 ms vs 01d4d81 P50=6.0 / P95=7.9 / P99=9.3 ms (+0.4 ms / +5.33% P95).
+- Root-cause audit located 4 zero-behavior-change hot-path regressions (7,040/s _actorSoftDims allocs, 3,840/s
+  getModeSpeedMultiplier calls, ~2,500/s empty _syncV9Visuals Sets/Arrays/closures, and per-bullet JSON.parse/stringify
+  in replay-timeline.js), fixed in f1e037f.
+- Re-benchmark on f1e037f (above):
+  * Base 6ac3b82 medians:      P50 = 6.0 ms | P95 = 6.9 ms | P99 = 7.6 ms | frames = 9885 (mean 9883.7)
+  * Candidate f1e037f medians: P50 = 6.0 ms | P95 = 6.9 ms | P99 = 7.5 ms | frames = 9889 (mean 9888.3, +0.05%)
+  * P95 delta vs 6ac3b82 (6.9 ms): 0.0 ms (0.00%, strictly within <= +5% budget; P99 improved -0.1 ms)
+  * P95 delta vs 1b8faef (7.5 ms): -0.6 ms (-8.00%, strictly within <= +5% budget)
+  * WebGL errors (gl=0) and console/page errors (errors=[]) across all 6 rounds.
+
+# ==============================================================================
+# SECTION 5 — ISOLATED ROLLBACK PROOF (#40) & TEMP CLEANUP
+# ==============================================================================
+===== CREATE ISOLATED DETACHED WORKTREE FROM f1e037f =====
+git : Preparing worktree (detached HEAD f1e037f)
+At line:14 char:11
++ $wtAdd = (git worktree add --detach $rbDir f1e037fa15fcfe7043be5f30e2 ...
++           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Preparing workt...d HEAD f1e037f):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+HEAD is now at f1e037f perf(sandstorm): eliminate redundant 128Hz/render/shot allocations to keep P95 within +5% budget
+EXIT_CODE: 0
+===== npm ci in rollback-proof =====
+ 
+npm warn deprecated node-domexception@1.0.0: Use your platform's native DOMException instead
+
+added 255 packages in 24s
+
+EXIT_CODE: 0
+===== CASE A: git revert --no-edit f1e037f 01d4d81 1e13879 (back to c6dd44d) =====
+[detached HEAD 62e29f5] Revert "perf(sandstorm): eliminate redundant 128Hz/render/shot allocations to keep P95 within +5% budget"
+ Date: Wed Dec 23 21:50:07 2026 +0800
+ 3 files changed, 112 insertions(+), 158 deletions(-)
+[detached HEAD eaef281] Revert "fix(sandstorm): deduplicate ach_v9 vs V8 ev last_bullet and clutch_defuse HUD awards"
+ Date: Wed Dec 23 21:50:07 2026 +0800
+ 3 files changed, 10 insertions(+), 190 deletions(-)
+[detached HEAD beb24cc] Revert "fix(sandstorm): Rework Wave 3+4 resolve Astra #17-#25,#32-#34,#36-#39 (modes, weapons, maps, E04)"
+ Date: Wed Dec 23 21:50:07 2026 +0800
+ 16 files changed, 179 insertions(+), 4283 deletions(-)
+ delete mode 100644 tests/unit/sandstorm-postv8-rw3-modes-weps.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-rw3-runtime.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-rw4-maps-e04.test.ts
+REVERT_A_EXIT_CODE: 0
+===== CASE A (post-revert to c6dd44d) : git diff --stat c6dd44d =====
+DIFF_EMPTY: True
+===== CASE A (post-revert to c6dd44d) : npm run build =====
+dist/client/assets/vendor-react-BgWCUZd2.js              223.09 kB │ gzip:  69.19 kB
+dist/client/assets/vendor-maplibre-BkU64rl5.js         1,111.32 kB │ gzip: 307.48 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-m
+anualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 7.86s
+
+BUILD_EXIT_CODE: 0
+INDEX_LINKS: bundle-style.c2b9a842.css, bundle-lib.899f9897.js, bundle-app.a100e6f2.js
+NODE_CHECK (dist/client/sandstorm/bundle-app.a100e6f2.js): EXIT_CODE=0 
+dist/client/sandstorm/bundle-app.a100e6f2.js | bytes=4095699 | sha256=a100e6f2260c103f95017643c364bb73585ee7a5b16b745b5324d1530465cc7a
+dist/client/sandstorm/bundle-style.c2b9a842.css | bytes=184789 | sha256=c2b9a842debc83f7dab4f4ccec7ec1fa9d3cfe0ec3c186f1695763a011f33d5a
+dist/client/sandstorm/bundle-lib.899f9897.js | bytes=752119 | sha256=899f98979721cd950eaca7375c8d7a6d15ee8756f9a19317d1b5fcbd0f5ab13d
+dist/client/sw.js | bytes=6260 | sha256=99c125c74e5a0618116364a45e6b62da54b9b904cf00b7feb7d60baf5550e94c
+===== CASE B: git revert --no-edit c6dd44d beb45ae (full rework chain back to 6ac3b82) =====
+[detached HEAD e412c2a] Revert "fix(sandstorm): Rework Wave 2 resolve Astra #02,#10-#16,#27-#29,#35 + C03/C07 evidence"
+ Date: Wed Dec 23 21:50:24 2026 +0800
+ 20 files changed, 282 insertions(+), 6614 deletions(-)
+ delete mode 100644 tests/unit/sandstorm-postv8-rw2-cosmetics.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-rw2-replay-train.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-rw2-ui.test.ts
+ delete mode 100644 tests/unit/sandstorm-workers-rw2-cosmetics.test.ts
+[detached HEAD bef93eb] Revert "fix(sandstorm): Rework Wave 1 resolve Astra #01,#03-#09,#26,#30,#31,#42 (security, sync, smoke/fire, 02af9438 parity)"
+ Date: Wed Dec 23 21:50:24 2026 +0800
+ 26 files changed, 489 insertions(+), 6081 deletions(-)
+ delete mode 100644 docs/SANDSTORM-POST-V8-E06-PROD-DIFF.md
+ delete mode 100644 tests/unit/sandstorm-postv8-rw1-proto.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-rw1-world-util.test.ts
+ delete mode 100644 tests/unit/sandstorm-workers-rework-rw1.test.ts
+REVERT_B_EXIT_CODE: 0
+===== CASE B (post-revert to 6ac3b82) : git diff --stat 6ac3b82 =====
+DIFF_EMPTY: True
+===== CASE B (post-revert to 6ac3b82) : npm run build =====
+dist/client/assets/vendor-react-BgWCUZd2.js              223.09 kB │ gzip:  69.19 kB
+dist/client/assets/vendor-maplibre-BkU64rl5.js         1,111.32 kB │ gzip: 307.48 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-m
+anualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 7.28s
+
+BUILD_EXIT_CODE: 0
+INDEX_LINKS: css/style.css, bundle-lib.899f9897.js, bundle-app.1fa78eca.js
+NODE_CHECK (dist/client/sandstorm/bundle-app.1fa78eca.js): EXIT_CODE=0 
+dist/client/sandstorm/bundle-app.1fa78eca.js | bytes=3881193 | sha256=1fa78ecad575391af93511bfce81dc6c7b7796ad642be3206d541b46f92fc667
+dist/client/sandstorm/bundle-lib.899f9897.js | bytes=752119 | sha256=899f98979721cd950eaca7375c8d7a6d15ee8756f9a19317d1b5fcbd0f5ab13d
+dist/client/sw.js | bytes=6260 | sha256=aa132c261447df1a0e13ef9f4443555bdefa0e1888c10a3610831cf1d50657cd
+===== CASE C: git revert --no-edit 6ac3b82 2618db5 720283b 4a2772a 6745124 d24b211 5fae811 dfcc3d7 208c6a1 (full chain back to V8 1b8faef) =====
+[detached HEAD d309a4c] Revert "docs(sandstorm): Batch 7 E03/E05/E06 verification evidence and 64-item Astra delivery report"
+ Date: Wed Dec 23 21:50:39 2026 +0800
+ 3 files changed, 64 insertions(+), 346 deletions(-)
+ delete mode 100644 docs/SANDSTORM-POST-V8-DELIVERY.md
+[detached HEAD f926883] Revert "feat(sandstorm): Batch 6 C01-C03/C05-C08 cosmetics/lobby/loading and L01-L10 maps"
+ Date: Wed Dec 23 21:50:39 2026 +0800
+ 30 files changed, 93 insertions(+), 9312 deletions(-)
+ delete mode 100644 public/sandstorm/js/cosmetics-v9.js
+ delete mode 100644 public/sandstorm/js/maps-v9.js
+ delete mode 100644 tests/unit/sandstorm-postv8-b6-cosmetics.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b6-maps.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b6-ui.test.ts
+ delete mode 100644 tests/unit/sandstorm-workers-b6-cosmetics.test.ts
+ delete mode 100644 tests/unit/sandstorm-workers-b6-maps.test.ts
+[detached HEAD c118c51] Revert "feat(sandstorm): Batch 5 M01-M06 game modes/rules and W01-W08 candidate arsenal"
+ Date: Wed Dec 23 21:50:39 2026 +0800
+ 27 files changed, 147 insertions(+), 10487 deletions(-)
+ delete mode 100644 public/sandstorm/js/modes-v9.js
+ delete mode 100644 public/sandstorm/js/weapons-v9.js
+ delete mode 100644 tests/unit/sandstorm-postv8-b5-integration.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b5-modes.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b5-weapons.test.ts
+ delete mode 100644 tests/unit/sandstorm-workers-b5-modes.test.ts
+[detached HEAD 5d94e18] Revert "feat(sandstorm): Batch 4 F02-F08 breakables/doors/surface/props/volumetric/weather and E04 adaptive GFX"
+ Date: Wed Dec 23 21:50:40 2026 +0800
+ 27 files changed, 230 insertions(+), 8051 deletions(-)
+ delete mode 100644 public/sandstorm/js/adaptive-gfx.js
+ delete mode 100644 public/sandstorm/js/env-destruct-doors.js
+ delete mode 100644 public/sandstorm/js/volumetric-util.js
+ delete mode 100644 public/sandstorm/js/weather-presets.js
+ delete mode 100644 tests/unit/sandstorm-postv8-b4-adaptive-ui.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b4-env.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b4-util-weather.test.ts
+ delete mode 100644 tests/unit/sandstorm-workers-b4-weather.test.ts
+[detached HEAD 4956d4a] Revert "feat(sandstorm): Batch 3 R01-R06 replay/utility/achievements/career/stage, T01 retake, T04-T05 nades, C04 cosmetics"
+ Date: Wed Dec 23 21:50:40 2026 +0800
+ 22 files changed, 80 insertions(+), 9590 deletions(-)
+ delete mode 100644 public/sandstorm/js/achievements-v9.js
+ delete mode 100644 public/sandstorm/js/replay-timeline.js
+ delete mode 100644 public/sandstorm/js/training-nades.js
+ delete mode 100644 public/sandstorm/js/training-retake.js
+ delete mode 100644 tests/unit/sandstorm-postv8-b3-replay-ach.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b3-training.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b3-ui.test.ts
+ delete mode 100644 tests/unit/sandstorm-workers-b3-career.test.ts
+[detached HEAD 6c17d49] Revert "feat(sandstorm): Batch 2 Q01-Q06 tactical QoL, T02 counter-strafe, T03 per-optic, F01 combat feel"
+ Date: Wed Dec 23 21:50:40 2026 +0800
+ 18 files changed, 131 insertions(+), 5667 deletions(-)
+ delete mode 100644 public/sandstorm/js/qol-tactics.js
+ delete mode 100644 public/sandstorm/js/training-counterstrafe.js
+ delete mode 100644 tests/unit/sandstorm-postv8-b2-feel-training.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b2-hud.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-b2-qol.test.ts
+[detached HEAD 79c0376] Revert "feat(sandstorm): upgrade E07 screenshot upload (360KiB file/paste/drop) and fix ArenaRoomDO room timeout reclaim"
+ Date: Wed Dec 23 21:50:40 2026 +0800
+ 9 files changed, 109 insertions(+), 1673 deletions(-)
+ delete mode 100644 tests/unit/sandstorm-workers-room-ttl.test.ts
+[detached HEAD ea8f7c4] Revert "feat(sandstorm): add E07 issue feedback with live state upload and fix non-host rematch movement lock"
+ Date: Wed Dec 23 21:50:40 2026 +0800
+ 18 files changed, 40 insertions(+), 5448 deletions(-)
+ delete mode 100644 migrations/0022_sandstorm_feedback.sql
+ delete mode 100644 public/sandstorm/js/feedback.js
+ delete mode 100644 src/server/routes/sandstorm-feedback.ts
+ delete mode 100644 src/shared/sandstorm-feedback.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-e07.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-rematch.test.ts
+ delete mode 100644 tests/unit/sandstorm-workers-feedback.test.ts
+[detached HEAD 6c21bb6] Revert "feat(sandstorm): Batch 1 E06 baseline, E01 weak-net/handshake suite, E02 drop-ID reconciliation"
+ Date: Wed Dec 23 21:50:40 2026 +0800
+ 9 files changed, 39 insertions(+), 3609 deletions(-)
+ delete mode 100644 docs/SANDSTORM-POST-V8-BACKLOG.md
+ delete mode 100644 docs/SANDSTORM-POST-V8-E06-BASELINE.md
+ delete mode 100644 scripts/sandstorm-weaknet-bench.mjs
+ delete mode 100644 tests/unit/sandstorm-postv8-e01.test.ts
+ delete mode 100644 tests/unit/sandstorm-postv8-e02.test.ts
+ delete mode 100644 tests/unit/sandstorm-v8-room-handshake.test.ts
+REVERT_C_EXIT_CODE: 0
+===== CASE C (post-revert to 1b8faef) : git diff --stat 1b8faef =====
+DIFF_EMPTY: True
+===== CASE C (post-revert to 1b8faef) : npm run build =====
+dist/client/assets/vendor-react-BgWCUZd2.js              223.09 kB │ gzip:  69.19 kB
+dist/client/assets/vendor-maplibre-BkU64rl5.js         1,111.32 kB │ gzip: 307.48 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-m
+anualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 7.23s
+
+BUILD_EXIT_CODE: 0
+INDEX_LINKS: css/style.css, bundle-lib.899f9897.js, bundle-app.92ec5f5a.js
+NODE_CHECK (dist/client/sandstorm/bundle-app.92ec5f5a.js): EXIT_CODE=0 
+dist/client/sandstorm/bundle-app.92ec5f5a.js | bytes=2549995 | sha256=92ec5f5a36087eb816fd7538e0dc9dbbd683ac270021e2a18a80f7023f731f13
+dist/client/sandstorm/bundle-lib.899f9897.js | bytes=752119 | sha256=899f98979721cd950eaca7375c8d7a6d15ee8756f9a19317d1b5fcbd0f5ab13d
+dist/client/sw.js | bytes=6260 | sha256=0d2a84eeed36f4fd3a7f5b010e62530781183490af90f6f819a1c417cf6f3296
+===== CLEANUP TEMP WORKTREE & CLEAN EXPORT =====
+ROLLBACK_DIR_EXISTS: False
+CLEAN_EXPORT_DIR_EXISTS: False
+===== git worktree list =====
+C:/Users/asus/Desktop/html                                                         71a67b5 [main]
+C:/Users/asus/.gemini/antigravity/worktrees/html/clean_git_branches                71a67b5 [clean_git_branches]
+C:/Users/asus/.gemini/antigravity/worktrees/html/hotfix_feedback_freeze            fa24d45 [hotfix/feedback-freeze]
+C:/Users/asus/.gemini/antigravity/worktrees/html/sandstorm_backlog_implementation  f1e037f [sandstorm_backlog_implementation]
+
+Rollback Dependency & Cache Compatibility Notes (#40):
+- Single-batch revert note: Commit 2618db5 (Batch 6) cannot be reverted in isolation from f1e037f without first
+  reverting dependent rework/perf/docs commits (f1e037f -> 01d4d81 -> 1e13879 -> c6dd44d -> beb45ae -> 6ac3b82)
+  because later rework waves touch maps-v9.js, cosmetics-v9.js, main.js, hud.js, game.js, and net.js.
+- Ordered reverse revert from f1e037f is 100% conflict-free and verified above at all 3 checkpoints:
+  * Case A (revert f1e037f 01d4d81 1e13879 -> c6dd44d): DIFF_EMPTY=True, build PASS, node --check PASS,
+    bundle-app.a100e6f2.js (4095699 B), sw.js sha256=99c125c74e5a0618116364a45e6b62da54b9b904cf00b7feb7d60baf5550e94c.
+  * Case B (revert f1e037f 01d4d81 1e13879 c6dd44d beb45ae -> 6ac3b82): DIFF_EMPTY=True, build PASS, node --check PASS,
+    bundle-app.1fa78eca.js (3881193 B), sw.js sha256=aa132c261447df1a0e13ef9f4443555bdefa0e1888c10a3610831cf1d50657cd.
+  * Case C (full reverse chain f1e037f..208c6a1 -> V8 1b8faef): DIFF_EMPTY=True, build PASS, node --check PASS,
+    bundle-app.92ec5f5a.js (2549995 B), sw.js sha256=0d2a84eeed36f4fd3a7f5b010e62530781183490af90f6f819a1c417cf6f3296.
+- D1 rollback safety: migrations/0022_sandstorm_feedback.sql is strictly additive (CREATE TABLE IF NOT EXISTS
+  sandstorm_feedback_reports + indexes), so rolling back Worker/code to 02af9438, 608ec10a, or 3088dfe6 requires
+  zero destructive D1 DDL rollback.
+- SW/browser cache safety: Every rollback build emits a distinct content-hashed bundle-app.<hash>.js and distinct
+  dist/client/sw.js (__BUILD_HASH__), while /sandstorm/index.html and /sw.js are served no-cache.
+
+# ==============================================================================
+# SECTION 6 — READ-ONLY GIT, MAIN-SITE (Desktop/html) & PRODUCTION VERIFICATION
+# ==============================================================================
+===== UTC =====
+2026-12-23T13:36:39Z
+===== HEAD =====
+f1e037fa15fcfe7043be5f30e29c59a81ab889b0
+===== MAIN =====
+71a67b5e64772499c1a5f0b4b783bb354ac85db5
+===== LS-REMOTE =====
+1b8faefb1945dfeac80de2588193e69882b4f89a	refs/heads/codex/sandstorm-v8-rules
+71a67b5e64772499c1a5f0b4b783bb354ac85db5	refs/heads/main
+===== COMMIT CHAIN 1b8faef..f1e037f =====
+f1e037f perf(sandstorm): eliminate redundant 128Hz/render/shot allocations to keep P95 within +5% budget
+01d4d81 fix(sandstorm): deduplicate ach_v9 vs V8 ev last_bullet and clutch_defuse HUD awards
+1e13879 fix(sandstorm): Rework Wave 3+4 resolve Astra #17-#25,#32-#34,#36-#39 (modes, weapons, maps, E04)
+c6dd44d fix(sandstorm): Rework Wave 2 resolve Astra #02,#10-#16,#27-#29,#35 + C03/C07 evidence
+beb45ae fix(sandstorm): Rework Wave 1 resolve Astra #01,#03-#09,#26,#30,#31,#42 (security, sync, smoke/fire, 02af9438 parity)
+6ac3b82 docs(sandstorm): Batch 7 E03/E05/E06 verification evidence and 64-item Astra delivery report
+2618db5 feat(sandstorm): Batch 6 C01-C03/C05-C08 cosmetics/lobby/loading and L01-L10 maps
+720283b feat(sandstorm): Batch 5 M01-M06 game modes/rules and W01-W08 candidate arsenal
+4a2772a feat(sandstorm): Batch 4 F02-F08 breakables/doors/surface/props/volumetric/weather and E04 adaptive GFX
+6745124 feat(sandstorm): Batch 3 R01-R06 replay/utility/achievements/career/stage, T01 retake, T04-T05 nades, C04 cosmetics
+d24b211 feat(sandstorm): Batch 2 Q01-Q06 tactical QoL, T02 counter-strafe, T03 per-optic, F01 combat feel
+5fae811 feat(sandstorm): upgrade E07 screenshot upload (360KiB file/paste/drop) and fix ArenaRoomDO room timeout reclaim
+dfcc3d7 feat(sandstorm): add E07 issue feedback with live state upload and fix non-host rematch movement lock
+208c6a1 feat(sandstorm): Batch 1 E06 baseline, E01 weak-net/handshake suite, E02 drop-ID reconciliation
+===== DESKTOP/HTML STATUS (READ-ONLY PRE-CHECK) =====
+## main...origin/main
+ M index.html
+ M package-lock.json
+ M package.json
+ M public/_headers
+ M public/sw.js
+ M scripts/build-fonts.py
+ M src/client/App.tsx
+ M src/client/features/admin/AdminPage.tsx
+ M src/client/features/admin/ProjectsAdminPanel.tsx
+ M src/client/features/home/HomePage.tsx
+ M src/client/features/home/StarRingCanvas.tsx
+ M src/client/lib/data-cache.ts
+ M src/client/lib/logger.ts
+ M src/client/main.tsx
+ M src/client/styles/global.css
+ M src/server/index.ts
+ M src/server/lib/download-accel.ts
+ M src/server/middleware/cost-limits.ts
+ M src/server/middleware/security.ts
+ M src/server/routes/admin.ts
+ M src/server/routes/atlas.ts
+ M src/server/routes/projects.ts
+ M src/server/types.ts
+ M src/shared/types.ts
+ M tests/unit/client-net-fixes.test.ts
+ M tests/unit/expansion-phase1.test.ts
+ M tests/unit/fonts.test.ts
+ M tests/unit/v51-swarm-csp-arena.test.ts
+ M vite.config.ts
+ M vitest.config.ts
+ M wrangler.jsonc
+ M wrangler.production.example.jsonc
+?? .serena/
+?? CODE-AUDIT-V7.3.md
+?? PROJECT-PLAN-V5.1-V7.0.md
+?? christmas/
+?? docs/PROJECT-PLAN-V5.1-V7.0.md
+?? docs/PROJECT-PLAN-V5.1-V7.0.pdf
+?? docs/PROJECT-PLAN-V8.0.md
+?? docs/REVIEW-50e643c.md
+?? docs/SANDSTORM-POST-V8-BACKLOG.md
+?? docs/SANDSTORM-V8-ASTRA.md
+?? docs/SANDSTORM-V8-NEON.md
+?? docs/SANDSTORM-V8-PLAN.md
+?? docs/V8-SITE-ASTRA.md
+?? docs/V8-SITE-NEON.md
+?? docs/V8-SITE-PLAN.md
+?? docs/network-release-20261223.json
+?? docs/network-release-20261223.md
+?? prototypes/
+?? public/cosmos/planets/earth-clouds-512.webp
+?? public/cosmos/planets/earth-day-1024.webp
+?? public/cosmos/planets/earth-day-512.webp
+?? public/cosmos/planets/earth-night-1024.webp
+?? public/cosmos/planets/earth-night-512.webp
+?? public/cosmos/planets/jupiter-1024.webp
+?? public/cosmos/planets/jupiter-512.webp
+?? public/cosmos/planets/mars-512.webp
+?? public/demo/forest-1200.avif
+?? public/demo/forest-480.avif
+?? public/demo/forest-480.webp
+?? public/demo/forest-768.avif
+?? public/demo/forest-768.webp
+?? public/demo/lake-1200.avif
+?? public/demo/lake-480.avif
+?? public/demo/lake-480.webp
+?? public/demo/lake-768.avif
+?? public/demo/lake-768.webp
+?? public/demo/mountain-1200.avif
+?? public/demo/mountain-480.avif
+?? public/demo/mountain-480.webp
+?? public/demo/mountain-768.avif
+?? public/demo/mountain-768.webp
+?? public/demo/road-1200.avif
+?? public/demo/road-480.avif
+?? public/demo/road-480.webp
+?? public/demo/road-768.avif
+?? public/demo/road-768.webp
+?? public/fonts/home/
+?? scripts/home-assets.py
+?? scripts/vps/
+?? src/client/features/admin/NetworkProxyPanel.tsx
+?? src/client/features/christmas/
+?? src/client/lib/home-performance.ts
+?? src/client/styles/home-fonts.css
+?? src/server/lib/ip-cidr.ts
+?? src/server/lib/vps-agent.ts
+?? src/server/routes/vps.ts
+?? src/shared/vps-types.ts
+?? tests/unit/edge-cache.test.ts
+?? tests/unit/public-home.test.ts
+?? tests/unit/vps-monitor.test.ts
+DESKTOP_HTML_PRE_COUNTS: modified=32 untracked=60
+===== DIFF STAT 6ac3b82..f1e037f =====
+ docs/SANDSTORM-POST-V8-E06-PROD-DIFF.md            |   81 ++
+ public/sandstorm/css/style.css                     |    5 +-
+ public/sandstorm/index.html                        |    1 +
+ public/sandstorm/js/account.js                     |  112 +-
+ public/sandstorm/js/achievements-v9.js             |  119 +-
+ public/sandstorm/js/actor.js                       |   98 +-
+ public/sandstorm/js/adaptive-gfx.js                |   20 +-
+ public/sandstorm/js/contracts.js                   |   24 +-
+ public/sandstorm/js/core.js                        |    7 +-
+ public/sandstorm/js/cosmetics-v9.js                |  838 +++++++++++-
+ public/sandstorm/js/effects.js                     |  389 ++++--
+ public/sandstorm/js/env-destruct-doors.js          |  204 ++-
+ public/sandstorm/js/feedback.js                    |  573 ++++++--
+ public/sandstorm/js/game.js                        | 1303 +++++++++++++++---
+ public/sandstorm/js/hud.js                         |  261 +++-
+ public/sandstorm/js/killcam-mvp.js                 |   57 +-
+ public/sandstorm/js/lobby-ui.js                    |   28 +-
+ public/sandstorm/js/main.js                        |  130 +-
+ public/sandstorm/js/maps-v5.js                     |   18 +-
+ public/sandstorm/js/maps-v9.js                     |  175 ++-
+ public/sandstorm/js/modes-v9.js                    |  632 ++++++++-
+ public/sandstorm/js/net.js                         | 1320 ++++++++++++++++--
+ public/sandstorm/js/optics.js                      |    5 +-
+ public/sandstorm/js/replay-timeline.js             |  476 ++++++-
+ public/sandstorm/js/skins.js                       |   90 ++
+ public/sandstorm/js/training-retake.js             |   52 +-
+ public/sandstorm/js/viewmodel.js                   |  278 ++++
+ public/sandstorm/js/volumetric-util.js             |  160 ++-
+ public/sandstorm/js/weapons-v9.js                  |  215 ++-
+ public/sandstorm/js/weapons.js                     |   23 +
+ public/sandstorm/js/weather-presets.js             |   36 +-
+ public/sandstorm/js/world.js                       |   57 +-
+ src/server/arena/ArenaRoomDO.ts                    |  254 +++-
+ src/server/routes/arena.ts                         |    5 +-
+ src/server/routes/sandstorm-feedback.ts            |    7 +-
+ src/server/routes/sandstorm.ts                     |  377 +++++-
+ src/shared/sandstorm-catalog.ts                    |   27 +
+ src/shared/sandstorm-feedback.ts                   |   35 +-
+ tests/unit/sandstorm-postv8-b3-ui.test.ts          |   10 +-
+ tests/unit/sandstorm-postv8-b5-weapons.test.ts     |    2 +-
+ tests/unit/sandstorm-postv8-e07.test.ts            |  291 +++-
+ tests/unit/sandstorm-postv8-rw1-proto.test.ts      | 1376 +++++++++++++++++++
+ tests/unit/sandstorm-postv8-rw1-world-util.test.ts | 1119 +++++++++++++++
+ tests/unit/sandstorm-postv8-rw2-cosmetics.test.ts  |  729 ++++++++++
+ .../unit/sandstorm-postv8-rw2-replay-train.test.ts | 1427 ++++++++++++++++++++
+ tests/unit/sandstorm-postv8-rw2-ui.test.ts         |  708 ++++++++++
+ tests/unit/sandstorm-postv8-rw3-modes-weps.test.ts |  864 ++++++++++++
+ tests/unit/sandstorm-postv8-rw3-runtime.test.ts    |  815 +++++++++++
+ tests/unit/sandstorm-postv8-rw4-maps-e04.test.ts   | 1073 +++++++++++++++
+ tests/unit/sandstorm-workers-feedback.test.ts      |  102 ++
+ tests/unit/sandstorm-workers-rework-rw1.test.ts    |  750 ++++++++++
+ tests/unit/sandstorm-workers-rw2-cosmetics.test.ts |  368 +++++
+ vite.config.ts                                     |   40 +-
+ 53 files changed, 17210 insertions(+), 956 deletions(-)
+===== DIFF STAT 1b8faef..f1e037f =====
+ docs/SANDSTORM-POST-V8-BACKLOG.md                  |  212 +
+ docs/SANDSTORM-POST-V8-DELIVERY.md                 |  282 ++
+ docs/SANDSTORM-POST-V8-E06-BASELINE.md             |  248 ++
+ docs/SANDSTORM-POST-V8-E06-PROD-DIFF.md            |   81 +
+ migrations/0022_sandstorm_feedback.sql             |   37 +
+ public/sandstorm/css/style.css                     | 1434 +++++++
+ public/sandstorm/index.html                        |  521 ++-
+ public/sandstorm/js/account.js                     |  189 +-
+ public/sandstorm/js/achievements-v9.js             | 1386 +++++++
+ public/sandstorm/js/actor.js                       |  360 +-
+ public/sandstorm/js/adaptive-gfx.js                |  392 ++
+ public/sandstorm/js/audio.js                       |  764 +++-
+ public/sandstorm/js/bot.js                         |  410 +-
+ public/sandstorm/js/contracts.js                   |   24 +-
+ public/sandstorm/js/core.js                        |  291 +-
+ public/sandstorm/js/cosmetics-v9.js                | 2156 ++++++++++
+ public/sandstorm/js/effects.js                     | 1056 ++++-
+ public/sandstorm/js/env-destruct-doors.js          | 1499 +++++++
+ public/sandstorm/js/feedback.js                    | 2187 +++++++++++
+ public/sandstorm/js/game.js                        | 4118 ++++++++++++++++++--
+ public/sandstorm/js/gunsmith.js                    |  400 +-
+ public/sandstorm/js/hud.js                         | 1824 ++++++++-
+ public/sandstorm/js/killcam-mvp.js                 |  211 +-
+ public/sandstorm/js/lobby-ui.js                    |  754 +++-
+ public/sandstorm/js/main.js                        | 1410 ++++++-
+ public/sandstorm/js/map.js                         |  544 ++-
+ public/sandstorm/js/maps-v5.js                     |  107 +-
+ public/sandstorm/js/maps-v9.js                     | 2001 ++++++++++
+ public/sandstorm/js/models.js                      |  254 +-
+ public/sandstorm/js/modes-fun.js                   |   47 +-
+ public/sandstorm/js/modes-v9.js                    | 3262 ++++++++++++++++
+ public/sandstorm/js/net.js                         | 2035 +++++++++-
+ public/sandstorm/js/optics.js                      |  301 +-
+ public/sandstorm/js/perf-diag.js                   |   97 +-
+ public/sandstorm/js/qol-tactics.js                 |  655 ++++
+ public/sandstorm/js/replay-timeline.js             | 1669 ++++++++
+ public/sandstorm/js/skins.js                       |  248 +-
+ public/sandstorm/js/training-counterstrafe.js      |  427 ++
+ public/sandstorm/js/training-nades.js              | 1197 ++++++
+ public/sandstorm/js/training-retake.js             |  806 ++++
+ public/sandstorm/js/viewmodel.js                   |  783 +++-
+ public/sandstorm/js/volumetric-util.js             | 1083 +++++
+ public/sandstorm/js/weapons-v9.js                  | 2071 ++++++++++
+ public/sandstorm/js/weapons.js                     |   54 +-
+ public/sandstorm/js/weather-presets.js             |  523 +++
+ public/sandstorm/js/world.js                       |  524 ++-
+ scripts/sandstorm-weaknet-bench.mjs                | 1054 +++++
+ src/server/arena/ArenaRoomDO.ts                    |  600 ++-
+ src/server/arena/lobby-store.ts                    |   48 +
+ src/server/index.ts                                |    2 +
+ src/server/routes/arena.ts                         |  110 +-
+ src/server/routes/sandstorm-feedback.ts            |  595 +++
+ src/server/routes/sandstorm.ts                     | 1197 +++++-
+ src/shared/sandstorm-catalog.ts                    |  496 ++-
+ src/shared/sandstorm-feedback.ts                   |  419 ++
+ tests/unit/multiplayer-v7-upgrades.test.ts         |    4 +-
+ tests/unit/sandstorm-core.test.ts                  |   25 +
+ .../unit/sandstorm-postv8-b2-feel-training.test.ts |  644 +++
+ tests/unit/sandstorm-postv8-b2-hud.test.ts         |  396 ++
+ tests/unit/sandstorm-postv8-b2-qol.test.ts         |  843 ++++
+ tests/unit/sandstorm-postv8-b3-replay-ach.test.ts  |  509 +++
+ tests/unit/sandstorm-postv8-b3-training.test.ts    |  791 ++++
+ tests/unit/sandstorm-postv8-b3-ui.test.ts          |  447 +++
+ tests/unit/sandstorm-postv8-b4-adaptive-ui.test.ts |  569 +++
+ tests/unit/sandstorm-postv8-b4-env.test.ts         |  799 ++++
+ .../unit/sandstorm-postv8-b4-util-weather.test.ts  |  486 +++
+ tests/unit/sandstorm-postv8-b5-integration.test.ts |  708 ++++
+ tests/unit/sandstorm-postv8-b5-modes.test.ts       |  754 ++++
+ tests/unit/sandstorm-postv8-b5-weapons.test.ts     |  919 +++++
+ tests/unit/sandstorm-postv8-b6-cosmetics.test.ts   |  634 +++
+ tests/unit/sandstorm-postv8-b6-maps.test.ts        |  852 ++++
+ tests/unit/sandstorm-postv8-b6-ui.test.ts          |  510 +++
+ tests/unit/sandstorm-postv8-e01.test.ts            |  273 ++
+ tests/unit/sandstorm-postv8-e02.test.ts            |  988 +++++
+ tests/unit/sandstorm-postv8-e07.test.ts            | 1531 ++++++++
+ tests/unit/sandstorm-postv8-rematch.test.ts        |  507 +++
+ tests/unit/sandstorm-postv8-rw1-proto.test.ts      | 1376 +++++++
+ tests/unit/sandstorm-postv8-rw1-world-util.test.ts | 1119 ++++++
+ tests/unit/sandstorm-postv8-rw2-cosmetics.test.ts  |  729 ++++
+ .../unit/sandstorm-postv8-rw2-replay-train.test.ts | 1427 +++++++
+ tests/unit/sandstorm-postv8-rw2-ui.test.ts         |  708 ++++
+ tests/unit/sandstorm-postv8-rw3-modes-weps.test.ts |  864 ++++
+ tests/unit/sandstorm-postv8-rw3-runtime.test.ts    |  815 ++++
+ tests/unit/sandstorm-postv8-rw4-maps-e04.test.ts   | 1073 +++++
+ tests/unit/sandstorm-v8-room-handshake.test.ts     |  446 +++
+ tests/unit/sandstorm-workers-b3-career.test.ts     |  235 ++
+ tests/unit/sandstorm-workers-b4-weather.test.ts    |  312 ++
+ tests/unit/sandstorm-workers-b5-modes.test.ts      |  444 +++
+ tests/unit/sandstorm-workers-b6-cosmetics.test.ts  |  288 ++
+ tests/unit/sandstorm-workers-b6-maps.test.ts       |  323 ++
+ tests/unit/sandstorm-workers-feedback.test.ts      |  858 ++++
+ tests/unit/sandstorm-workers-rework-rw1.test.ts    |  750 ++++
+ tests/unit/sandstorm-workers-room-ttl.test.ts      |  606 +++
+ tests/unit/sandstorm-workers-rw2-cosmetics.test.ts |  368 ++
+ tests/unit/test-db.ts                              |    1 +
+ vite.config.ts                                     |   40 +-
+ vitest.config.ts                                   |   16 +-
+ 97 files changed, 70473 insertions(+), 969 deletions(-)
+===== GET https://lvtushouji.xyz/sandstorm/ (READ-ONLY) =====
+HTTP_STATUS: 200
+CONTENT_TYPE: text/html
+CACHE_CONTROL: public, max-age=0, must-revalidate
+CF_RAY: a6e7c1d0ea684965-LAX
+CONTENT_LENGTH: 35399
+PROD_ASSET_LINKS:
+css/style.css
+bundle-lib.b2cdeefb.js
+bundle-app.67dd9ba9.js
+
+Post-Verification Read-Only Check (UTC 2026-12-23T13:51:52Z):
+DESKTOP_HTML_POST_COUNTS: modified=32 untracked=60 (IDENTICAL to pre-check: modified=32 untracked=60; strictly untouched)
+PORT_4179_LISTEN_COUNT: 0
+
+===== READ-ONLY npx wrangler deployments list --config "C:/Users/asus/Desktop/html/wrangler.production.jsonc" --json (emails redacted) =====
+[
+  {
+    "id": "cfdce2e5-7a21-4443-bb65-5cee1068d174",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/message": "V7.3 audit fixes 71a67b5, schema 21; preserve live Night Post and scheduled maintenance",
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "1e6c7d67-eda8-4b18-8de2-2c1176b9c84e",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-20T04:10:36.482533Z"
+  },
+  {
+    "id": "882eeb07-05fa-417c-9570-75202d1013f0",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/message": "SANDSTORM V8.0 1b8faef - same-loadout rooms, replay consistency and landscape HUD; preserve V7.3 site and Night Post",
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "3088dfe6-84fe-4f5d-8d1c-852925d70e53",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-20T10:21:44.527491Z"
+  },
+  {
+    "id": "992ca8f5-5aec-4fb2-856f-e4332fc65c0c",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/message": "SANDSTORM E07 feedback+screenshots, rematch movement fix, room TTL/reclaim fix, E02 drop sync; preserve V8.0, V7.3 site and Night Post",
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "608ec10a-4330-4067-b67e-8f166b365c8c",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-20T11:55:04.693743Z"
+  },
+  {
+    "id": "e660be72-9c64-4fa9-b1a1-a9ba436e8b29",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/message": "fix(sandstorm): fix issue feedback freeze (hashed CSS, async capture, input/pause lock guards); preserve V8.0, V7.3 site and Night Post",
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "02af9438-3d43-4c13-8876-5f9348a2d9b9",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-20T15:58:17.403634Z"
+  },
+  {
+    "id": "a59bad22-cd5c-4716-88cd-13e11328fe59",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/triggered_by": "secret"
+    },
+    "versions": [
+      {
+        "version_id": "6273d083-4835-48bf-a7a3-a7e956efb057",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-22T12:19:16.601185Z"
+  },
+  {
+    "id": "d28eb96a-f70d-420c-a2c5-0c91d9807b2d",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "ab6b995c-509c-498e-b831-efad00b4c698",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-22T12:20:14.529641Z"
+  },
+  {
+    "id": "27c913cb-ce8f-4517-9938-f70e8eebf632",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/message": "Repair edge caching and assets, add VPS monitor with guarded operations",
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "74e49600-4c9a-481c-8f53-fa747a6b04be",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-22T15:00:14.446907Z"
+  },
+  {
+    "id": "d6cecf2e-466a-4ca1-9731-f49ce805d94e",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/message": "Optimize homepage transfer, public mirror caching, performance samples and D1 batching",
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "0767e9da-1dd6-4f48-81ee-caf71c05af16",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-23T08:34:27.071294Z"
+  },
+  {
+    "id": "e4c5ff45-df8f-4e7c-915e-58c64e692ead",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/message": "Cover navigation and runtime glyphs to eliminate duplicate CJK downloads",
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "cc347f57-790a-46bb-8d84-ce8ef3321dcd",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-23T08:43:20.547704Z"
+  },
+  {
+    "id": "13d04f19-38f4-42e6-af49-bef911438212",
+    "source": "wrangler",
+    "strategy": "percentage",
+    "author_email": "<redacted-email>",
+    "annotations": {
+      "workers/message": "Strip injected analytics from offline public shell before validation and storage",
+      "workers/triggered_by": "deployment"
+    },
+    "versions": [
+      {
+        "version_id": "627fa066-fe89-48fb-84f8-c3ef84b0a7f4",
+        "percentage": 100
+      }
+    ],
+    "created_on": "2026-12-23T08:52:53.425819Z"
+  }
+]
+
+Production Drift & Isolation Note (Read-Only Observation at 2026-12-23T13:51:52Z):
+- Historical SANDSTORM production deployment chain on 2026-12-20 remains recorded in Wrangler history:
+  1) 3088dfe6-84fe-4f5d-8d1c-852925d70e53 (2026-12-20T10:21:44Z) — SANDSTORM V8.0 1b8faef
+  2) 608ec10a-4330-4067-b67e-8f166b365c8c (2026-12-20T11:55:04Z) — SANDSTORM E07/rematch/TTL/E02
+  3) 02af9438-3d43-4c13-8876-5f9348a2d9b9 (2026-12-20T15:58:17Z) — SANDSTORM feedback freeze hotfix (hashed CSS, async capture, input/pause guards)
+- Subsequent main-site deployments occurred on 2026-12-22..23 (6 versions: 6273d083, ab6b995c, 74e49600, 0767e9da,
+  cc347f57, and current live 627fa066-fe89-48fb-84f8-c3ef84b0a7f4 at 2026-12-23T08:52:53.425819Z) from Desktop/html
+  (homepage transfer, VPS monitor, offline shell, navigation glyphs). Consequently, GET https://lvtushouji.xyz/sandstorm/
+  currently serves css/style.css, bundle-lib.b2cdeefb.js, and bundle-app.67dd9ba9.js.
+- This candidate branch (f1e037f) preserves 100% of the 02af9438 SANDSTORM hotfixes (verified in RW1 &
+  docs/SANDSTORM-POST-V8-E06-PROD-DIFF.md) and MUST be integrated with Desktop/html's latest main-site changes
+  (Night Post + 2026-12-22..23 site updates) before any future production release — never deployed as a blind overwrite.

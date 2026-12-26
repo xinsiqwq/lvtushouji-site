@@ -1,0 +1,60 @@
+# SANDSTORM Post-V8 V3 — #26 Part 2 Read-Only Production & Main-Site Alignment Refresh
+# Strictly READ-ONLY: zero writes to production, C:\Users\asus\Desktop\html, main, origin, or port 4173.
+# Sensitive fields (author_email) sanitized.
+
+capture_utc: 2026-12-24T05:37:06.7522123Z
+candidate_worktree: C:\Users\asus\.gemini\antigravity\worktrees\html\sandstorm_backlog_implementation
+candidate_branch: sandstorm_backlog_implementation
+candidate_head: 3ee179bd6709583ed9afb0071d567244946c86e6
+
+## 1. Public Production GET https://lvtushouji.xyz/sandstorm/
+status: 200
+cache_control: public, max-age=0, must-revalidate
+cf_ray: a6ed40af8aa73511-LAX
+content_length_bytes: 35399
+referenced_assets:
+  - css/style.css (loose unhashed stylesheet — confirms prod currently serves main-site build, NOT candidate hashed bundle-style.<hash>.css)
+  - bundle-lib.b2cdeefb.js
+  - bundle-app.67dd9ba9.js
+
+## 2. Read-Only Wrangler Deployments List (lvtushouji-site, sanitized)
+command: npx wrangler deployments list --config "C:/Users/asus/Desktop/html/wrangler.production.jsonc" --json
+deployments (oldest -> newest, 100% traffic on latest):
+  1. 2026-12-20T04:10:36.482533Z | version=1e6c7d67-eda8-4b18-8de2-2c1176b9c84e | 100% | author=<redacted> | V7.3 audit fixes 71a67b5, schema 21; preserve live Night Post and scheduled maintenance
+  2. 2026-12-20T10:21:44.527491Z | version=3088dfe6-84fe-4f5d-8d1c-852925d70e53 | 100% | author=<redacted> | SANDSTORM V8.0 1b8faef - same-loadout rooms, replay consistency and landscape HUD; preserve V7.3 site and Night Post
+  3. 2026-12-20T11:55:04.693743Z | version=608ec10a-4330-4067-b67e-8f166b365c8c | 100% | author=<redacted> | SANDSTORM E07 feedback+screenshots, rematch movement fix, room TTL/reclaim fix, E02 drop sync; preserve V8.0, V7.3 site and Night Post
+  4. 2026-12-20T15:58:17.403634Z | version=02af9438-3d43-4c13-8876-5f9348a2d9b9 | 100% | author=<redacted> | fix(sandstorm): fix issue feedback freeze (hashed CSS, async capture, input/pause lock guards); preserve V8.0, V7.3 site and Night Post
+  5. 2026-12-22T12:19:16.601185Z | version=6273d083-4835-48bf-a7a3-a7e956efb057 | 100% | author=<redacted> | [triggered_by=secret]
+  6. 2026-12-22T12:20:14.529641Z | version=ab6b995c-509c-498e-b831-efad00b4c698 | 100% | author=<redacted> | [triggered_by=deployment]
+  7. 2026-12-22T15:00:14.446907Z | version=74e49600-4c9a-481c-8f53-fa747a6b04be | 100% | author=<redacted> | Repair edge caching and assets, add VPS monitor with guarded operations
+  8. 2026-12-23T08:34:27.071294Z | version=0767e9da-1dd6-4f48-81ee-caf71c05af16 | 100% | author=<redacted> | Optimize homepage transfer, public mirror caching, performance samples and D1 batching
+  9. 2026-12-23T08:43:20.547704Z | version=cc347f57-790a-46bb-8d84-ce8ef3321dcd | 100% | author=<redacted> | Cover navigation and runtime glyphs to eliminate duplicate CJK downloads
+ 10. 2026-12-23T08:52:53.425819Z | version=627fa066-fe89-48fb-84f8-c3ef84b0a7f4 | 100% | author=<redacted> | Strip injected analytics from offline public shell before validation and storage [LIVE 100%]
+
+delta_since_astra_v2_live_txt (2026-12-23T15:25:18Z):
+  - Zero new production deployments since Astra V2 audit snapshot.
+  - Latest live version remains 627fa066-fe89-48fb-84f8-c3ef84b0a7f4 (100% traffic), 6 main-site deployments after 02af9438.
+  - Candidate is NOT deployed to production.
+
+## 3. Read-Only Main-Site (C:\Users\asus\Desktop\html) Alignment Diff
+main_site_branch: main
+main_site_head: 71a67b5e64772499c1a5f0b4b783bb354ac85db5
+main_site_working_tree: tracked_modified=32, untracked=60 (unchanged from Astra V2 audit; zero writes by V3)
+
+Exact differences that MUST be preserved during future integration (DO NOT overwrite prod with candidate wholesale):
+  1. Night Post routes (wrangler.production.example.jsonc assets.run_worker_first):
+     - Main site includes: "/christmas", "/christmas/*"
+     - Candidate omits: "/christmas", "/christmas/*"
+  2. Main-site feature updates deployed after 02af9438 (2026-12-22..23):
+     - Edge caching & assets repair + VPS monitor with guarded operations (74e49600)
+     - Homepage transfer optimization, public mirror caching, performance samples & D1 batching (0767e9da)
+     - Navigation & runtime CJK glyph coverage (cc347f57)
+     - Offline public shell analytics stripping before validation/storage (627fa066)
+     - Night Post admin visibility toggle / feature flags in Desktop/html uncommitted main-site work
+  3. Scheduled maintenance cron (preserved in BOTH):
+     - triggers.crons = ["17 */6 * * *"] matches in both main and candidate wrangler.production.example.jsonc
+     - src/server/index.ts scheduled() handler preserved in candidate
+  4. SANDSTORM 02af9438 hotfix preservation in candidate:
+     - Hashed CSS bundle-style.<hash>.css (vite.config.ts) — note prod currently reverted to loose css/style.css via main-site deploys; future integration must carry candidate's hashed CSS + SW build hash + async feedback capture + input/pause lock guards cleanly onto main-site branch.
+  5. D1 compatibility:
+     - migrations/0022_sandstorm_feedback.sql is additive (CREATE TABLE IF NOT EXISTS sandstorm_feedback_reports); no destructive rollback needed.

@@ -20,18 +20,19 @@
   }
 
   // ====================================================================
-  //  MAP 1: skyline —— 霓虹天际塔（NEON SKYLINE）
-  //  三层立体：地下维修通风管 (-3.0m) / 1F 全息中庭 (0m) / 2F 玻璃天桥与停机坪 (4.2m)
+  //  MAP 1: skyline —— 霓虹天际塔 · 天际危机（L03 原图就地升级，无重复别名）
+  //  四层立体：B1 地下维修管廊 (-3.0m) / 1F 全息中庭 (0m) / 2F 玻璃天桥 (4.2m) / 3F 楼顶停机坪与垂直绕行 (7.4m)
   // ====================================================================
   MapGen.registerMap({
     id: 'skyline',
     name: '霓虹天际塔',
-    en: 'NEON SKYLINE · TOWER',
-    desc: '雨夜赛博摩天楼顶 · 地下通风管道、一楼全息中庭与二楼可碎钢化玻璃天桥三层激战',
+    en: 'NEON SKYLINE · CRISIS',
+    desc: '雨夜赛博摩天楼顶 · 地下管廊、全息中庭、可碎玻璃天桥与 3F 楼顶停机坪垂直绕行',
+    conceptCode: 'L03',
     weather: 'rain',
     accent: '#06b6d4',
     isNew: true,
-    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'],
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'domination', 'prophunt', 'heist', 'sniper_duel'],
     shadowBounds: { l: -54, r: 54, t: 54, b: -54 },
     lighting: {
       el: 34, az: 205,
@@ -43,7 +44,7 @@
       tintHi: [-0.006, 0.010, 0.018], tintLo: [0.010, -0.004, 0.018],
     },
   }, (ctx) => {
-    const { solid, decor, crate, barrel, container, ramp, stairs, lamp, wire, V, hold, props, SP, jumpPad, ladder, breakable, addCyberRain } = ctx;
+    const { solid, decor, crate, barrel, container, ramp, stairs, lamp, wire, V, hold, props, SP, jumpPad, ladder, breakable, chandelier, interactiveDoor, surfaceZone, microProp, addCyberRain } = ctx;
 
     // ---- 1F 湿滑反光屋顶地板（为南楼梯井与东西电梯通风井精准留出开口） ----
     // 南半区 (z: 26..42)
@@ -105,6 +106,9 @@
     ladder({ id: 'skyline_lad_a_base', min: [25.1, -3.0, -18.7], max: [25.9, 0.2, -17.3], normal: [-1, 0] });
 
     // ---- 第 1 层：1F 全息中庭、A 数据甲板与 B 货舱区 (y = 0) ----
+    // T 出生点前沿视线隔断幕墙（彻底消除 CT<->T 出生直视，左右保留超宽通行出口）
+    solid(-13.5, 0, 30.2, 13.5, 3.6, 31.0, 'obsidian', { tint: [0.84, 0.9, 0.98] });
+    decor(-13.5, 3.62, 30.22, 13.5, 3.70, 30.98, 'neon_magenta', { ao: false, noShadow: true });
     // 全息中庭中央支柱群与掩体
     solid(-2.2, 0, -2.2, 2.2, 3.85, 2.2, 'obsidian', { tint: [0.9, 0.94, 1.0] });
     decor(-2.28, 0.2, -2.28, 2.28, 0.36, 2.28, 'neon_cyan', { ao: false, noShadow: true });
@@ -119,6 +123,30 @@
     solid(5.5, 0, -24.5, 18, 3.6, -23.5, 'obsidian', { tint: [0.84, 0.9, 0.98] });
     decor(-18, 3.5, -24.55, -5.5, 3.66, -23.45, 'neon_cyan', { ao: false, noShadow: true });
     decor(5.5, 3.5, -24.55, 18, 3.66, -23.45, 'neon_cyan', { ao: false, noShadow: true });
+    // F03 霓虹天际塔中路动态旋转门（左右门框严格距墙 >=0.04m，零共面 Z-fighting）
+    if (interactiveDoor) {
+      interactiveDoor({ id: 'skyline_door_mid_w', hinge: [-5.42, 0, -24.0], closedDir: [1, 0], width: 1.65, height: 2.36, mat: 'metal' });
+      interactiveDoor({ id: 'skyline_door_mid_e', hinge: [5.42, 0, -24.0], closedDir: [-1, 0], width: 1.65, height: 2.36, mat: 'metal' });
+    }
+    // F02 霓虹天际塔二层悬板下方可击灭灯具与阻尼摆动吊灯（顶部严格低于 y=3.85 底面 >=0.04m）
+    breakable({ id: 'skyline_lamp_2f_w1', min: [-29.22, 3.30, -2.22], max: [-28.78, 3.64, -1.78], hp: 15, kind: 'glass', visualKind: 'lamp' });
+    breakable({ id: 'skyline_lamp_2f_w2', min: [-29.22, 3.30, 8.78], max: [-28.78, 3.64, 9.22], hp: 15, kind: 'glass', visualKind: 'lamp' });
+    breakable({ id: 'skyline_lamp_2f_e1', min: [28.78, 3.30, -2.22], max: [29.22, 3.64, -1.78], hp: 15, kind: 'glass', visualKind: 'lamp' });
+    breakable({ id: 'skyline_lamp_2f_e2', min: [28.78, 3.30, 8.78], max: [29.22, 3.64, 9.22], hp: 15, kind: 'glass', visualKind: 'lamp' });
+    if (chandelier) {
+      chandelier({ id: 'skyline_ch_atrium_w', x: -29.0, pivotY: 3.81, z: 3.0, armLen: 0.72, hp: 25 });
+      chandelier({ id: 'skyline_ch_atrium_e', x: 29.0, pivotY: 3.81, z: 3.0, armLen: 0.72, hp: 25 });
+    }
+    // F04 雨夜屋顶积水浅池 + F05 轻型物理道具（易拉罐/锥桶/路障/油桶）
+    if (surfaceZone) {
+      surfaceZone({ id: 'skyline_rain_puddle', surface: 'water', min: [-12.0, 0, 16.5], max: [-5.5, 0.06, 22.0], waterLevel: 0.04 });
+    }
+    if (microProp) {
+      microProp({ id: 'skyline_can_1', kind: 'decor', propType: 'can', pos: [4.5, 0, 14.5], color: 0x06b6d4 });
+      microProp({ id: 'skyline_cone_1', kind: 'decor', propType: 'cone', pos: [-11.0, 0, 8.0] });
+      microProp({ id: 'skyline_barricade_1', kind: 'cover', propType: 'barricade', pos: [11.5, 0, 7.5] });
+      microProp({ id: 'skyline_drum_1', kind: 'cover', propType: 'barrel', pos: [-11.5, 0, -14.0], color: 0x0ea5e9 });
+    }
 
     // A 包点（东侧全息数据甲板 x: 18..38, z: -32..-12）
     solid(28, 0, -28, 31.2, 2.7, -25.2, 'cyber_panel', { tint: [0.65, 0.82, 0.98] });
@@ -147,19 +175,19 @@
     decor(-32.2, 4.21, -2.5, -31.5, 4.24, 8.5, 'neon_amber', { ao: false, noShadow: true });
     decor(-26.5, 4.21, -2.5, -25.8, 4.24, 8.5, 'neon_amber', { ao: false, noShadow: true });
     decor(-31.5, 4.21, 2.6, -26.5, 4.24, 3.4, 'neon_amber', { ao: false, noShadow: true });
-    // 西翼支撑柱 & 南侧平滑上行坡道 (z: 14..25, y: 0 -> 4.2)
-    solid(-37.8, 0, -7.8, -36.4, 3.85, -6.4, 'obsidian');
-    solid(-21.6, 0, -7.8, -20.2, 3.85, -6.4, 'obsidian');
-    solid(-37.8, 0, 12.4, -36.4, 3.85, 13.8, 'obsidian');
-    solid(-21.6, 0, 12.4, -20.2, 3.85, 13.8, 'obsidian');
+    // 西翼支撑柱（顶面 y=3.82 严格低于 2F 底板 y=3.85 达 30mm，遵守 AGENTS.md §2）& 南侧平滑上行坡道 (z: 14..25, y: 0 -> 4.2)
+    solid(-37.8, 0, -7.8, -36.4, 3.82, -6.4, 'obsidian');
+    solid(-21.6, 0, -7.8, -20.2, 3.82, -6.4, 'obsidian');
+    solid(-37.8, 0, 12.4, -36.4, 3.82, 13.8, 'obsidian');
+    solid(-21.6, 0, 12.4, -20.2, 3.82, 13.8, 'obsidian');
     ramp(-35.5, 14.0, -30.0, 26.0, 0, 4.2, 'z', -1, 'cyber_panel', 0);
 
     // 东翼 2F 服务器夹层 (x: 20..38, z: -8..14)
     solid(20, 3.85, -8, 38, 4.2, 14, 'cyber_panel', { top: 'cyber_panel', tint: [0.85, 0.92, 0.98] });
-    solid(20.2, 0, -7.8, 21.6, 3.85, -6.4, 'obsidian');
-    solid(36.4, 0, -7.8, 37.8, 3.85, -6.4, 'obsidian');
-    solid(20.2, 0, 12.4, 21.6, 3.85, 13.8, 'obsidian');
-    solid(36.4, 0, 12.4, 37.8, 3.85, 13.8, 'obsidian');
+    solid(20.2, 0, -7.8, 21.6, 3.82, -6.4, 'obsidian');
+    solid(36.4, 0, -7.8, 37.8, 3.82, -6.4, 'obsidian');
+    solid(20.2, 0, 12.4, 21.6, 3.82, 13.8, 'obsidian');
+    solid(36.4, 0, 12.4, 37.8, 3.82, 13.8, 'obsidian');
     ramp(30.0, 14.0, 35.5, 26.0, 0, 4.2, 'z', -1, 'cyber_panel', 0);
     crate(29.0, 3.0, 1.5, 4.2);
     crate(-29.0, -4.5, 1.5, 4.2);
@@ -182,6 +210,38 @@
     breakable({ id: 'skyline_bridge_g3', min: [6.5, 4.02, -1.78], max: [18.5, 4.2, 1.78], hp: 40, kind: 'glass' });
     breakable({ id: 'skyline_bridge_w1', min: [-12, 4.2, -3.58], max: [-3, 5.7, -3.44], hp: 30, kind: 'glass' });
     breakable({ id: 'skyline_bridge_w2', min: [3, 4.2, 3.44], max: [12, 5.7, 3.58], hp: 30, kind: 'glass' });
+
+    // ---- 第 3 层（L03 天际危机）：3F 楼顶停机坪 + 可碎玻璃天窗 + 东西垂直绕行坡道 (y = 7.4) ----
+    // 3F 西翼楼顶停机坪甲板（围绕中央可碎玻璃天窗 x∈[-31,-25], z∈[-20,-14] 精准拼接，零重叠）
+    solid(-36, 7.05, -24, -20, 7.40, -20, 'cyber_panel', { top: 'wet_asphalt', tint: [0.84, 0.90, 0.98] });
+    solid(-36, 7.05, -14, -20, 7.40, -10, 'cyber_panel', { top: 'wet_asphalt', tint: [0.84, 0.90, 0.98] });
+    solid(-36, 7.05, -20, -31, 7.40, -14, 'cyber_panel', { top: 'wet_asphalt', tint: [0.84, 0.90, 0.98] });
+    solid(-25, 7.05, -20, -20, 7.40, -14, 'cyber_panel', { top: 'wet_asphalt', tint: [0.84, 0.90, 0.98] });
+    // 3F 支撑立柱（顶面 y=7.03 严格低于顶板底面 y=7.05 达 20mm，杜绝 Z-fighting）
+    solid(-35.8, 0, -23.8, -34.8, 7.03, -22.8, 'obsidian');
+    solid(-21.2, 0, -23.8, -20.2, 7.03, -22.8, 'obsidian');
+    solid(-35.8, 0, -11.2, -34.8, 7.03, -10.2, 'obsidian');
+    solid(-21.2, 0, -11.2, -20.2, 7.03, -10.2, 'obsidian');
+    // 3F 停机坪发光边界标线（抬离甲板 +0.026m，HDR <= 1.34 防泛光闪烁）
+    decor(-35.6, 7.426, -23.6, -20.4, 7.456, -23.42, 'neon_amber', { ao: false, noShadow: true });
+    decor(-35.6, 7.426, -10.58, -20.4, 7.456, -10.4, 'neon_amber', { ao: false, noShadow: true });
+    decor(-35.6, 7.426, -23.38, -35.42, 7.456, -10.62, 'neon_amber', { ao: false, noShadow: true });
+    decor(-20.58, 7.426, -23.38, -20.4, 7.456, -10.62, 'neon_amber', { ao: false, noShadow: true });
+    // 3F 停机坪中央 2 块可击碎钢化玻璃天窗 + 东侧防风玻璃护栏
+    breakable({ id: 'skyline_heli_skylight_1', min: [-30.95, 7.22, -19.95], max: [-28.05, 7.40, -14.05], hp: 40, kind: 'glass' });
+    breakable({ id: 'skyline_heli_skylight_2', min: [-27.95, 7.22, -19.95], max: [-25.05, 7.40, -14.05], hp: 40, kind: 'glass' });
+    breakable({ id: 'skyline_heli_glass_e', min: [-20.14, 7.42, -21.5], max: [-20.0, 9.0, -14.5], hp: 35, kind: 'glass' });
+    // 2F -> 3F 西侧外挂垂直绕行坡道（平滑 12.8° 坡度，玩家与机器人均可顺畅上下楼）
+    solid(-41.4, 3.85, 4.0, -38.0, 4.20, 8.0, 'cyber_panel', { tint: [0.80, 0.88, 0.96] });
+    ramp(-41.4, -10.0, -38.2, 4.0, 4.20, 7.40, 'z', -1, 'cyber_panel', 4.20);
+    solid(-41.4, 7.05, -14.0, -36.0, 7.40, -10.0, 'cyber_panel', { tint: [0.80, 0.88, 0.96] });
+    // 2F -> 3F 东侧垂直绕行坡道与 3F 东翼制高观测台（对称战术纵深）
+    solid(38.0, 3.85, 4.0, 41.4, 4.20, 8.0, 'cyber_panel', { tint: [0.80, 0.88, 0.96] });
+    ramp(38.2, -10.0, 41.4, 4.0, 4.20, 7.40, 'z', -1, 'cyber_panel', 4.20);
+    solid(32.0, 7.05, -20.0, 41.4, 7.40, -10.0, 'cyber_panel', { tint: [0.82, 0.90, 0.98] });
+    solid(32.2, 0, -19.8, 33.2, 7.03, -18.8, 'obsidian');
+    solid(40.2, 0, -19.8, 41.2, 7.03, -18.8, 'obsidian');
+    breakable({ id: 'skyline_east_3f_glass', min: [32.0, 7.42, -20.14], max: [38.0, 9.0, -20.0], hp: 35, kind: 'glass' });
 
     // 外翼 2 座屋顶气流弹跳板（直接飞跃上 2F 停机坪/服务器夹层）
     jumpPad({
@@ -231,6 +291,7 @@
       a_site: V(28, 0, -20), b_site: V(-28, 0, -20),
       a_long: V(34, 0, 22), b_long: V(-34, 0, 22),
       skybridge: V(0, 4.2, -2.6), helipad_2f: V(-29, 4.2, 4), server_2f: V(29, 4.2, 4),
+      helipad_3f: V(-28, 7.4, -12), flank_3f_w: V(-39.6, 7.4, -12), overlook_3f_e: V(36, 7.4, -15),
       vent_mid: V(0, -3.0, -18), vent_a: V(20, -3.0, -18), vent_b: V(-20, -3.0, -18),
     };
     const sites = {
@@ -244,19 +305,27 @@
       mid: [hold(0, 0, -29, 0, 0, 10), hold(-8, 4.2, -2.6, 0, 0, 16)],
     };
     const routes = {
-      A: [['a_long', 'server_2f', 'a_site'], ['top_mid', 'mid', 'a_site'], ['vent_mid', 'vent_a', 'a_site']],
-      B: [['b_long', 'helipad_2f', 'b_site'], ['top_mid', 'mid', 'b_site'], ['vent_mid', 'vent_b', 'b_site']],
+      A: [['a_long', 'server_2f', 'overlook_3f_e', 'a_site'], ['top_mid', 'mid', 'a_site'], ['vent_mid', 'vent_a', 'a_site']],
+      B: [['b_long', 'helipad_2f', 'flank_3f_w', 'helipad_3f', 'b_site'], ['top_mid', 'mid', 'b_site'], ['vent_mid', 'vent_b', 'b_site']],
     };
     const callouts = [
       { name: 'CT 北指挥坪', x0: -18, x1: 18, z0: -42, z1: -30 },
       { name: 'T 南天轨站', x0: -18, x1: 18, z0: 30, z1: 42 },
       { name: 'A 数据甲板', x0: 18, x1: 42, z0: -34, z1: -10 },
       { name: 'B 货舱停机坪', x0: -42, x1: -18, z0: -34, z1: -10 },
+      { name: '3F 楼顶停机坪', x0: -42, x1: -20, z0: -25, z1: -10 },
+      { name: '3F 东观测台', x0: 32, x1: 42, z0: -21, z1: -10 },
       { name: '2F 玻璃天桥', x0: -20, x1: 20, z0: -4, z1: 4 },
       { name: '2F 西翼停机坪', x0: -40, x1: -20, z0: -10, z1: 16 },
       { name: '2F 东翼夹层', x0: 20, x1: 40, z0: -10, z1: 16 },
       { name: '1F 全息中庭', x0: -18, x1: 18, z0: -24, z1: 24 },
       { name: '地下维修管廊', x0: -26, x1: 26, z0: -20, z1: 26 },
+    ];
+    const radarFloors = [
+      { id: 'B1', label: 'B1 地下维修管廊', minY: -5.0, maxY: -0.5, y: -3.0 },
+      { id: '1F', label: '1F 全息中庭', minY: -0.5, maxY: 3.5, y: 0.0 },
+      { id: '2F', label: '2F 玻璃天桥与翼台', minY: 3.5, maxY: 6.4, y: 4.2 },
+      { id: '3F', label: '3F 楼顶停机坪', minY: 6.4, maxY: 12.0, y: 7.4 },
     ];
     const zombieHoldSpots = [
       { id: 'sky_zh_heli', name: '2F 西翼停机坪', pos: V(-29, 4.2, 4), look: V(-32, 5.4, 18), radius: 5.5, elevation: 4.2 },
@@ -269,7 +338,9 @@
     ];
 
     return {
-      spawns, points, sites, buyZones, holds, routes, callouts,
+      spawns, points, sites, buyZones, holds, routes, callouts, radarFloors,
+      voidY: -9.5,
+      fallY: -9.5,
       wingmanSite: 'A',
       wingmanSpawns: {
         CT: [V(14, 0, -35), V(18, 0, -36), V(24, 0, -36), V(10, 0, -35)],

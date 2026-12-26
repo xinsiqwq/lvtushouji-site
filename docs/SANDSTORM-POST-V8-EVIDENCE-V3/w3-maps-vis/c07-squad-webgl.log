@@ -1,0 +1,14 @@
+[c07-squad] c07-squad-1        members=1 slots=0 activeMeshes=22 pivotMeshes=22 disposed=0 geos=183 tex=114 GL=0
+[c07-squad] c07-squad-5        members=5 slots=4 activeMeshes=100 pivotMeshes=100 disposed=0 geos=183 tex=118 GL=0
+[c07-squad] c07-squad-2        members=2 slots=1 activeMeshes=41 pivotMeshes=41 disposed=78 geos=183 tex=115 GL=0
+[c07-squad] c07-squad-1-leave  members=1 slots=0 activeMeshes=22 pivotMeshes=22 disposed=97 geos=183 tex=114 GL=0
+[c07-lowspec] #01 map=dust               fallback=true geos=183 tex=103 progs=61 GL=0
+[c07-lowspec] #02 map=skyline            fallback=true geos=247 tex=103 progs=60 GL=0
+[c07-lowspec] #03 map=neon_harbor        fallback=true geos=120 tex=103 progs=60 GL=0
+[c07-lowspec] #04 map=polar_outpost      fallback=true geos=106 tex=103 progs=60 GL=0
+[c07-lowspec] #05 map=abandoned_mall     fallback=true geos=112 tex=103 progs=60 GL=0
+[c07-lowspec] #06 map=subway_station     fallback=true geos=97 tex=103 progs=59 GL=0
+[c07-lowspec] #07 map=island_resort      fallback=true geos=95 tex=103 progs=58 GL=0
+[c07-lowspec] #08 map=foundry_factory    fallback=true geos=89 tex=103 progs=60 GL=0
+[c07-lowspec] #09 map=abyssal_base       fallback=true geos=123 tex=103 progs=60 GL=0
+[c07-lowspec] #10 map=lost_station       fallback=true geos=106 tex=104 progs=62 GL=0

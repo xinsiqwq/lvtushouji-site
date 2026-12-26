@@ -1035,6 +1035,9 @@ const FunModes = (() => {
   // ==================================================================
   function onActorSpawn(game, actor) {
     if (!game || !actor) return;
+    if (actor._infNadeRefillPending && typeof actor._infNadeRefillPending.clear === 'function') {
+      actor._infNadeRefillPending.clear();
+    }
     const mut = game.mut || {};
     if (mut.nadefest && game.mode && game.mode.id !== 'parkour' && !actor.isZombie) {
       if (!actor.inv.nades) actor.inv.nades = emptyNades();
@@ -1047,15 +1050,53 @@ const FunModes = (() => {
       actor.bigheadStreak = 0;
       applyBigheadVisual(game, actor);
     }
-    if (mut.randomgun && !actor.isZombie && !actor.isHero && game.mode && game.mode.id !== 'knife_arena' && game.mode.id !== 'parkour' && game.mode.id !== 'armsrace') {
+    if (mut.randomgun && !game.opts?.sameLoadout && !actor.isZombie && !actor.isHero && game.mode && game.mode.id !== 'knife_arena' && game.mode.id !== 'parkour' && game.mode.id !== 'armsrace') {
       randomizeLoadout(game, actor, true);
     }
   }
 
   function onNadeThrown(game, actor, nadeId) {
-    if (!game || !actor || nadeId !== 'he') return;
+    if (!game || !actor || actor.isZombie) return;
+    const infiniteNades = !!(game.opts && game.opts.infiniteNades) || !!(game.mode && game.mode.sameLoadout && game.mode.sameLoadout.infiniteNades);
+    if (infiniteNades) {
+      const maxLim = (typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) ? ModesV9.MAX_ACTIVE_NADES : 12;
+      const cap = Math.max(1, Math.min(Number(game.opts && game.opts.maxActiveNades) || maxLim, maxLim));
+      const delay = (typeof ModesV9 !== 'undefined' && ModesV9.NADE_REFILL_DELAY_SEC) ? ModesV9.NADE_REFILL_DELAY_SEC : 1.6;
+      if (typeof ModesV9 !== 'undefined' && ModesV9.recordInfiniteNadeThrow) {
+        ModesV9.recordInfiniteNadeThrow(actor, game.time || 0);
+      }
+      const key = nadeId || 'he';
+      if (!actor._infNadeRefillPending) actor._infNadeRefillPending = new Set();
+      if (actor._infNadeRefillPending.has(key)) return;
+      if (typeof game.later === 'function') {
+        actor._infNadeRefillPending.add(key);
+        const attemptRefill = () => {
+          if (!actor.alive || actor.disconnected || actor.isZombie) {
+            actor._infNadeRefillPending.delete(key);
+            return;
+          }
+          if (!actor.inv.nades) actor.inv.nades = emptyNades();
+          if ((actor.inv.nades[key] || 0) >= 1) {
+            actor._infNadeRefillPending.delete(key);
+            return;
+          }
+          const activeNades = Array.isArray(game.grenades) ? game.grenades.length : 0;
+          if (activeNades >= cap) {
+            game.later(0.5, attemptRefill);
+            return;
+          }
+          actor._infNadeRefillPending.delete(key);
+          actor.inv.nades[key] = 1;
+          if (actor.isPlayer && typeof Sound !== 'undefined' && Sound.play) {
+            Sound.play('magin', { vol: 0.35, rate: 1.35 });
+          }
+        };
+        game.later(delay, attemptRefill);
+      }
+      return;
+    }
+    if (nadeId !== 'he') return;
     if (!(game.mut && game.mut.nadefest)) return;
-    if (actor.isZombie) return;
     game.later(1.8, () => {
       if (!actor.alive || actor.disconnected || actor.isZombie) return;
       if (!actor.inv.nades) actor.inv.nades = emptyNades();
@@ -1064,6 +1105,19 @@ const FunModes = (() => {
         Sound.play('magin', { vol: 0.35, rate: 1.35 });
       }
     });
+  }
+
+  function canThrowNade(game, actor) {
+    if (!game || !actor) return true;
+    const infiniteNades = !!(game.opts && game.opts.infiniteNades) || !!(game.mode && game.mode.sameLoadout && game.mode.sameLoadout.infiniteNades);
+    if (!infiniteNades) return true;
+    const activeCount = Array.isArray(game.grenades) ? game.grenades.length : 0;
+    const maxLim = (typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) ? ModesV9.MAX_ACTIVE_NADES : 12;
+    const maxCap = Math.max(1, Math.min(Number(game.opts && game.opts.maxActiveNades) || maxLim, maxLim));
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.canSpawnInfiniteNade === 'function') {
+      return ModesV9.canSpawnInfiniteNade(activeCount, actor, game.time || 0, maxCap).allowed;
+    }
+    return activeCount < maxCap;
   }
 
   function onDamageDealt(game, attacker, victim, dmg, group, killed) {
@@ -1088,7 +1142,7 @@ const FunModes = (() => {
       killer.bigheadStreak = Math.min(10, (killer.bigheadStreak || 0) + 1);
       applyBigheadVisual(game, killer);
     }
-    if (mut.randomgun && !killer.isZombie && !killer.isHero && game.mode && game.mode.id !== 'knife_arena' && game.mode.id !== 'parkour' && game.mode.id !== 'armsrace') {
+    if (mut.randomgun && !game.opts?.sameLoadout && !killer.isZombie && !killer.isHero && game.mode && game.mode.id !== 'knife_arena' && game.mode.id !== 'parkour' && game.mode.id !== 'armsrace') {
       randomizeLoadout(game, killer, false);
       if (killer.isPlayer && killer.weapon && typeof HUD !== 'undefined' && HUD.setPrompt) {
         HUD.setPrompt(`军火盲盒刷新：${killer.weapon.def.name}`);
@@ -1191,6 +1245,7 @@ const FunModes = (() => {
     getBigheadDR,
     onActorSpawn,
     onNadeThrown,
+    canThrowNade,
     onDamageDealt,
     onKillMutators,
     triggerZombieRage(actor) { return activeZombie ? activeZombie.triggerRage(actor) : false; },
@@ -1203,12 +1258,19 @@ const FunModes = (() => {
       const hasMutators = Array.isArray(opts.mutators)
         ? opts.mutators.length > 0
         : Boolean(mut.nadefest || mut.vampire || mut.bighead || mut.randomgun || mut.pistol || mut.sniper || mut.scout || mut.hsonly);
+      const isV9Mode = !!(game && game.mode && ['heist', 'sniper_duel', 'domination', 'escape', 'prophunt'].includes(game.mode.id));
+      const modeV9 = isV9Mode && game.mode && typeof game.mode.getHudState === 'function'
+        ? game.mode.getHudState()
+        : null;
       return {
         mode: (game && game.mode && game.mode.id) || '',
         coopMode: !!opts.coopMode,
-        isRankedStandard: !(opts.coopMode || opts.presetId || hasMutators),
+        isRankedStandard: !(opts.coopMode || opts.presetId || hasMutators || opts.extendedKits || opts.infiniteNades || isV9Mode),
+        infiniteNades: !!opts.infiniteNades,
+        maxActiveNades: opts.infiniteNades ? Math.min(12, Number(opts.maxActiveNades) || 12) : undefined,
         zombie: zb,
         knifeArena: ka,
+        modeV9,
         mutators: {
           nadefest: !!mut.nadefest,
           vampire: !!mut.vampire,

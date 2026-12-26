@@ -1,0 +1,176 @@
+{
+  "startedAt": "2026-12-24T05:51:05.002Z",
+  "finishedAt": "2026-12-24T05:51:49.534Z",
+  "displayMode": "2560x1440@165Hz (Primary) & 2560x1600@165Hz (Built-in)",
+  "viewport": "1920x1080",
+  "headedSamples": [
+    {
+      "mapId": "dust",
+      "vendor": "Google Inc. (NVIDIA)",
+      "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "glError": 0,
+      "skyVisible": true,
+      "timerStart": "9:59",
+      "timerEnd": "9:55",
+      "timerChanged": true,
+      "meanLuma": 155.29,
+      "nonZeroPixels": 2304,
+      "viewport": {
+        "width": 1920,
+        "height": 1080,
+        "dpr": 1
+      },
+      "stats": {
+        "frames": 656,
+        "rafHz": 164,
+        "meanMs": 6.098,
+        "p50Ms": 6.1,
+        "p95Ms": 6.2,
+        "p99Ms": 6.3,
+        "minMs": 5.6,
+        "maxMs": 12.2,
+        "jitterStdMs": 0.479,
+        "histogram": {
+          "lt_5ms": 0,
+          "5.0_6.5ms": 651,
+          "6.5_8.0ms": 1,
+          "8.0_12.0ms": 0,
+          "12.0_16.7ms": 4,
+          "gte_16_7ms": 0
+        }
+      },
+      "screenshot": "e05-165hz-dust.webp",
+      "screenshotBytes": 244360,
+      "consoleErrors": []
+    },
+    {
+      "mapId": "foundry_factory",
+      "vendor": "Google Inc. (NVIDIA)",
+      "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "glError": 0,
+      "skyVisible": true,
+      "timerStart": "9:58",
+      "timerEnd": "9:54",
+      "timerChanged": true,
+      "meanLuma": 140.89,
+      "nonZeroPixels": 2304,
+      "viewport": {
+        "width": 1920,
+        "height": 1080,
+        "dpr": 1
+      },
+      "stats": {
+        "frames": 658,
+        "rafHz": 164.5,
+        "meanMs": 6.079,
+        "p50Ms": 6.1,
+        "p95Ms": 6.2,
+        "p99Ms": 6.3,
+        "minMs": 5.6,
+        "maxMs": 12.1,
+        "jitterStdMs": 0.34,
+        "histogram": {
+          "lt_5ms": 0,
+          "5.0_6.5ms": 654,
+          "6.5_8.0ms": 2,
+          "8.0_12.0ms": 1,
+          "12.0_16.7ms": 1,
+          "gte_16_7ms": 0
+        }
+      },
+      "screenshot": "e05-165hz-foundry.webp",
+      "screenshotBytes": 177728,
+      "consoleErrors": []
+    },
+    {
+      "mapId": "lost_station",
+      "vendor": "Google Inc. (NVIDIA)",
+      "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "glError": 0,
+      "skyVisible": false,
+      "timerStart": "9:58",
+      "timerEnd": "9:54",
+      "timerChanged": true,
+      "meanLuma": 44.23,
+      "nonZeroPixels": 2304,
+      "viewport": {
+        "width": 1920,
+        "height": 1080,
+        "dpr": 1
+      },
+      "stats": {
+        "frames": 660,
+        "rafHz": 164.99,
+        "meanMs": 6.061,
+        "p50Ms": 6.1,
+        "p95Ms": 6.2,
+        "p99Ms": 6.2,
+        "minMs": 5.9,
+        "maxMs": 6.2,
+        "jitterStdMs": 0.072,
+        "histogram": {
+          "lt_5ms": 0,
+          "5.0_6.5ms": 660,
+          "6.5_8.0ms": 0,
+          "8.0_12.0ms": 0,
+          "12.0_16.7ms": 0,
+          "gte_16_7ms": 0
+        }
+      },
+      "screenshot": "e05-165hz-lost-station.webp",
+      "screenshotBytes": 235768,
+      "consoleErrors": []
+    }
+  ],
+  "headlessComparison": {
+    "mapId": "dust",
+    "vendor": "Google Inc. (NVIDIA)",
+    "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    "glError": 0,
+    "skyVisible": true,
+    "timerStart": "10:00",
+    "timerEnd": "9:58",
+    "timerChanged": true,
+    "meanLuma": 156.93,
+    "nonZeroPixels": 2304,
+    "viewport": {
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1
+    },
+    "stats": {
+      "frames": 330,
+      "rafHz": 165,
+      "meanMs": 6.061,
+      "p50Ms": 6.1,
+      "p95Ms": 6.2,
+      "p99Ms": 6.2,
+      "minMs": 5.8,
+      "maxMs": 6.3,
+      "jitterStdMs": 0.069,
+      "histogram": {
+        "lt_5ms": 0,
+        "5.0_6.5ms": 330,
+        "6.5_8.0ms": 0,
+        "8.0_12.0ms": 0,
+        "12.0_16.7ms": 0,
+        "gte_16_7ms": 0
+      }
+    },
+    "screenshot": null,
+    "screenshotBytes": null,
+    "consoleErrors": []
+  },
+  "verifiedSubItems": [
+    "Windows DWM 165Hz headed browser requestAnimationFrame cadence across dust, foundry_factory, lost_station",
+    "WebGL2 GL_NO_ERROR (glError === 0) and zero console/page errors across all 3 maps",
+    "Non-black finite WebGL frame rendering (meanLuma > 0) and deep-space sky hidden on lost_station",
+    "HUD match timer live updates under 165Hz cadence and captured WebP frames"
+  ],
+  "unverifiedSubItems": [
+    "Human eye live visual flicker/bloom inspection on physical monitor",
+    "External high-speed camera recording",
+    "Physical speaker/headphone audio listening & mix verification",
+    "Physical mobile landscape touchscreen & dual-machine cross-network (E03) testing"
+  ]
+}

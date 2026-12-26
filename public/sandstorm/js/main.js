@@ -232,8 +232,9 @@ const BIND_GROUPS = [
 const Engine = {
   game: null, paused: false, forceRun: false, menuT: 0,
   _mapReqId: 0, _startToken: 0, _resizeTimer: null, _matchOverUnlocked: false,
-  _chatUnlockT: 0, _voicePttHeld: false,
+  _chatUnlockT: 0, _feedbackUnlockT: 0, _voicePttHeld: false, _onPostRenderCapture: null,
   _lastScale: null, _lastDpr: null, _lastQuality: null,
+  _lastAdaptiveScale: 1, _lastAdaptiveTier: 0, _lastCatchupSteps: 0, _baseShadowsEnabled: true,
   _rebinding: null,
   _testFireReturn: null,
   opts: {
@@ -242,8 +243,14 @@ const Engine = {
     diff: Settings.data.lastDiff || 'normal',
     size: Settings.data.lastSize || 5,
     map: Settings.data.map || 'dust',
+    weatherPreset: Settings.data.weatherPreset || 'default',
     lowGrav: !!Settings.data.lowGrav,
     mutators: Array.isArray(Settings.data.mutators) ? Settings.data.mutators.slice() : [],
+    sameLoadout: !!Settings.data.sameLoadout,
+    extendedKits: false,
+    infiniteNades: false,
+    maxActiveNades: 12,
+    sniperDuel: { teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' },
     parkourTrack: 'hardcore',
     ff: false,
   },
@@ -253,7 +260,11 @@ const Engine = {
 
   async boot() {
     const bootStartedAt = performance.now();
+    this.initV8Settings();
     const S = Settings.data;
+    if (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.syncFromSettings === 'function') {
+      AdaptiveGfx.syncFromSettings(S);
+    }
     this.forceRun = /[?&]test=1/.test(location.search);
     await this.step(0.02, '初始化渲染器');
     const canvas = $('game');
@@ -266,6 +277,9 @@ const Engine = {
         this._contextLost = true;
         if (typeof SandstormLog !== 'undefined') {
           SandstormLog.error('sandstorm', 'webglcontextlost', { immediate: true, meta: { inGame: !!this.game, map: this.map && this.map.id, gpu: this.gpu } });
+        }
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordError === 'function') {
+          FeedbackReporter.recordError('webgl', 'webglcontextlost', { inGame: !!this.game, map: this.map && this.map.id });
         }
         this.showClickToPlayPill('GPU 上下文中断，正在等待自动恢复渲染…');
         if (this._contextLostTimer) clearTimeout(this._contextLostTimer);
@@ -289,6 +303,13 @@ const Engine = {
         }
         if (typeof SandstormLog !== 'undefined') {
           SandstormLog.log(rebuildErr ? 'error' : 'info', 'sandstorm', 'webglcontextrestored', { meta: { inGame: !!this.game, rebuildErr: rebuildErr || undefined } });
+        }
+        if (typeof FeedbackReporter !== 'undefined') {
+          if (rebuildErr && typeof FeedbackReporter.recordError === 'function') {
+            FeedbackReporter.recordError('webgl', 'webglcontextrestored rebuild failed', { err: rebuildErr });
+          } else if (typeof FeedbackReporter.recordEvent === 'function') {
+            FeedbackReporter.recordEvent('webglcontextrestored', { inGame: !!this.game });
+          }
         }
         this.showClickToPlayPill(rebuildErr ? '渲染恢复异常 · 建议刷新页面' : '渲染已恢复 · 点击画面继续对局');
       }, false);
@@ -441,6 +462,9 @@ const Engine = {
     if (this.vm && this.vm.refreshArms) this.vm.refreshArms();
     Lobby.init();
     if (typeof LobbyUI !== 'undefined' && LobbyUI.init) LobbyUI.init();
+    if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.init === 'function') {
+      FeedbackReporter.init();
+    }
     if (typeof SandstormAccount !== 'undefined') {
       SandstormAccount.onChange(() => {
         const cloudGlb = Settings.data.glbModels !== false;
@@ -540,6 +564,43 @@ const Engine = {
     const S = Settings.data;
     document.documentElement.dataset.cb = S.colorblind || 'default';
     document.documentElement.style.setProperty('--hud-scale', String(S.hudScale || 1));
+    const reduced = !!(S.reducedMotion || S.v8ReducedMotion) || (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    document.body.classList.toggle('low-quality', S.quality === 'low');
+    document.body.classList.toggle('v8-reduced-motion', reduced);
+    document.body.classList.toggle('v8-feel-off', S.v8FeelFx === false);
+  },
+
+  initV8Settings() {
+    const S = Settings.data;
+    const defs = {
+      v8FeelFx: true,
+      v8HeatShimmer: true,
+      v8WallPullback: true,
+      v8Dogtags: true,
+      v8TopbarGear: true,
+      v8Heartbeat: 'normal',
+      v8LowStimAudio: false,
+      v8ReducedMotion: false,
+      pickupEquipMode: 'always_equip',
+      bombRingHud: true,
+      tinnitus: S.tinnitusOff ? false : true,
+      reducedMotion: !!S.v8ReducedMotion,
+    };
+    let dirty = false;
+    for (const k of Object.keys(defs)) {
+      if (S[k] === undefined) { S[k] = defs[k]; dirty = true; }
+    }
+    if (dirty && typeof Settings.save === 'function') {
+      try { Settings.save(); } catch (_) { /* ignore storage errors */ }
+    }
+    if (typeof window !== 'undefined' && window.matchMedia && !this._v8MqBound) {
+      this._v8MqBound = true;
+      try {
+        const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+        if (mq && mq.addEventListener) mq.addEventListener('change', () => this.applyAccessibilityUI());
+      } catch (_) { /* ignore */ }
+    }
+    this.applyAccessibilityUI();
   },
 
   syncSunShadowBias(mapSize) {
@@ -679,8 +740,54 @@ const Engine = {
     this.nav.build(seeds);
     Effects.setWorld(this.world);
     this.applyMapLighting(this.map.lighting, this.map.weather);
+    this.applyWeatherPreset((this.opts && this.opts.weatherPreset) || Settings.data.weatherPreset || 'default', this.opts);
     if (showNotice && reqId === this._mapReqId) $('loading').classList.add('hidden');
     return this.map;
+  },
+
+  applyWeatherPreset(requestedPreset, opts) {
+    if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.apply === 'function') {
+      try {
+        return WeatherPresets.apply(this, requestedPreset || 'default', opts || this.opts || {});
+      } catch (e) {
+        console.warn('[WeatherPresets] apply failed:', e);
+      }
+    }
+    return null;
+  },
+
+  applyAdaptiveState(state) {
+    const st = state || (typeof AdaptiveGfx !== 'undefined' && AdaptiveGfx.getState ? AdaptiveGfx.getState() : null);
+    if (!st) return;
+    const S = Settings.data, Q = QUALITY[S.quality] || QUALITY.high;
+    const baseShadows = !!(Q && Q.shadows !== false && Q.shadow > 0);
+    this._baseShadowsEnabled = baseShadows;
+    const dpr = devicePixelRatio || 1;
+    const userScale = S.renderScale || 1;
+    const prevScale = this._lastAdaptiveScale || 1;
+    this._lastAdaptiveTier = st.tier || 0;
+    this._lastAdaptiveScale = st.worldRenderScale || 1;
+    const wantShadows = !!(baseShadows && st.shadowsEnabled !== false);
+    if (this.renderer && this.renderer.shadowMap) {
+      this.renderer.shadowMap.enabled = wantShadows;
+    }
+    if (this.sun) {
+      this.sun.castShadow = wantShadows;
+    }
+    if (this.renderer && this.composer && Math.abs(this._lastAdaptiveScale - prevScale) > 0.004) {
+      // E04: scale ONLY the 3D WebGL world renderer & composer targets — NEVER touch HTML HUD, #crosshair, #scopeCanvas, or #tags DPR
+      const nw = Math.max(1, innerWidth), nh = Math.max(1, innerHeight);
+      this.renderer.setPixelRatio(Math.min(Q.pr, dpr) * userScale * this._lastAdaptiveScale);
+      this.renderer.setSize(nw, nh);
+      const sz = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+      sz.x = Math.max(1, sz.x); sz.y = Math.max(1, sz.y);
+      this.composer.setSize(sz.x, sz.y);
+      if (this.final && this.final.uniforms && this.final.uniforms.res) this.final.uniforms.res.value.set(sz.x, sz.y);
+      if (this.fxaa && this.fxaa.material && this.fxaa.material.uniforms) {
+        if (this.fxaa.material.uniforms.resolution) this.fxaa.material.uniforms.resolution.value.set(1 / sz.x, 1 / sz.y);
+        if (this.fxaa.material.uniforms.res) this.fxaa.material.uniforms.res.value.set(sz.x, sz.y);
+      }
+    }
   },
 
   // 环境贴图（CS2 Source 2 风格天空 + 地平线过渡 + 太阳高光热点 + 地面反弹）—— 烘焙后立即释放全部临时 GPU 资源
@@ -863,10 +970,15 @@ const Engine = {
     const r = this.renderer, S = Settings.data, Q = QUALITY[S.quality] || QUALITY.high;
     const dpr = devicePixelRatio || 1;
     const scale = S.renderScale || 1;
-    const pr = Math.min(Q.pr, dpr) * scale;
+    const aqScale = (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.getWorldRenderScale === 'function')
+      ? AdaptiveGfx.getWorldRenderScale()
+      : 1;
+    const pr = Math.min(Q.pr, dpr) * scale * aqScale;
     this._lastScale = scale;
+    this._lastAdaptiveScale = aqScale;
     this._lastDpr = dpr;
     this._lastQuality = S.quality;
+    this._baseShadowsEnabled = !!(Q && Q.shadows !== false && Q.shadow > 0);
     r.setPixelRatio(pr);
     r.setSize(innerWidth, innerHeight);
     const size = r.getDrawingBufferSize(new THREE.Vector2());
@@ -1028,7 +1140,11 @@ const Engine = {
         return;
       }
       const nw = Math.max(1, innerWidth), nh = Math.max(1, innerHeight);
-      this.renderer.setPixelRatio(Math.min(Q.pr, dpr) * scale);
+      const aqScale = (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.getWorldRenderScale === 'function')
+        ? AdaptiveGfx.getWorldRenderScale()
+        : 1;
+      this._lastAdaptiveScale = aqScale;
+      this.renderer.setPixelRatio(Math.min(Q.pr, dpr) * scale * aqScale);
       this.renderer.setSize(nw, nh);
       const sz = this.renderer.getDrawingBufferSize(new THREE.Vector2());
       sz.x = Math.max(1, sz.x); sz.y = Math.max(1, sz.y);
@@ -1098,15 +1214,87 @@ const Engine = {
       if ((opts.map === 'orbital' || opts.map === 'iwanna') && !opts.testFire && opts.mode !== 'range') {
         opts.mode = 'parkour';
       }
-      await this.ensureMap(opts.map || 'dust', true);
+      // C08: 显示富媒体对局加载页（零人为延迟，ensureMap 完成即刻同步隐藏）
+      if (typeof HUD !== 'undefined' && typeof HUD.showMatchLoading === 'function') {
+        const viewerTeam = opts.team === 'T' ? 'T' : 'CT';
+        const myName = opts.name || (typeof Lobby !== 'undefined' && Lobby.myName ? Lobby.myName() : '特勤干员');
+        const ctRoster = [];
+        const tRoster = [];
+        if (viewerTeam === 'CT') ctRoster.push({ name: myName, isMe: true });
+        else tRoster.push({ name: myName, isMe: true });
+        if (Array.isArray(opts.humans)) {
+          for (const h of opts.humans) {
+            if (!h) continue;
+            const entry = { name: h.name || '队友', isBot: false };
+            if (h.team === 'T') tRoster.push(entry);
+            else ctRoster.push(entry);
+          }
+        }
+        const teamSize = Math.max(1, Math.min(5, Number(opts.size) || 5));
+        for (let bi = ctRoster.length; bi < teamSize; bi++) ctRoster.push({ name: `CT-BOT ${bi + 1}`, isBot: true });
+        for (let bi = tRoster.length; bi < teamSize; bi++) tRoster.push({ name: `T-BOT ${bi + 1}`, isBot: true });
+        const ld = (Settings.data && Settings.data.loadout && Settings.data.loadout[viewerTeam]) || {};
+        const primId = ld.rifle || (viewerTeam === 'T' ? 'ak47' : 'm4a4');
+        const primName = (typeof WEAPONS !== 'undefined' && WEAPONS[primId] && WEAPONS[primId].name) || primId.toUpperCase();
+        const myNameTag = (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.getWeaponNameTag === 'function')
+          ? CosmeticsV9.getWeaponNameTag(primId)
+          : '';
+        const myGlove = (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.getEquippedGlove === 'function')
+          ? CosmeticsV9.getEquippedGlove(viewerTeam, CosmeticsV9.modeToGroup ? CosmeticsV9.modeToGroup(opts.mode) : 'default')
+          : null;
+        const gloveMeta = (myGlove && typeof CosmeticsV9 !== 'undefined' && Array.isArray(CosmeticsV9.GLOVE_CATALOG))
+          ? CosmeticsV9.GLOVE_CATALOG.find((x) => x.id === myGlove.id)
+          : null;
+        const rankProg = (typeof SandstormAccount !== 'undefined' && SandstormAccount.getMyRankProgress)
+          ? SandstormAccount.getMyRankProgress()
+          : null;
+        HUD.showMatchLoading({
+          mapId: opts.map || 'dust',
+          mode: opts.mode || 'comp',
+          modeLabel: (typeof LobbyUI !== 'undefined' && LobbyUI.MODE_BY_ID && LobbyUI.MODE_BY_ID[opts.mode])
+            ? LobbyUI.MODE_BY_ID[opts.mode].name
+            : (opts.mode || '战术对局'),
+          viewerTeam,
+          rosters: { CT: ctRoster, T: tRoster },
+          personal: {
+            name: myName,
+            rankName: (rankProg && rankProg.rank && rankProg.rank.name) || '战术干员',
+            dogtagStyle: (Settings.data && Settings.data.dogtagStyle) || 'tactical_steel',
+            weaponName: primName,
+            nameTag: myNameTag,
+            gloveName: (gloveMeta && gloveMeta.name) || '默认战术手套',
+          },
+        });
+      }
+      await this.ensureMap(opts.map || 'dust', false);
+      // 零人为最小等待：资源就绪后立即隐藏 C08 加载页
+      if (typeof HUD !== 'undefined' && typeof HUD.hideMatchLoading === 'function') HUD.hideMatchLoading();
       // 若加载期间被 hostleft / quitToMenu / 新一轮 startGame 取消，则安全退出，绝不遗留孤立 Game
       if (token !== this._startToken) {
         $('loading').classList.add('hidden');
         return;
       }
       if (Sound.setAmbience) Sound.setAmbience((this.map && this.map.weather) || 'dust');
+      this.applyWeatherPreset(opts.weatherPreset || (this.opts && this.opts.weatherPreset) || Settings.data.weatherPreset || 'default', Object.assign({}, opts, { online: !!net }));
+      this._lastCatchupSteps = 0;
       if (net) { opts.net = net.ctx; $('lobby').classList.add('hidden'); }
       this.game = new Game(this, opts);
+      // C06 (#16): 确保开局后本地玩家完整应用当前阵营与模式装备预设（枪皮/挂件/贴纸/铭牌/手套/军牌/音乐）
+      if (this.game && this.game.player && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.applyLoadoutForMatch === 'function') {
+        const appliedTeam = this.game.player.team || viewerTeam || 'CT';
+        const appliedMode = (this.game.mode && this.game.mode.id) || opts.mode || 'comp';
+        const applied = CosmeticsV9.applyLoadoutForMatch(appliedTeam, appliedMode, {
+          vm: this.vm,
+          actor: this.game.player,
+          game: this.game,
+        });
+        this.game._activeCosmeticLoadout = applied;
+        if (applied && this.vm && this.game.player.weapon && typeof this.vm.setWeapon === 'function') {
+          const curWid = this.game.player.weapon.id;
+          const skinId = (applied.skins && applied.skins[curWid]) || (typeof Skins !== 'undefined' ? Skins.forWeapon(curWid) : 'default');
+          this.vm.setWeapon(curWid, skinId);
+        }
+      }
       // 若处于军械工坊实弹试射且 Game 尚未自带 enterTestFire，则提供轻量靶场回退
       if (opts.testFire && this.game && !this.game._testFireApplied && typeof this.game.enterTestFire !== 'function') {
         const tf = opts.testFire;
@@ -1148,6 +1336,14 @@ const Engine = {
           meta: { mode: opts.mode, map: opts.map, online: !!net, spec: !!opts.spectatorOnly, weekly: !!opts.weeklyMode },
         });
       }
+      if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordEvent === 'function') {
+        FeedbackReporter.recordEvent('match_started', {
+          mode: opts.mode,
+          map: opts.map,
+          online: !!net,
+          spec: !!opts.spectatorOnly,
+        });
+      }
       if (!opts.testFire && Settings.data.autoOpenBuy !== false && (this.game.mode.id === 'comp' || this.game.mode.id === 'wingman') && !this.game.spectatorOnly) {
         HUD.openBuy(this.game);
       }
@@ -1160,6 +1356,7 @@ const Engine = {
       this.vm.setFov(Settings.data.vmFov, innerWidth / innerHeight);
       this.last = performance.now();
       this.acc = 0;
+      if (typeof Input.resetState === 'function') Input.resetState();
       Input.softActive = this.forceRun;
       Input.focusCanvas();
       // 地图加载耗时可能消耗掉初始过渡护盾，进入战局前续期护盾避免 Edge 全屏动画末尾假掉锁
@@ -1170,6 +1367,7 @@ const Engine = {
         Input.lock({ skipFullscreen: true });
       }
     } finally {
+      if (typeof HUD !== 'undefined' && typeof HUD.hideMatchLoading === 'function') HUD.hideMatchLoading();
       if (token === this._startToken) this._starting = false;
     }
   },
@@ -1192,6 +1390,7 @@ const Engine = {
       delete this.opts.weeklyEvent;
     }
     $('loading').classList.add('hidden');
+    if (typeof HUD !== 'undefined' && typeof HUD.hideMatchLoading === 'function') HUD.hideMatchLoading();
     const wasNet = !!(this.game && this.game.net);
     const prevMode = this.game && this.game.mode ? this.game.mode.id : '';
     if (this.game) { const g = this.game; this.game = null; g.dispose(); }
@@ -1205,6 +1404,15 @@ const Engine = {
     HUD.scoreboard(false); HUD.closeBuy();
     if (HUD.closeRadio) HUD.closeRadio(false);
     if (HUD.closeChat) HUD.closeChat(false);
+    if (HUD.closeReplayTimeline) HUD.closeReplayTimeline();
+    if (typeof this.closeRetakeEditor === 'function') this.closeRetakeEditor();
+    if (typeof RetakeEditor !== 'undefined' && typeof RetakeEditor.setActive === 'function' && RetakeEditor.isActive && RetakeEditor.isActive()) {
+      RetakeEditor.setActive(false);
+    }
+    if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.clearActiveLoadout === 'function') {
+      CosmeticsV9.clearActiveLoadout();
+    }
+    if (typeof NadeTrainer !== 'undefined' && typeof NadeTrainer.clearSession === 'function') NadeTrainer.clearSession();
     if (this._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
       this._voicePttHeld = false;
       VoiceChat.setPttActive(false);
@@ -1213,6 +1421,9 @@ const Engine = {
     if (HUD.syncTouchHud) HUD.syncTouchHud();
     if (prevMode && typeof SandstormLog !== 'undefined') {
       SandstormLog.info('sandstorm', 'match ended', { meta: { mode: prevMode, online: wasNet, silent: !!silent } });
+    }
+    if (prevMode && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordEvent === 'function') {
+      FeedbackReporter.recordEvent('match_ended', { mode: prevMode, online: wasNet, silent: !!silent });
     }
     document.body.classList.remove('match-over');
     $('menu').classList.remove('hidden');
@@ -1223,6 +1434,9 @@ const Engine = {
     this.camera.layers.set(0);
     this.camera.fov = 73.74; this.camera.updateProjectionMatrix();
     Sound.stopAll();
+    if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.stopAudio === 'function') {
+      try { WeatherPresets.stopAudio(); } catch (_) { /* ignore */ }
+    }
     if (wasNet && !silent) Lobby.gameEnded();
   },
   navigateToArcade() {
@@ -1256,6 +1470,7 @@ const Engine = {
     }
     this.paused = true;
     Input.softActive = false;
+    if (Input.locked) Input.unlock();
     if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') TouchHud.setVisible(false);
     if (typeof HUD !== 'undefined' && HUD.syncTouchHud) HUD.syncTouchHud();
     $('clickToPlay').classList.add('hidden');
@@ -1274,6 +1489,9 @@ const Engine = {
     $('pause').classList.remove('under-modal');
     this.closeSettings(true);
     this.closeHelp(true);
+    if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) {
+      FeedbackReporter.close({ skipRelockHint: true, skipFocusReturn: true });
+    }
     Sound.resume();
     this.paused = false;
     if (typeof HUD !== 'undefined' && HUD.syncTouchHud) HUD.syncTouchHud();
@@ -1310,11 +1528,18 @@ const Engine = {
     if (document.hidden) return; // 后台联机由 Worker 独占推进，单机暂停
     const now = performance.now();
     const elapsed = this.sampleFrame(now);
+    const frameMs = elapsed * 1000;
+    if (elapsed > 0 && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordFrame === 'function') {
+      FeedbackReporter.recordFrame(frameMs);
+    }
     const dt = Math.min(elapsed, 0.05);
     if (this._contextLost) return;
     if (typeof MapGen !== 'undefined' && typeof MapGen.updateWater === 'function') MapGen.updateWater(dt);
     const nowSec = now / 1000;
     if (typeof Skins !== 'undefined' && typeof Skins.update === 'function') Skins.update(dt, nowSec);
+    if (this.world && typeof EnvInteract !== 'undefined' && typeof EnvInteract.updateVisuals === 'function') {
+      try { EnvInteract.updateVisuals(dt, this.world, this.game ? this.game.actors : null); } catch (_) { /* ignore */ }
+    }
 
     const g = this.game;
     const S = Settings.data;
@@ -1360,18 +1585,58 @@ const Engine = {
         const simDt = this.advance(elapsed, live);
         g.fps = this.fps;
         g.render(dt, this.acc / TICK, live ? mx : 0, live ? my : 0, simDt);
-        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over;
+        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over ||
+          (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen());
         if (!live && !this.paused && !this.forceRun && !modalUi) this.showClickToPlayPill();
         else if (modalUi) $('clickToPlay').classList.add('hidden');
       } else {
         Input.takeMouse();
         g.render(0.0001, 1, 0, 0);
-        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over;
+        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over ||
+          (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen());
         if (!this.paused && !this.forceRun && !modalUi) this.showClickToPlayPill();
         else if (modalUi) $('clickToPlay').classList.add('hidden');
       }
       const P = g.player;
       const pov = g.firstPersonActor;
+      // G05 近墙枪械距离探测（优先读取 Astra A05 wallDistanceM，否则本地 3 射线平稳探测）
+      if (this.vm && typeof this.vm.setWallDistance === 'function') {
+        let wd = null;
+        if (pov && Number.isFinite(pov.wallDistanceM)) wd = pov.wallDistanceM;
+        else if (Number.isFinite(g.wallDistanceM)) wd = g.wallDistanceM;
+        else if (pov && pov.alive && g.world && g.world.raycast && this.camera && !pov.scoped && (pov.zoom || 0) === 0) {
+          const camP = this.camera.position;
+          const q = this.camera.quaternion;
+          if (!this._v8Fwd) {
+            this._v8Fwd = new THREE.Vector3();
+            this._v8Right = new THREE.Vector3();
+            this._v8Hit = {};
+          }
+          this._v8Fwd.set(0, 0, -1).applyQuaternion(q);
+          this._v8Right.set(1, 0, 0).applyQuaternion(q);
+          let best = 1.25;
+          for (const lat of [0, -0.07, 0.07]) {
+            const ox = camP.x + this._v8Right.x * lat;
+            const oy = camP.y + this._v8Right.y * lat;
+            const oz = camP.z + this._v8Right.z * lat;
+            const h = g.world.raycast(ox, oy, oz, this._v8Fwd.x, this._v8Fwd.y, this._v8Fwd.z, 1.15, this._v8Hit, true);
+            if (h && h.t < best) best = h.t;
+          }
+          wd = best < 1.15 ? best : null;
+        }
+        this.vm.setWallDistance(wd);
+      }
+      // G06 同步战斗音频生命周期上下文（死亡/拆弹/暂停/回放/结束时即时衰减或停止心跳）
+      if (typeof Sound !== 'undefined' && Sound.setCombatContext) {
+        const killcamOn = !!(typeof KillcamMVP !== 'undefined' && KillcamMVP.isPlaying && KillcamMVP.isPlaying());
+        Sound.setCombatContext({
+          alive: !!(P && P.alive),
+          defusing: !!(P && P.defusing),
+          killcam: killcamOn,
+          matchEnded: !!g.over,
+          paused: !!this.paused,
+        });
+      }
       const curDef = pov?.weapon?.def;
       const optSway = (this.vm && typeof this.vm.getOpticSway === 'function')
         ? this.vm.getOpticSway()
@@ -1395,9 +1660,35 @@ const Engine = {
       const optVig = (curDef && typeof Optics !== 'undefined' && typeof Optics.getVignetteParams === 'function')
         ? Optics.getVignetteParams(curDef.id, adsAmt, moveFrac)
         : null;
+      // F01 枪型独立屏幕冲击（尊重 reducedMotion，且开镜狙击下保持镜心完全稳定）
+      const reducedMot = !!(S.reducedMotion || S.v8ReducedMotion) || document.body.classList.contains('v8-reduced-motion');
+      const spRaw = (this.vm && typeof this.vm.getLastScreenPunch === 'function')
+        ? this.vm.getLastScreenPunch()
+        : (typeof ViewModel !== 'undefined' && typeof ViewModel.getLastScreenPunch === 'function' ? ViewModel.getLastScreenPunch() : null);
+      let spFov = 0, spPitch = 0, spRoll = 0;
+      if (spRaw && !reducedMot && S.fxShake !== false && S.v8FeelFx !== false && pov && pov.alive) {
+        const isScoped = !!(pov.scoped || (adsAmt > 0.85));
+        const atten = isScoped ? 0 : 1.0;
+        spFov = clamp(Number(spRaw.fov) || 0, -2.5, 2.5) * atten;
+        spPitch = clamp(Number(spRaw.pitch) || 0, -0.025, 0.025) * atten;
+        spRoll = clamp(Number(spRaw.roll) || 0, -0.02, 0.02) * atten;
+      }
+      if (this.camera && (Math.abs(spPitch) > 1e-5 || Math.abs(spRoll) > 1e-5)) {
+        this.camera.rotation.x += spPitch;
+        this.camera.rotation.z += spRoll;
+      }
+      if (this.camera && Math.abs(spFov) > 1e-4 && !(pov && pov.scoped)) {
+        const nextFov = clamp((this.camera.fov || (S.fov || 92)) + spFov, 45, 118);
+        if (Math.abs(nextFov - this.camera.fov) > 0.01) {
+          this.camera.fov = nextFov;
+          this.camera.updateProjectionMatrix();
+        }
+      }
       fu.flash.value = g.flashAmt;
       fu.damage.value = g.dmgFlash;
-      fu.lowhp.value = P.alive && P.hp <= 25 ? 0.6 + 0.4 * Math.sin(now / 300) : 0;
+      fu.lowhp.value = (P.alive && P.hp <= 25 && !(typeof KillcamMVP !== 'undefined' && KillcamMVP.isPlaying && KillcamMVP.isPlaying()) && !document.body.classList.contains('v8-reduced-motion'))
+        ? (0.52 + 0.28 * Math.sin(now / 360))
+        : (P.alive && P.hp <= 25 ? 0.35 : 0);
       const isSniperScoped = !!(pov?.scoped && curDef && (curDef.opticType === 'sniper' || (curDef.scope && curDef.scopeOverlay !== 'dot')));
       const sniperBlur = isSniperScoped ? clamp((pov.inaccuracy() - (curDef.inaccScoped || 0)) / 60, 0, 1) * 0.35 : 0;
       fu.blur.value = Math.max(sniperBlur, optVig ? (optVig.blur || 0) : 0);
@@ -1459,9 +1750,72 @@ const Engine = {
     }
 
     if (this._contextLost) return;
+    if (elapsed > 0 && typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.tick === 'function') {
+      const catchup = this._lastCatchupSteps || 0;
+      this._lastCatchupSteps = 0;
+      const tickHz = (typeof TICK === 'number' && TICK > 0) ? Math.round(1 / TICK) : 128;
+      const aqState = AdaptiveGfx.tick(frameMs, catchup, { dtSec: dt, tickHz });
+      if (aqState && (aqState.changed || aqState.tier !== this._lastAdaptiveTier || Math.abs((aqState.worldRenderScale || 1) - (this._lastAdaptiveScale || 1)) > 0.004)) {
+        this.applyAdaptiveState(aqState);
+      }
+    }
     this.composer.readBuffer = this.composer.renderTarget1;
     this.composer.writeBuffer = this.composer.renderTarget2;
     this.composer.render(dt);
+    // T05 投掷跟随小窗 PiP 二次渲染通道（严格仅在练习/靶场允许时执行，绝不在正式比赛获取额外视野）
+    this.renderNadeFollowPip();
+    if (typeof this._onPostRenderCapture === 'function') {
+      const cb = this._onPostRenderCapture;
+      this._onPostRenderCapture = null;
+      try { cb(this.renderer && this.renderer.domElement); } catch (_) { /* ignore */ }
+    }
+  },
+
+  renderNadeFollowPip() {
+    const g = this.game;
+    if (!g || g.over || !this.renderer || !this.scene) return;
+    if (typeof NadeTrainer === 'undefined' || typeof NadeTrainer.isPracticeAllowed !== 'function' || !NadeTrainer.isPracticeAllowed(g)) {
+      return;
+    }
+    const st = typeof NadeTrainer.getFollowCamState === 'function' ? NadeTrainer.getFollowCamState() : null;
+    if (!st || !st.active || !st.allowed || !st.camPos || !st.lookAt) return;
+    const vpEl = $('nadePipViewport');
+    if (!vpEl || vpEl.classList.contains('hidden')) return;
+    const r = vpEl.getBoundingClientRect();
+    if (r.width < 16 || r.height < 16) return;
+    if (!this._nadePipCam) {
+      this._nadePipCam = new THREE.PerspectiveCamera(58, r.width / r.height, 0.08, 420);
+    }
+    const pipCam = this._nadePipCam;
+    const aspect = r.width / r.height;
+    if (Math.abs(pipCam.aspect - aspect) > 0.01) {
+      pipCam.aspect = aspect;
+      pipCam.updateProjectionMatrix();
+    }
+    pipCam.position.set(st.camPos.x, st.camPos.y, st.camPos.z);
+    pipCam.lookAt(st.lookAt.x, st.lookAt.y, st.lookAt.z);
+
+    const renderer = this.renderer;
+    const fullW = Math.max(1, innerWidth);
+    const fullH = Math.max(1, innerHeight);
+    const x = Math.max(0, Math.round(r.left));
+    const y = Math.max(0, Math.round(fullH - r.bottom));
+    const w = Math.max(1, Math.round(r.width));
+    const h = Math.max(1, Math.round(r.height));
+
+    const prevAutoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    renderer.setRenderTarget(null);
+    renderer.setScissorTest(true);
+    renderer.setScissor(x, y, w, h);
+    renderer.setViewport(x, y, w, h);
+    renderer.clearDepth();
+    try {
+      renderer.render(this.scene, pipCam);
+    } catch (_) { /* ignore */ }
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, fullW, fullH);
+    renderer.autoClear = prevAutoClear;
   },
 
   // ---------------- 实时 3D 终端大厅干员展台 ----------------
@@ -1562,8 +1916,238 @@ const Engine = {
       px: 0, py: 0, tx: 0, ty: 0,
       dragging: false, lx: 0,
       visible: true,
+      backdropMapId: '',
+      backdropReqId: 0,
+      backdropTimer: null,
+      staticFallback: false,
+      squadMembers: [],
+      squadSlots: [],
+      stats: {
+        backdropSwitches: 0,
+        disposedSquadMeshes: 0,
+      },
+      inspectT: 0,
+      inspectIdx: 0,
     };
     if (this.armoryEnvRT) scene.environment = this.armoryEnvRT.texture;
+  },
+
+  // C07: 查询大厅 3D 舞台当前活跃网格/材质/队员槽位计数（供低配快速切图与组队进退零泄漏验证）
+  getLobbyStageStats() {
+    const L = this.lobbyStage;
+    if (!L) {
+      return {
+        initialized: false,
+        backdropMapId: '',
+        staticFallback: false,
+        backdropSwitches: 0,
+        squadMemberCount: 0,
+        activeSquadSlots: 0,
+        disposedSquadMeshes: 0,
+        activeMeshes: 0,
+        activeMaterials: 0,
+        activeGeometries: 0,
+      };
+    }
+    let meshes = 0;
+    const mats = new Set();
+    const geos = new Set();
+    if (L.pivot && typeof L.pivot.traverse === 'function') {
+      L.pivot.traverse((o) => {
+        if (!o || !o.isMesh) return;
+        meshes++;
+        if (o.geometry) geos.add(o.geometry);
+        if (Array.isArray(o.material)) o.material.forEach((m) => { if (m) mats.add(m); });
+        else if (o.material) mats.add(o.material);
+      });
+    }
+    return {
+      initialized: true,
+      backdropMapId: L.backdropMapId || '',
+      staticFallback: !!L.staticFallback,
+      backdropSwitches: (L.stats && L.stats.backdropSwitches) || 0,
+      squadMemberCount: Array.isArray(L.squadMembers) ? L.squadMembers.length : 0,
+      activeSquadSlots: Array.isArray(L.squadSlots) ? L.squadSlots.length : 0,
+      disposedSquadMeshes: (L.stats && L.stats.disposedSquadMeshes) || 0,
+      activeMeshes: meshes,
+      activeMaterials: mats.size,
+      activeGeometries: geos.size,
+    };
+  },
+
+  // C07: 按所选地图实时切换 3D 大厅背景光影（含快速切图防抖 + 低配静态 CSS 渐变回退，零几何/材质泄漏）
+  setLobbyMapBackdrop(mapId, opts) {
+    const L = this.lobbyStage;
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const targetId = (typeof MapsV9 !== 'undefined' && typeof MapsV9.normalizeMapId === 'function')
+      ? MapsV9.normalizeMapId(mapId, 'dust')
+      : (mapId || 'dust');
+    const isLowSpec = !!(o.forceStatic || (typeof Settings !== 'undefined' && Settings.data && Settings.data.quality === 'low') || this._contextLost);
+    const bd = (typeof MapsV9 !== 'undefined' && typeof MapsV9.getLobbyBackdrop === 'function')
+      ? MapsV9.getLobbyBackdrop(targetId)
+      : {
+        id: targetId,
+        skyTop: 0x1a2639,
+        skyBottom: 0x0b1120,
+        fogColor: [0.08, 0.11, 0.16],
+        fogDensity: 0.012,
+        sunColor: 0xfff0d8,
+        sunIntensity: 2.2,
+        hemiSky: 0xdce8ff,
+        hemiGround: 0x2a241e,
+        accentColor: 0x3fa9ff,
+        cssGradient: 'radial-gradient(ellipse at 72% 35%, rgba(56,189,248,0.20), rgba(11,15,25,0.96) 70%)',
+        isSpace: targetId === 'orbital' || targetId === 'iwanna' || targetId === 'lost_station',
+      };
+
+    const staticEl = $('lobbyStaticBackdrop');
+    if (staticEl) {
+      staticEl.style.background = bd.cssGradient || 'radial-gradient(ellipse at 72% 35%, rgba(56,189,248,0.20), rgba(11,15,25,0.96) 70%)';
+      staticEl.dataset.mapId = targetId;
+      staticEl.classList.toggle('hidden', !isLowSpec || !!this.game);
+    }
+    if (!L) return { mapId: targetId, staticFallback: isLowSpec, backdrop: bd };
+
+    const prevStatic = !!L.staticFallback;
+    L.staticFallback = isLowSpec;
+    L.backdropMapId = targetId;
+    if (!L.stats) L.stats = { backdropSwitches: 0, disposedSquadMeshes: 0 };
+    L.stats.backdropSwitches++;
+    // 切换至低配静态回退时立即释放额外 3D 队员模型，确保零 GPU 网格残留
+    if (isLowSpec && Array.isArray(L.squadSlots) && L.squadSlots.length > 0) {
+      for (const sl of L.squadSlots) {
+        if (sl && sl.op && sl.op.root) {
+          if (typeof sl.op.root.traverse === 'function') {
+            sl.op.root.traverse((obj) => { if (obj && obj.isMesh) L.stats.disposedSquadMeshes++; });
+          }
+          if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(sl.op.root);
+          if (L.pivot && typeof L.pivot.remove === 'function') L.pivot.remove(sl.op.root);
+        }
+      }
+      L.squadSlots = [];
+    } else if (!isLowSpec && prevStatic && Array.isArray(L.squadMembers) && L.squadMembers.length > 1) {
+      this.updateLobbySquad(L.squadMembers);
+    }
+    const setColorSafe = (target, val) => {
+      if (!target || val == null) return;
+      if (typeof val === 'number' && typeof target.setHex === 'function') target.setHex(val);
+      else if (typeof target.set === 'function') target.set(val);
+    };
+    const reqId = ++L.backdropReqId;
+    const applyStageLights = () => {
+      if (!this.lobbyStage || reqId !== this.lobbyStage.backdropReqId) return;
+      if (L.hemi && L.hemi.color && L.hemi.groundColor) {
+        setColorSafe(L.hemi.color, bd.hemiSky);
+        setColorSafe(L.hemi.groundColor, bd.hemiGround);
+      }
+      if (L.key && L.key.color) {
+        setColorSafe(L.key.color, bd.sunColor);
+        if (Number.isFinite(bd.sunIntensity)) L.key.intensity = clamp(bd.sunIntensity, 0.8, 3.2);
+      }
+      if (L.rim && L.rim.color) {
+        setColorSafe(L.rim.color, bd.accentColor);
+      }
+      if (L.ringMat) {
+        setColorSafe(L.ringMat.color, bd.accentColor);
+        setColorSafe(L.ringMat.emissive, bd.accentColor);
+      }
+    };
+
+    if (L.backdropTimer) {
+      clearTimeout(L.backdropTimer);
+      L.backdropTimer = null;
+    }
+    if (o.immediate) {
+      applyStageLights();
+    } else {
+      L.backdropTimer = setTimeout(() => {
+        L.backdropTimer = null;
+        applyStageLights();
+      }, 65);
+    }
+    return { mapId: targetId, staticFallback: isLowSpec, backdrop: bd };
+  },
+
+  // C07: 组队成员同台展示（最多 5 人站位、加入/离队清理、待机与检视姿态）
+  updateLobbySquad(members) {
+    const L = this.lobbyStage;
+    if (!L) return [];
+    const list = Array.isArray(members)
+      ? members.filter((m) => m && typeof m === 'object').slice(0, 5)
+      : [];
+    L.squadMembers = list.map((m, idx) => ({
+      id: String(m.id || m.pid || idx),
+      name: String(m.name || `队员 ${idx + 1}`).slice(0, 18),
+      team: m.team === 'T' ? 'T' : 'CT',
+      wid: (m.wid && typeof WEAPONS !== 'undefined' && WEAPONS[m.wid]) ? m.wid : (m.team === 'T' ? 'ak47' : 'm4a4'),
+      skinId: m.skinId || 'default',
+      ready: !!m.ready,
+      isMe: !!m.isMe || idx === 0,
+    }));
+
+    // 清理旧的额外队员模型，彻底杜绝离队/切队几何材质泄漏
+    if (!L.stats) L.stats = { backdropSwitches: 0, disposedSquadMeshes: 0 };
+    if (Array.isArray(L.squadSlots)) {
+      for (const sl of L.squadSlots) {
+        if (sl && sl.op) {
+          if (sl.op.root && typeof sl.op.root.traverse === 'function') {
+            sl.op.root.traverse((obj) => { if (obj && obj.isMesh) L.stats.disposedSquadMeshes++; });
+          }
+          if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(sl.op.root);
+          L.pivot.remove(sl.op.root);
+        }
+      }
+    }
+    L.squadSlots = [];
+
+    const offsets = [
+      [-1.02, 0, -0.52, 0.22],
+      [1.02, 0, -0.52, -0.22],
+      [-1.88, 0, -1.08, 0.36],
+      [1.88, 0, -1.08, -0.36],
+    ];
+    const extraMembers = L.squadMembers.slice(1, 5);
+    if (typeof Models !== 'undefined' && Models.Humanoid && !L.staticFallback) {
+      extraMembers.forEach((m, i) => {
+        const off = offsets[i] || [0, 0, -1, 0];
+        const op = new Models.Humanoid(m.team);
+        op.root.position.set(off[0], off[1], off[2]);
+        op.root.rotation.y = Math.PI + off[3];
+        if (Models.weapon) {
+          const wModel = Models.weapon(m.wid, m.skinId, { wear: 0.1, charm: 'none', kills: 0 });
+          wModel.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.frustumCulled = false; } });
+          op.gunMount.add(wModel.group);
+          op.weapon = wModel;
+          op.gunMount.position.set(0.12, 0.38, -0.08);
+        }
+        op.update(0.016, { speed: 0, crouch: 0, pitch: -0.02, reloading: false });
+        L.pivot.add(op.root);
+        L.squadSlots.push({ member: m, op, baseYaw: Math.PI + off[3] });
+      });
+    }
+
+    const strip = $('showcaseSquadStrip');
+    if (strip) {
+      if (L.squadMembers.length <= 1) {
+        strip.classList.add('hidden');
+        strip.innerHTML = '';
+      } else {
+        strip.classList.remove('hidden');
+        strip.innerHTML = L.squadMembers.map((m, idx) =>
+          `<button type="button" class="sq-chip ${m.team === 'T' ? 't' : 'ct'}${idx === L.inspectIdx ? ' on' : ''}" data-sq-idx="${idx}">${escHtml(m.name)} · ${m.team}${m.ready ? ' ✓' : ''}</button>`,
+        ).join('');
+      }
+    }
+    return L.squadMembers;
+  },
+
+  inspectLobbyShowcase(idx) {
+    const L = this.lobbyStage;
+    if (!L) return;
+    if (idx != null && Number.isFinite(Number(idx))) L.inspectIdx = Math.max(0, Math.trunc(Number(idx)));
+    L.inspectT = 1.85;
+    L.spinT = Math.max(L.spinT || 0, Math.PI * 0.35);
+    if (typeof Sound !== 'undefined' && Sound.play) Sound.play('deploy', { vol: 0.4 });
   },
 
   _showcaseWeaponPool(team) {
@@ -1682,7 +2266,18 @@ const Engine = {
     L.lastYaw = L.yaw;
     L.pivot.rotation.y = L.yaw;
 
-    L.operator.update(dt, { speed: 0, crouch: 0, pitch: -0.03 + L.py * 0.08, reloading: false });
+    if (L.inspectT > 0) L.inspectT = Math.max(0, L.inspectT - dt);
+    const inspectPitch = L.inspectT > 0 ? Math.sin(L.inspectT * 3.2) * 0.14 : 0;
+    L.operator.update(dt, { speed: 0, crouch: 0, pitch: -0.03 + L.py * 0.08 + inspectPitch, reloading: false });
+    if (Array.isArray(L.squadSlots) && L.squadSlots.length) {
+      for (let i = 0; i < L.squadSlots.length; i++) {
+        const sl = L.squadSlots[i];
+        if (sl && sl.op && sl.op.update) {
+          const isInsp = L.inspectT > 0 && L.inspectIdx === i + 1;
+          sl.op.update(dt, { speed: 0, crouch: 0, pitch: -0.02 + (isInsp ? inspectPitch : Math.sin(this.menuT * 1.1 + i) * 0.02), reloading: false });
+        }
+      }
+    }
     if (L.charmPivot && typeof Gunsmith !== 'undefined' && typeof Gunsmith.updateCharmPhysics === 'function') {
       Gunsmith.updateCharmPhysics(L.charmPivot, dt, 0, 0, 0, yawVel * 0.9, L.py * 0.35);
     }
@@ -1730,6 +2325,12 @@ const Engine = {
       scene, cam, pivot, studioDome, model: null, charmPivot: null,
       wid: 'ak47', skinId: Skins.forWeapon('ak47'), wear: Skins.wearForWeapon('ak47'), charmId: Skins.charmForWeapon('ak47'),
       cat: 'all',
+      subTab: 'skins',
+      stickerSlot: 0,
+      gloveTeam: 'CT',
+      reactiveStage: 0,
+      loadoutTeam: 'CT',
+      loadoutMode: 'default',
       yaw: 0.65, pitch: 0.14, lastYaw: 0.65, lastPitch: 0.14,
       zoom: 1.0, spinT: 0, dragging: false, lx: 0, ly: 0,
       _vpKey: '', _stageScale: 1,
@@ -1806,6 +2407,9 @@ const Engine = {
     A.dockedInLobby = false;
     A.cam.clearViewOffset();
     A.cam.updateProjectionMatrix();
+    if (!this.game && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.clearActiveLoadout === 'function') {
+      CosmeticsV9.clearActiveLoadout();
+    }
     const armEl = $('armory');
     if (armEl) {
       armEl.classList.add('hidden');
@@ -1981,8 +2585,38 @@ const Engine = {
       A.charmPivot = null;
     }
     const kills = (typeof StatTrak !== 'undefined' && StatTrak.get) ? StatTrak.get(A.wid) : 0;
-    const m = Models.weapon(A.wid, A.skinId, { wear: A.wear, charm: A.charmId, kills });
-    this._decorateWeaponModel(m, A.wid, A.skinId, A.wear, A.charmId);
+    if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') {
+      Skins.setReactiveStage(A.subTab === 'reactive' ? (A.reactiveStage || 0) : 0);
+    }
+    let m = null;
+    if (A.subTab === 'gloves' && typeof Gunsmith !== 'undefined' && typeof Gunsmith.previewGloves === 'function') {
+      const gTeam = A.gloveTeam === 'T' ? 'T' : 'CT';
+      const eqG = (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.getEquippedGlove === 'function')
+        ? CosmeticsV9.getEquippedGlove(gTeam, 'default')
+        : { id: 'tactical_black', wear: 0.12 };
+      const gGroup = Gunsmith.previewGloves(eqG.id, eqG.wear, gTeam);
+      m = { group: gGroup, charmPivot: null };
+    } else {
+      m = Models.weapon(A.wid, A.skinId, { wear: A.wear, charm: A.charmId, kills });
+      this._decorateWeaponModel(m, A.wid, A.skinId, A.wear, A.charmId);
+      // C01 贴纸实时预览层
+      if (typeof CosmeticsV9 !== 'undefined' && typeof Gunsmith !== 'undefined' && typeof Gunsmith.buildStickerLayer === 'function') {
+        const stickers = (CosmeticsV9.hasStickerDraft && CosmeticsV9.hasStickerDraft(A.wid))
+          ? CosmeticsV9.getStickerDraft(A.wid)
+          : (CosmeticsV9.getStickers ? CosmeticsV9.getStickers(A.wid) : []);
+        if (Array.isArray(stickers) && stickers.length) {
+          Gunsmith.buildStickerLayer(m.group, A.wid, stickers);
+        }
+      }
+      // C02 武器铭牌 3D 预览牌
+      if (typeof CosmeticsV9 !== 'undefined' && typeof Gunsmith !== 'undefined' && typeof Gunsmith.buildNamePlaque === 'function') {
+        const tag = CosmeticsV9.getWeaponNameTag ? CosmeticsV9.getWeaponNameTag(A.wid) : '';
+        if (tag) {
+          const plaque = Gunsmith.buildNamePlaque(tag);
+          if (plaque) m.group.add(plaque);
+        }
+      }
+    }
     m.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.frustumCulled = false; } });
     // 真实包围盒自适应缩放：确保巴雷特/AWP/M4A4/唐刀等超长武器 360° 旋转均完整居中，绝不裁切边缘
     const box = new THREE.Box3().setFromObject(m.group);
@@ -2154,8 +2788,9 @@ const Engine = {
     const CARVED_IDS = new Set(['case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic']);
     const AI_PBR_IDS = new Set(['mars_forge', 'nebula_carbon', 'orbital_white']);
     const sEl = $('armSkins');
+    const fullSkinsList = (typeof Skins !== 'undefined' && Array.isArray(Skins.ALL_LIST)) ? Skins.ALL_LIST : Skins.LIST;
     if (sEl) {
-      sEl.innerHTML = Skins.LIST.map((s) => {
+      sEl.innerHTML = fullSkinsList.map((s) => {
         const isPrev = s.id === A.skinId;
         const isEq = s.id === equippedId;
         const unlocked = (typeof Account === 'undefined' || !Account.isItemUnlocked) ? true : Account.isItemUnlocked('skin', s.id);
@@ -2179,6 +2814,148 @@ const Engine = {
         return `<button type="button" class="arm-charm${isPrev ? ' on' : ''}${isEq ? ' equipped' : ''}${unlocked ? '' : ' locked'}" data-acharm="${escHtml(c.id)}" title="${escHtml(c.unlockDesc || c.name)}" aria-pressed="${isPrev ? 'true' : 'false'}"><i class="ch-dot" style="background:${escHtml(c.color)}"></i><span>${escHtml(c.name)}</span>${unlocked ? (isEq ? '<b>✓</b>' : '') : '<b>🔒</b>'}</button>`;
       }).join('');
     }
+    this.renderArmoryV9Panels();
+  },
+
+  setArmorySubTab(tab) {
+    const A = this.armory;
+    if (!A) return;
+    const valid = ['skins', 'stickers', 'nametag', 'gloves', 'reactive', 'loadouts'];
+    const next = valid.includes(tab) ? tab : 'skins';
+    A.subTab = next;
+    if (next === 'stickers' && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.beginStickerDraft === 'function') {
+      if (!CosmeticsV9.hasStickerDraft || !CosmeticsV9.hasStickerDraft(A.wid)) {
+        CosmeticsV9.beginStickerDraft(A.wid);
+      }
+    }
+    this.renderArmoryV9Panels();
+    this.rebuildArmoryModel();
+  },
+
+  renderArmoryV9Panels() {
+    const A = this.armory;
+    if (!A) return;
+    const sub = A.subTab || 'skins';
+    const tabsEl = $('armSubTabs');
+    if (tabsEl) {
+      tabsEl.querySelectorAll('[data-asub]').forEach((b) => {
+        const on = b.dataset.asub === sub;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    }
+    const panelMap = {
+      skins: 'armPanelSkins',
+      stickers: 'armPanelStickers',
+      nametag: 'armPanelNameTag',
+      gloves: 'armPanelGloves',
+      reactive: 'armPanelReactive',
+      loadouts: 'armPanelLoadouts',
+    };
+    for (const k of Object.keys(panelMap)) {
+      const el = $(panelMap[k]);
+      if (el) el.classList.toggle('hidden', k !== sub);
+    }
+
+    // C01 贴纸编辑器
+    if (sub === 'stickers' && typeof CosmeticsV9 !== 'undefined') {
+      const draft = (CosmeticsV9.hasStickerDraft && CosmeticsV9.hasStickerDraft(A.wid))
+        ? CosmeticsV9.getStickerDraft(A.wid)
+        : (CosmeticsV9.getStickers ? CosmeticsV9.getStickers(A.wid) : []);
+      const slotIdx = clamp(Number(A.stickerSlot) || 0, 0, 3);
+      const slotsEl = $('armStickerSlots');
+      if (slotsEl) {
+        slotsEl.innerHTML = [0, 1, 2, 3].map((i) => {
+          const entry = Array.isArray(draft) ? draft[i] : null;
+          const lbl = entry && entry.stickerId ? `槽 ${i + 1} ✓` : `槽 ${i + 1}`;
+          return `<button type="button" class="mini${i === slotIdx ? ' on primary' : ''}" data-st-slot="${i}">${lbl}</button>`;
+        }).join('');
+      }
+      const cur = (Array.isArray(draft) && draft[slotIdx]) || null;
+      const catEl = $('armStickerCatalog');
+      const catalog = Array.isArray(CosmeticsV9.STICKER_CATALOG) ? CosmeticsV9.STICKER_CATALOG : [];
+      if (catEl) {
+        catEl.innerHTML = catalog.map((st) => {
+          const on = !!(cur && cur.stickerId === st.id);
+          return `<button type="button" class="arm-v9-pill${on ? ' on' : ''}" data-st-id="${escHtml(st.id)}">${escHtml(st.name || st.id)}</button>`;
+        }).join('');
+      }
+      if ($('armStickerX')) $('armStickerX').value = cur ? Number(cur.x || 0).toFixed(2) : '0';
+      if ($('armStickerY')) $('armStickerY').value = cur ? Number(cur.y || 0).toFixed(2) : '0';
+      if ($('armStickerScale')) $('armStickerScale').value = cur ? Number(cur.scale || 1).toFixed(2) : '1';
+      if ($('armStickerRot')) $('armStickerRot').value = cur ? String(Math.round(Number(cur.rotation || 0))) : '0';
+      if ($('armStickerScrape')) $('armStickerScrape').value = cur ? String(Math.round(Number(cur.scrape || 0))) : '0';
+      const flagEl = $('armStickerOpticFlag');
+      if (flagEl) {
+        const clamped = !!(cur && cur._opticClamped);
+        flagEl.textContent = clamped ? '镜心保护已介入：贴纸已自动避让瞄具中心' : '镜心安全区：正常（未遮挡瞄具中心）';
+        flagEl.className = 'arm-optic-flag ' + (clamped ? 'clamped' : 'safe');
+      }
+    }
+
+    // C02 武器铭牌（严格纯文本 textContent）
+    if (sub === 'nametag') {
+      const saved = (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.getWeaponNameTag)
+        ? CosmeticsV9.getWeaponNameTag(A.wid)
+        : '';
+      const inp = $('armNameTagInput');
+      if (inp && document.activeElement !== inp) inp.value = saved || '';
+      const pv = $('armNameTagPreview');
+      if (pv) pv.textContent = (inp && inp.value.trim()) || saved || '未设置铭牌';
+    }
+
+    // C03 独立手套
+    if (sub === 'gloves' && typeof CosmeticsV9 !== 'undefined') {
+      const gTeam = A.gloveTeam === 'T' ? 'T' : 'CT';
+      const eq = CosmeticsV9.getEquippedGlove ? CosmeticsV9.getEquippedGlove(gTeam, 'default') : { id: 'tactical_black', wear: 0.12 };
+      const teamEl = $('armGloveTeam');
+      if (teamEl) teamEl.querySelectorAll('[data-gteam]').forEach((b) => b.classList.toggle('on', b.dataset.gteam === gTeam));
+      if ($('armGloveWear')) $('armGloveWear').value = Number(eq.wear || 0.12).toFixed(2);
+      if ($('armGloveWearVal')) $('armGloveWearVal').textContent = `${Number(eq.wear || 0.12).toFixed(2)} · ${Skins.wearLabel(eq.wear || 0.12)}`;
+      const listEl = $('armGloveList');
+      const catalog = Array.isArray(CosmeticsV9.GLOVE_CATALOG) ? CosmeticsV9.GLOVE_CATALOG : [];
+      if (listEl) {
+        listEl.innerHTML = catalog.map((g) =>
+          `<button type="button" class="arm-v9-pill${g.id === eq.id ? ' on' : ''}" data-glove-id="${escHtml(g.id)}">${escHtml(g.name || g.id)}</button>`,
+        ).join('');
+      }
+    }
+
+    // C05 动态涂装与挂件惯性
+    if (sub === 'reactive') {
+      const rList = (typeof Skins !== 'undefined' && Array.isArray(Skins.REACTIVE_LIST)) ? Skins.REACTIVE_LIST : [];
+      const rEl = $('armReactiveSkins');
+      if (rEl) {
+        rEl.innerHTML = rList.map((s) =>
+          `<button type="button" class="arm-v9-pill${A.skinId === s.id ? ' on' : ''}" data-reactive-skin="${escHtml(s.id)}">${escHtml(s.name)} ★动态反应</button>`,
+        ).join('');
+      }
+      const stEl = $('armReactiveStages');
+      if (stEl) {
+        stEl.querySelectorAll('[data-rstage]').forEach((b) => b.classList.toggle('on', Number(b.dataset.rstage) === (A.reactiveStage || 0)));
+      }
+    }
+
+    // C06 个人装备预设（按 CT/T 与模式）
+    if (sub === 'loadouts' && typeof CosmeticsV9 !== 'undefined') {
+      const lt = A.loadoutTeam === 'T' ? 'T' : 'CT';
+      const lm = A.loadoutMode || 'default';
+      if ($('armLoadoutTeam')) $('armLoadoutTeam').querySelectorAll('[data-lteam]').forEach((b) => b.classList.toggle('on', b.dataset.lteam === lt));
+      if ($('armLoadoutMode')) $('armLoadoutMode').querySelectorAll('[data-lmode]').forEach((b) => b.classList.toggle('on', b.dataset.lmode === lm));
+      const sumEl = $('armLoadoutSummary');
+      if (sumEl && typeof CosmeticsV9.resolveLoadout === 'function') {
+        const res = CosmeticsV9.resolveLoadout(lt, lm);
+        const gloveObj = res && (res.gloves || res.glove) ? (res.gloves || res.glove) : { id: 'tactical_black', wear: 0.12 };
+        const skinCount = res && res.skins ? Object.keys(res.skins).length : 0;
+        const charmCount = res && res.charms ? Object.keys(res.charms).length : 0;
+        sumEl.innerHTML =
+          `<span>阵营：<b>${lt}</b></span>` +
+          `<span>模式组：<b>${escHtml(lm)}</b></span>` +
+          `<span>手套：<b>${escHtml(gloveObj.id)}</b> (${Number(gloveObj.wear || 0).toFixed(2)})</span>` +
+          `<span>已配置枪械涂装：<b>${skinCount}</b> · 挂件：<b>${charmCount}</b></span>` +
+          `<span>军牌：<b>${escHtml((res && res.dogtagStyle) || 'tactical_steel')}</b></span>`;
+      }
+    }
   },
 
   // 前后台共用 250ms 追帧预算。保留不足一帧的余数，避免插值外推。
@@ -2187,6 +2964,7 @@ const Engine = {
     const dt = Math.min(elapsed, 0.25);
     this.acc += dt;
     const steps = Math.floor((this.acc + 1e-10) / TICK);
+    this._lastCatchupSteps = steps;
     this.acc = Math.max(0, this.acc - steps * TICK);
     for (let i = 0; i < steps; i++) {
       if (live) g.buildPlayerCmd(); else g.idleCmd();
@@ -2727,6 +3505,241 @@ const Engine = {
     if ($('btnArmInspect')) {
       $('btnArmInspect').addEventListener('click', () => { self.armory.spinT = Math.PI * 2; Sound.play('deploy', { vol: 0.45 }); });
     }
+    // C01–C06 军械工坊子页签与控件事件绑定
+    if ($('armSubTabs')) {
+      $('armSubTabs').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-asub]');
+        if (!b) return;
+        self.setArmorySubTab(b.dataset.asub);
+        Sound.play('ui_click');
+      });
+    }
+    if ($('armStickerSlots')) {
+      $('armStickerSlots').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-st-slot]');
+        if (!b) return;
+        self.armory.stickerSlot = clamp(Number(b.dataset.stSlot) || 0, 0, 3);
+        self.renderArmoryV9Panels();
+        Sound.play('ui_click');
+      });
+    }
+    if ($('armStickerCatalog')) {
+      $('armStickerCatalog').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-st-id]');
+        if (!b || typeof CosmeticsV9 === 'undefined') return;
+        if (CosmeticsV9.beginStickerDraft && (!CosmeticsV9.hasStickerDraft || !CosmeticsV9.hasStickerDraft(self.armory.wid))) {
+          CosmeticsV9.beginStickerDraft(self.armory.wid);
+        }
+        CosmeticsV9.updateStickerDraft(self.armory.wid, self.armory.stickerSlot || 0, { stickerId: b.dataset.stId });
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+        Sound.play('ui_click');
+      });
+    }
+    const bindStickerSlider = (elId, key, parseFn) => {
+      const el = $(elId);
+      if (!el) return;
+      el.addEventListener('input', () => {
+        if (typeof CosmeticsV9 === 'undefined' || !CosmeticsV9.updateStickerDraft) return;
+        if (CosmeticsV9.beginStickerDraft && (!CosmeticsV9.hasStickerDraft || !CosmeticsV9.hasStickerDraft(self.armory.wid))) {
+          CosmeticsV9.beginStickerDraft(self.armory.wid);
+        }
+        CosmeticsV9.updateStickerDraft(self.armory.wid, self.armory.stickerSlot || 0, { [key]: parseFn(el.value) });
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+      });
+    };
+    bindStickerSlider('armStickerX', 'x', (v) => parseFloat(v) || 0);
+    bindStickerSlider('armStickerY', 'y', (v) => parseFloat(v) || 0);
+    bindStickerSlider('armStickerScale', 'scale', (v) => parseFloat(v) || 1);
+    bindStickerSlider('armStickerRot', 'rotation', (v) => parseFloat(v) || 0);
+    bindStickerSlider('armStickerScrape', 'scrape', (v) => Math.round(parseFloat(v) || 0));
+    if ($('btnArmStickerRemove')) {
+      $('btnArmStickerRemove').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.removeStickerDraft) {
+          CosmeticsV9.removeStickerDraft(self.armory.wid, self.armory.stickerSlot || 0);
+          self.renderArmoryV9Panels();
+          self.rebuildArmoryModel();
+        }
+      });
+    }
+    if ($('btnArmStickerCancel')) {
+      $('btnArmStickerCancel').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.cancelStickerDraft) {
+          CosmeticsV9.cancelStickerDraft(self.armory.wid);
+          self.renderArmoryV9Panels();
+          self.rebuildArmoryModel();
+          if ($('armStatus')) $('armStatus').textContent = '已取消贴纸草稿更改';
+        }
+      });
+    }
+    if ($('btnArmStickerSave')) {
+      $('btnArmStickerSave').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.commitStickerDraft) {
+          CosmeticsV9.commitStickerDraft(self.armory.wid);
+          self.renderArmoryV9Panels();
+          self.rebuildArmoryModel();
+          if ($('armStatus')) $('armStatus').textContent = '已保存当前武器贴纸配置';
+          Sound.play('ui_buy', { vol: 0.45 });
+        }
+      });
+    }
+    if ($('armNameTagInput')) {
+      $('armNameTagInput').addEventListener('input', (e) => {
+        const val = String(e.target.value || '');
+        const pv = $('armNameTagPreview');
+        if (pv) pv.textContent = val.trim() || '未设置铭牌';
+      });
+    }
+    if ($('btnArmNameTagSave')) {
+      $('btnArmNameTagSave').addEventListener('click', () => {
+        const inp = $('armNameTagInput');
+        const msg = $('armNameTagMsg');
+        const raw = inp ? inp.value : '';
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.setWeaponNameTag) {
+          const res = CosmeticsV9.setWeaponNameTag(self.armory.wid, raw);
+          if (res && res.ok) {
+            if (msg) msg.textContent = '已保存铭牌（纯文本安全显示）';
+            self.rebuildArmoryModel();
+            Sound.play('ui_buy', { vol: 0.45 });
+          } else if (msg) {
+            msg.textContent = (res && res.error) || '铭牌格式无效（1–20 字符）';
+          }
+        }
+      });
+    }
+    if ($('btnArmNameTagClear')) {
+      $('btnArmNameTagClear').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.setWeaponNameTag) {
+          CosmeticsV9.setWeaponNameTag(self.armory.wid, '');
+          if ($('armNameTagInput')) $('armNameTagInput').value = '';
+          if ($('armNameTagPreview')) $('armNameTagPreview').textContent = '未设置铭牌';
+          if ($('armNameTagMsg')) $('armNameTagMsg').textContent = '已清除武器铭牌';
+          self.rebuildArmoryModel();
+        }
+      });
+    }
+    if ($('armGloveTeam')) {
+      $('armGloveTeam').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-gteam]');
+        if (!b) return;
+        self.armory.gloveTeam = b.dataset.gteam === 'T' ? 'T' : 'CT';
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+      });
+    }
+    if ($('armGloveList')) {
+      $('armGloveList').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-glove-id]');
+        if (!b || typeof CosmeticsV9 === 'undefined' || !CosmeticsV9.setEquippedGlove) return;
+        const gTeam = self.armory.gloveTeam === 'T' ? 'T' : 'CT';
+        const wear = $('armGloveWear') ? parseFloat($('armGloveWear').value) || 0.12 : 0.12;
+        CosmeticsV9.setEquippedGlove(gTeam, b.dataset.gloveId, wear, 'default');
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+        Sound.play('ui_buy', { vol: 0.4 });
+      });
+    }
+    if ($('armGloveWear')) {
+      $('armGloveWear').addEventListener('input', (e) => {
+        if (typeof CosmeticsV9 === 'undefined' || !CosmeticsV9.setEquippedGlove) return;
+        const gTeam = self.armory.gloveTeam === 'T' ? 'T' : 'CT';
+        const eq = CosmeticsV9.getEquippedGlove ? CosmeticsV9.getEquippedGlove(gTeam, 'default') : { id: 'tactical_black' };
+        const wear = clamp(parseFloat(e.target.value) || 0.12, 0, 0.75);
+        CosmeticsV9.setEquippedGlove(gTeam, eq.id, wear, 'default');
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+      });
+    }
+    if ($('armReactiveSkins')) {
+      $('armReactiveSkins').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-reactive-skin]');
+        if (!b) return;
+        self.armory.skinId = b.dataset.reactiveSkin;
+        self.renderArmoryUI();
+        self.rebuildArmoryModel();
+        Sound.play('ui_click');
+      });
+    }
+    if ($('armReactiveStages')) {
+      $('armReactiveStages').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-rstage]');
+        if (!b) return;
+        self.armory.reactiveStage = clamp(Number(b.dataset.rstage) || 0, 0, 3);
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.setPreviewReactiveStage) {
+          CosmeticsV9.setPreviewReactiveStage(self.armory.reactiveStage);
+        }
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+        Sound.play('ui_click');
+      });
+    }
+    if ($('btnArmCharmInertia')) {
+      $('btnArmCharmInertia').addEventListener('click', () => {
+        if (self.armory && self.armory.charmPivot && typeof Gunsmith !== 'undefined' && typeof Gunsmith.applyCharmReloadImpulse === 'function') {
+          Gunsmith.applyCharmReloadImpulse(self.armory.charmPivot, 'mag_in', 1.15);
+        }
+        if ($('armStatus')) $('armStatus').textContent = '已触发 3D 挂件换弹惯性摆动预览';
+        Sound.play('magin', { vol: 0.4 });
+      });
+    }
+    if ($('armLoadoutTeam')) {
+      $('armLoadoutTeam').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-lteam]');
+        if (!b) return;
+        self.armory.loadoutTeam = b.dataset.lteam === 'T' ? 'T' : 'CT';
+        self.renderArmoryV9Panels();
+      });
+    }
+    if ($('armLoadoutMode')) {
+      $('armLoadoutMode').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-lmode]');
+        if (!b) return;
+        self.armory.loadoutMode = b.dataset.lmode || 'default';
+        self.renderArmoryV9Panels();
+      });
+    }
+    if ($('btnArmLoadoutSave')) {
+      $('btnArmLoadoutSave').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.saveLoadoutPreset) {
+          const lt = self.armory.loadoutTeam === 'T' ? 'T' : 'CT';
+          const lm = self.armory.loadoutMode || 'default';
+          const eqGlove = typeof CosmeticsV9.getEquippedGlove === 'function' ? CosmeticsV9.getEquippedGlove(lt, lm) : undefined;
+          const syncSnap = typeof CosmeticsV9.exportSyncState === 'function' ? CosmeticsV9.exportSyncState() : null;
+          CosmeticsV9.saveLoadoutPreset(lt, lm, {
+            skins: Object.assign({}, Settings.data.skins || {}),
+            charms: Object.assign({}, Settings.data.weaponCharms || {}),
+            stickers: syncSnap && syncSnap.stickers ? Object.assign({}, syncSnap.stickers) : undefined,
+            nameTags: syncSnap && syncSnap.nameTags ? Object.assign({}, syncSnap.nameTags) : undefined,
+            gloves: eqGlove ? { id: eqGlove.id, wear: eqGlove.wear } : undefined,
+            dogtagStyle: Settings.data.dogtagStyle || 'tactical_steel',
+            mvpMusicKit: Settings.data.mvpMusicKit || 'default_sandstorm',
+          });
+          self.renderArmoryV9Panels();
+          if ($('armStatus')) $('armStatus').textContent = `已保存个人装备预设：${lt} · ${lm}`;
+          Sound.play('ui_buy', { vol: 0.45 });
+        }
+      });
+    }
+    if ($('btnArmLoadoutApply')) {
+      $('btnArmLoadoutApply').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.applyLoadoutForMatch) {
+          const lt = self.armory.loadoutTeam === 'T' ? 'T' : 'CT';
+          const lm = self.armory.loadoutMode || 'default';
+          // C06 (#16): 非破坏性应用分队/模式装备预设（通过 CosmeticsV9 + Skins override 生效，不覆盖全局配置）
+          const resolved = CosmeticsV9.applyLoadoutForMatch(lt, lm, { vm: self.vm });
+          self.armory.gloveTeam = lt;
+          self.armory.skinId = Skins.forWeapon(self.armory.wid) || (resolved && resolved.skins && resolved.skins[self.armory.wid]) || 'default';
+          self.armory.charmId = Skins.charmForWeapon(self.armory.wid) || (resolved && resolved.charms && resolved.charms[self.armory.wid]) || 'none';
+          self.renderArmoryUI();
+          self.renderArmoryV9Panels();
+          self.rebuildArmoryModel();
+          self.rebuildLobbyShowcase();
+          if ($('armStatus')) $('armStatus').textContent = `已载入个人装备预设：${lt} · ${lm}`;
+          Sound.play('ui_click');
+        }
+      });
+    }
     if ($('btnArmToggleGLB')) {
       $('btnArmToggleGLB').addEventListener('click', () => {
         if (typeof GLTFWeapons === 'undefined') return;
@@ -2779,6 +3792,13 @@ const Engine = {
     $('btnSettings').addEventListener('click', () => self.openSettings());
     $('btnHelp').addEventListener('click', () => self.openHelp());
     $('btnHelpClose').addEventListener('click', () => self.closeHelp());
+    if ($('btnFeedback')) {
+      $('btnFeedback').addEventListener('click', () => {
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.open === 'function') {
+          FeedbackReporter.open();
+        }
+      });
+    }
     $('btnReturnArcade').addEventListener('click', () => self.navigateToArcade());
     if ($('btnTouchArcade')) $('btnTouchArcade').addEventListener('click', () => self.navigateToArcade());
     if ($('btnTouchDismiss')) $('btnTouchDismiss').addEventListener('click', () => $('touchNotice').classList.add('hidden'));
@@ -2791,6 +3811,13 @@ const Engine = {
     $('btnResume').addEventListener('click', () => self.resume());
     $('btnPauseSettings').addEventListener('click', () => self.openSettings());
     $('btnPauseHelp').addEventListener('click', () => self.openHelp());
+    if ($('btnPauseFeedback')) {
+      $('btnPauseFeedback').addEventListener('click', () => {
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.open === 'function') {
+          FeedbackReporter.open();
+        }
+      });
+    }
     $('btnQuit').addEventListener('click', () => self.quitToMenu());
     $('btnPauseReturnArcade').addEventListener('click', () => self.navigateToArcade());
     $('btnSetClose').addEventListener('click', () => self.closeSettings());
@@ -2817,6 +3844,7 @@ const Engine = {
         if (e.button !== 0) return;
         if (!self.game || self.paused || self.game.over || Input.locked || self.forceRun) return;
         if (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen)) return;
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) return;
         if (self.armory && self.armory.open) return;
         quickRelock();
       });
@@ -2827,12 +3855,17 @@ const Engine = {
       if (!self.game || self.game.over || self.paused) return;
       Input.softActive = false;
       if (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen)) return;
+      if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) return;
       self.showClickToPlayPill('点击画面即刻回战');
     };
 
     Input.onUnlock = (info) => {
       if (!self.game || self.game.over) return;
       if ((typeof HUD !== 'undefined' && HUD.isChatOpen) || (self._chatUnlockT && performance.now() - self._chatUnlockT < 450)) {
+        return;
+      }
+      if ((typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) ||
+        (self._feedbackUnlockT && performance.now() - self._feedbackUnlockT < 450)) {
         return;
       }
       if (typeof HUD !== 'undefined' && HUD.radioOpen) HUD.closeRadio(false);
@@ -2974,6 +4007,14 @@ const Engine = {
         return false;
       }
       if (!down) return false;
+      if (e.code === 'F8' && !e.repeat && !Input.isTyping() && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.toggle === 'function') {
+        FeedbackReporter.toggle();
+        return true;
+      }
+      if (e.code === 'Escape' && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) {
+        if (!e.repeat) FeedbackReporter.close();
+        return true;
+      }
       const rd = $('armResetDialog');
       if (e.code === 'Escape' && rd && rd.open) return false; // 交由原生 <dialog> 处理 Esc
       if (typeof HUD !== 'undefined' && HUD.isChatOpen) {
@@ -2993,6 +4034,14 @@ const Engine = {
       }
       if (e.code === 'Escape' && !$('settings').classList.contains('hidden')) { if (!e.repeat) self.closeSettings(); return true; }
       if (e.code === 'Escape' && !$('help').classList.contains('hidden')) { if (!e.repeat) self.closeHelp(); return true; }
+      if (e.code === 'Escape' && $('retakeEditorModal') && !$('retakeEditorModal').classList.contains('hidden')) {
+        if (!e.repeat) self.closeRetakeEditor();
+        return true;
+      }
+      if (e.code === 'Escape' && typeof HUD !== 'undefined' && HUD.isReplayTimelineOpen) {
+        if (!e.repeat) HUD.closeReplayTimeline();
+        return true;
+      }
       if (typeof HUD !== 'undefined' && HUD.radioOpen) {
         if (e.code === 'Escape') {
           if (!e.repeat) HUD.closeRadio(false);
@@ -3001,7 +4050,15 @@ const Engine = {
       }
       if (typeof HUD !== 'undefined' && HUD.buyOpen) {
         if (e.code === 'Escape') {
-          if (!e.repeat) { Input.lastBuyEscT = performance.now(); HUD.closeBuy(); Sound.play('ui_click', { vol: 0.35 }); }
+          if (!e.repeat) {
+            Input.lastBuyEscT = performance.now();
+            HUD.closeBuy();
+            Sound.play('ui_click', { vol: 0.35 });
+            if (!Input.locked && !Input.softActive && !self.paused && !self.forceRun && self.game && !self.game.over) {
+              Input.focusCanvas();
+              Input.lock({ skipFullscreen: true });
+            }
+          }
           return true;
         }
         const buyCode = Input.codeFor('buy') || 'KeyB';
@@ -3020,7 +4077,9 @@ const Engine = {
       const noModal = !(self.armory && self.armory.open) &&
         $('settings').classList.contains('hidden') &&
         $('help').classList.contains('hidden') &&
-        !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen));
+        !($('retakeEditorModal') && !$('retakeEditorModal').classList.contains('hidden')) &&
+        !(typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) &&
+        !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || HUD.isReplayTimelineOpen));
       // 局内聊天：Enter / KeyY（全员）与 KeyU（队内），释放指针锁但不弹暂停菜单
       if (self.game && !self.game.over && self.game.net && !self.paused && noModal && !Input.isTyping() &&
         typeof HUD !== 'undefined' && typeof HUD.openChat === 'function') {
@@ -3043,6 +4102,60 @@ const Engine = {
           }
           return true;
         }
+      }
+      // 靶场 T02 急停十枪训练快捷键（KeyU：开始/停止；Shift+U：重置；单机靶场不与联机队内聊天冲突）
+      if (self.game && !self.game.over && !self.game.net && self.game.mode && self.game.mode.id === 'range' &&
+        !self.paused && noModal && !Input.isTyping() && typeof CounterStrafeDrill !== 'undefined') {
+        if (e.code === 'KeyU' && !e.repeat) {
+          if (e.shiftKey) {
+            if (typeof CounterStrafeDrill.reset === 'function') CounterStrafeDrill.reset();
+            if (typeof HUD !== 'undefined' && typeof HUD.center === 'function') HUD.center('急停十枪训练已重置', '', 1.2);
+          } else if (typeof CounterStrafeDrill.isActive === 'function' && CounterStrafeDrill.isActive()) {
+            if (typeof CounterStrafeDrill.stop === 'function') CounterStrafeDrill.stop();
+            if (typeof HUD !== 'undefined' && typeof HUD.center === 'function') HUD.center('急停训练已暂停', '', 1.2);
+          } else if (typeof CounterStrafeDrill.start === 'function') {
+            CounterStrafeDrill.start({
+              modeId: 'range',
+              weapon: self.game.player && self.game.player.weapon && self.game.player.weapon.def,
+              nowMs: performance.now(),
+            });
+            if (typeof HUD !== 'undefined' && typeof HUD.center === 'function') HUD.center('急停十枪训练开始', '', 1.4, '急停松键/反向后首发 · 10 枪采样');
+          }
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          return true;
+        }
+      }
+      // Batch 5 M05 捉迷藏快捷键（L 锁定/解锁朝向，1-6 切换伪装道具）与 W07 信号枪模式切换（KeyV）
+      if (self.game && !self.game.over && !self.paused && noModal && !Input.isTyping() && self.game.player && self.game.player.alive) {
+        if (self.game.mode && self.game.mode.id === 'prophunt') {
+          if (e.code === 'KeyL' && !e.repeat && typeof self.game.prophuntToggleLock === 'function') {
+            self.game.prophuntToggleLock(self.game.player);
+            return true;
+          }
+          if (/^Digit[1-6]$/.test(e.code) && !e.repeat && typeof ModesV9 !== 'undefined' && ModesV9.PROP_CATALOG) {
+            const idx = Number(e.code.slice(5)) - 1;
+            const propList = Array.isArray(ModesV9.PROP_CATALOG)
+              ? ModesV9.PROP_CATALOG
+              : (Array.isArray(ModesV9.PROP_IDS) ? ModesV9.PROP_IDS.map((id) => ModesV9.PROP_CATALOG[id]) : Object.values(ModesV9.PROP_CATALOG));
+            const pr = propList[idx];
+            if (pr && typeof self.game.prophuntDisguise === 'function') {
+              self.game.prophuntDisguise(self.game.player, pr.id);
+              return true;
+            }
+          }
+        }
+        if (e.code === 'KeyV' && !e.repeat && self.game.player.weapon && self.game.player.weapon.def && self.game.player.weapon.def.type === 'flare') {
+          if (self.game.client && self.game.net) self.game.net.send({ t: 'w_act', act: 'flare_mode' });
+          else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares && typeof WeaponsV9.flares.toggleFlareMode === 'function') {
+            WeaponsV9.flares.toggleFlareMode(self.game.player.weapon);
+          }
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          return true;
+        }
+      }
+      if (e.code === 'Escape' && typeof HUD !== 'undefined' && HUD.isW01CompareOpen) {
+        if (!e.repeat && typeof HUD.closeW01CompareModal === 'function') HUD.closeW01CompareModal();
+        return true;
       }
       // 观战快捷键：KeyX 切换 2D 透视，KeyF 切换自由漫游视角
       if (self.game && !self.game.over && !self.paused && noModal && !Input.isTyping() && (self.game.spectating || self.game.spectatorOnly)) {
@@ -3071,6 +4184,117 @@ const Engine = {
       return false;
     };
     this.setTab = 'mouse';
+    this.initRetakeEditorUI();
+  },
+
+  initRetakeEditorUI() {
+    const modal = $('retakeEditorModal');
+    if (!modal || this._retakeEdWired) return;
+    this._retakeEdWired = true;
+    const syncUi = () => {
+      const cfg = (typeof RetakeEditor !== 'undefined' && RetakeEditor.getConfig) ? RetakeEditor.getConfig() : {};
+      const syncSeg = (id, val) => {
+        const el = $(id);
+        if (!el) return;
+        el.querySelectorAll('[data-v]').forEach((b) => b.classList.toggle('on', b.dataset.v === String(val)));
+      };
+      syncSeg('rteSite', cfg.site || 'A');
+      syncSeg('rteSide', cfg.playerSide || 'CT');
+      syncSeg('rteScenario', cfg.scenario || '1v2');
+      if ($('rteTimeLeft')) $('rteTimeLeft').value = String(cfg.timeLeftSec || 28);
+      if ($('rteTimeVal')) $('rteTimeVal').textContent = `${cfg.timeLeftSec || 28}s`;
+      if ($('rteDefuseKit')) $('rteDefuseKit').checked = cfg.hasDefuseKit !== false;
+      if ($('rteLoadout')) $('rteLoadout').value = cfg.loadout || 'rifle';
+      if ($('rteSpawnPreset')) $('rteSpawnPreset').value = cfg.spawnPreset || 'auto';
+      if ($('rteSeed')) $('rteSeed').value = String(cfg.seed || 202601);
+    };
+    this._syncRetakeEditorUI = syncUi;
+
+    const readDraft = () => {
+      const pickSeg = (id, fallback) => {
+        const on = $(id) && $(id).querySelector('.on');
+        return (on && on.dataset && on.dataset.v) || fallback;
+      };
+      return {
+        mapId: (this.game && this.game.map && this.game.map.id) || (this.opts && this.opts.map) || 'dust',
+        site: pickSeg('rteSite', 'A'),
+        playerSide: pickSeg('rteSide', 'CT'),
+        scenario: pickSeg('rteScenario', '1v2'),
+        timeLeftSec: clamp(Number(($('rteTimeLeft') && $('rteTimeLeft').value) || 28), 10, 40),
+        hasDefuseKit: !!($('rteDefuseKit') && $('rteDefuseKit').checked),
+        loadout: ($('rteLoadout') && $('rteLoadout').value) || 'rifle',
+        spawnPreset: ($('rteSpawnPreset') && $('rteSpawnPreset').value) || 'auto',
+        seed: Math.max(1, Math.floor(Number(($('rteSeed') && $('rteSeed').value) || 202601)) >>> 0),
+      };
+    };
+
+    modal.addEventListener('click', (e) => {
+      const segBtn = e.target && e.target.closest && e.target.closest('[data-rte]');
+      if (segBtn && segBtn.parentNode) {
+        segBtn.parentNode.querySelectorAll('[data-rte]').forEach((b) => b.classList.toggle('on', b === segBtn));
+        if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.35 });
+      }
+    });
+    if ($('rteTimeLeft')) {
+      $('rteTimeLeft').addEventListener('input', () => {
+        if ($('rteTimeVal')) $('rteTimeVal').textContent = `${$('rteTimeLeft').value}s`;
+      });
+    }
+    if ($('btnRteRandSeed')) {
+      $('btnRteRandSeed').addEventListener('click', () => {
+        const s = (Math.floor(Math.random() * 900000) + 100000) >>> 0;
+        if ($('rteSeed')) $('rteSeed').value = String(s);
+        if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.35 });
+      });
+    }
+    if ($('btnRteClose')) $('btnRteClose').addEventListener('click', () => this.closeRetakeEditor());
+    if ($('btnRteApplyOnly')) {
+      $('btnRteApplyOnly').addEventListener('click', () => {
+        const cfg = readDraft();
+        // V3 #10: “仅保存配置”只持久化回防参数，严禁调用 setActive(true) 激活训练态
+        if (typeof RetakeEditor !== 'undefined') {
+          if (typeof RetakeEditor.saveConfig === 'function') {
+            RetakeEditor.saveConfig(cfg);
+          } else if (typeof RetakeEditor.setConfig === 'function') {
+            RetakeEditor.setConfig(cfg);
+          }
+        }
+        if (typeof LobbyUI !== 'undefined' && LobbyUI.renderDeployTab) LobbyUI.renderDeployTab();
+        this.closeRetakeEditor();
+        if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+      });
+    }
+    if ($('btnRteStart')) {
+      $('btnRteStart').addEventListener('click', () => {
+        const cfg = readDraft();
+        if (typeof RetakeEditor !== 'undefined' && typeof RetakeEditor.setActive === 'function') {
+          RetakeEditor.setActive(true, cfg);
+        }
+        this.closeRetakeEditor();
+        if (this.game && !this.game.net && this.game.mode && this.game.mode.id === 'retake') {
+          if (typeof this.game.retryRetakeSame === 'function') this.game.retryRetakeSame();
+          else if (typeof RetakeEditor !== 'undefined' && RetakeEditor.retrySame) RetakeEditor.retrySame(this.game);
+        } else {
+          this.opts.mode = 'retake';
+          this.opts.team = cfg.playerSide;
+          if (typeof LobbyUI !== 'undefined' && LobbyUI.renderDeployTab) LobbyUI.renderDeployTab();
+          this.startGameFromUserGesture(null, { overrideOpts: { mode: 'retake', team: cfg.playerSide, map: cfg.mapId, retakeTraining: true } });
+        }
+      });
+    }
+  },
+
+  openRetakeEditor() {
+    const modal = $('retakeEditorModal');
+    if (!modal) return;
+    if (this._syncRetakeEditorUI) this._syncRetakeEditorUI();
+    modal.classList.remove('hidden');
+    if (typeof Input !== 'undefined' && Input.locked) Input.unlock();
+  },
+
+  closeRetakeEditor() {
+    const modal = $('retakeEditorModal');
+    if (modal) modal.classList.add('hidden');
   },
 
   openSettings() {
@@ -3196,6 +4420,7 @@ const Engine = {
       { k: 'scopeMode', l: '狙击开镜方式', t: 'select', o: [['toggle', '点击切换（1× / 2×）'], ['hold', '按住右键开镜（Shift 切倍率）']] },
       { k: 'wheelMode', l: '鼠标滚轮功能', t: 'select', o: [['weapon', '切换武器'], ['jump', '跳跃（辅助连跳）']] },
       { k: 'autoReload', l: '打空自动换弹', t: 'bool' },
+      { k: 'pickupEquipMode', l: '路过自动拾取装备偏好 (Q01)', t: 'select', o: [['always_equip', '总是立即装备（默认）'], ['primary_only', '仅切主武器（副武器保持手持）'], ['keep_current', '保持当前手持（不自动切枪）']], d: '仅影响路过自动拾取；主动按 E 拾取始终立即装备，安拆包不会被拾取打断' },
       { k: 'rawInput', l: '原始鼠标输入', t: 'bool', d: '绕过系统鼠标加速（等同 m_rawinput 1）' },
       { k: 'invertY', l: '反转 Y 轴', t: 'bool' },
       { k: 'moveMode', l: 'Shift 键行为', t: 'select', o: [['walk', '静步（Alt 无效）'], ['sprint', '冲刺（Alt 静步）']] },
@@ -3227,11 +4452,18 @@ const Engine = {
       { k: 'vmBob', l: '持枪走动晃动', t: 'bool' },
       { k: 'camBob', l: '行走视角晃动强度', t: 'range', min: 0, max: 1.5, step: 0.05, d: '第一人称移动时的脚步起伏与镜头律动（0 为关闭，开镜时自动大幅减弱）' },
       { k: 'leftHand', l: '左手持枪视角', t: 'bool' },
+      { k: 'v8WallPullback', l: '近墙枪械柔顺回收 (V8)', t: 'bool', d: '贴墙时柔顺回收枪模避免穿墙，开镜自动禁用且不影响弹道' },
     ],
     gfx: [
       { k: 'quality', l: '画质预设', t: 'select', o: [['low', '低（低端集显）'], ['medium', '中（2K 阴影 + Bloom + FXAA）'], ['high', '高（4× MSAA + 4K 阴影）'], ['ultra', '极致（高分屏原生分辨率）']], d: '纹理分辨率在下次刷新页面时生效' },
+      { k: 'v8FeelFx', l: 'V8 射击手感增强总开关', t: 'bool', d: '关闭后回退基线弹壳/换弹/热烟/近墙回收/检视表现' },
+      { k: 'v8HeatShimmer', l: '枪管热浪扭曲 (V8)', t: 'bool', d: '持续射击后在枪口上方渲染局部轻热浪，低画质与开镜下自动隐藏' },
       { k: 'glbModels', l: '高精度 3D 模型（GLB + Flow 贴图）', t: 'bool', d: '开启后使用全量 27 款武器、CT/T 12 骨平滑蒙皮人物与 1P 战术手臂高精度 .glb 及 Flow PBR 贴图；关闭即切回程序化极速模式' },
       { k: 'renderScale', l: '渲染比例', t: 'range', min: 0.5, max: 1, step: 0.05 },
+      { k: 'adaptiveQuality', l: '自适应画质调节 (E04)', t: 'bool', d: '持续掉帧时逐级削减装饰粒子、动态阴影与世界渲染分辨率；保留 HUD/准星/文字清晰度，不减弱战术烟雾与碰撞判定' },
+      { k: 'adaptiveDownMs', l: '自适应降级帧耗时阈值 (ms)', t: 'range', min: 15, max: 40, step: 0.5, d: '帧耗时持续高于此阈值 2 秒时逐级降档（默认 22ms）' },
+      { k: 'adaptiveUpMs', l: '自适应恢复帧耗时阈值 (ms)', t: 'range', min: 8, max: 20, step: 0.5, d: '帧耗时持续低于此阈值并满恢复等待后逐级回升（默认 13.5ms）' },
+      { k: 'adaptiveRecoverySec', l: '自适应画质恢复等待 (秒)', t: 'range', min: 2, max: 15, step: 1, d: '帧率稳定后等待该秒数再升档，防止画质来回震荡（默认 6 秒）' },
       { k: 'fov', l: '水平视野 FOV', t: 'range', min: 80, max: 106, step: 1 },
       { k: 'sharpness', l: '画面锐化 (sRGB CAS)', t: 'range', min: 0, max: 1, step: 0.05, d: '在 ACES 色调映射与 sRGB 转换后执行自适应锐化，清晰无亮边光晕' },
       { k: 'fxShake', l: '镜头震动与受击抖动', t: 'bool' },
@@ -3246,12 +4478,19 @@ const Engine = {
       { k: 'volSfx', l: '战斗音效音量', t: 'range', min: 0, max: 1, step: 0.01 },
       { k: 'volAmb', l: '地图环境音量', t: 'range', min: 0, max: 1, step: 0.01 },
       { k: 'volUi', l: '界面与提示音量', t: 'range', min: 0, max: 1, step: 0.01 },
-      { k: 'tinnitusOff', l: '关闭闪光弹高频耳鸣声', t: 'bool', d: '听觉保护：被闪光弹致盲时屏蔽 3700Hz 尖锐耳鸣，保留低沉闷响' },
+      { k: 'mvpMusicMute', l: '屏蔽赛后 MVP 音乐盒 (C04)', t: 'bool', d: '开启后赛后结算不再自动播放 MVP 音乐盒，仍可在战绩殿堂手动试听' },
+      { k: 'tinnitus', l: '爆炸与闪光耳鸣音效 (F01)', t: 'bool', d: '听觉保护：关闭后屏蔽闪光与近距爆炸高频耳鸣声，保留低沉闷响（自动同步旧版开关）' },
+      { k: 'v8Heartbeat', l: '低血量心跳音效 (V8)', t: 'select', o: [['normal', '标准'], ['soft', '柔和（不掩盖脚步与拆弹）'], ['off', '关闭']] },
+      { k: 'v8LowStimAudio', l: '低刺激受击/掠耳音效 (V8)', t: 'bool', d: '柔和化破甲、近距掠耳音与心跳冲击，降低听觉疲劳' },
+      { k: 'v8Dogtags', l: '动态击杀铭牌与成就 (V8)', t: 'bool', d: '单次击杀弹出 1 张金属铭牌，最多同屏 5 张，回放期间自动隐藏' },
+      { k: 'v8TopbarGear', l: '顶栏队友装备徽章 (V8)', t: 'bool', d: '仅向存活队友展示关键装备简标，绝不泄露敌方或观战额外情报' },
+      { k: 'reducedMotion', l: '低动态效果 / 减少晃动 (F01)', t: 'bool', d: '减弱开火屏幕冲击、铭牌与受击弧动画（自动兼容系统偏好与 V8 开关）' },
       { k: 'darkFlash', l: '暗色防刺眼闪光弹', t: 'bool', d: '视觉无障碍：将纯白致盲屏替换为柔和深炭灰遮罩，护眼且同等遮挡' },
       { k: 'colorblind', l: '色弱友好配色方案', t: 'select', o: [['default', '默认战术配色'], ['protanopia', '红色弱适配（蓝 / 亮黄）'], ['deuteranopia', '绿色弱适配（青蓝 / 琥珀）'], ['tritanopia', '蓝黄色弱适配（青 / 品红）']] },
       { k: 'hudScale', l: 'HUD 界面缩放', t: 'range', min: 0.75, max: 1.35, step: 0.05 },
       { k: 'radarZoom', l: '雷达缩放倍率', t: 'range', min: 0.65, max: 1.6, step: 0.05 },
       { k: 'radarNorthLock', l: '雷达正北锁定', t: 'bool', d: '开启后雷达地图保持正向朝北，仅玩家视角箭头旋转' },
+      { k: 'bombRingHud', l: 'C4 环形倒计时进度与临界提示 (Q06)', t: 'bool', d: '与顶部 C4 数字倒计时同源，冻结期不扣秒，低于 10s/5s 显示临界提示' },
       { k: 'autoOpenBuy', l: '回合开始自动打开购买菜单', t: 'bool' },
     ],
   },
@@ -3381,7 +4620,14 @@ const Engine = {
         input = document.createElement('input');
         input.type = 'checkbox'; input.id = cid; input.checked = !!v;
         if (did) input.setAttribute('aria-describedby', did);
-        input.addEventListener('change', () => { S[r.k] = input.checked; this.applySettings(); });
+        input.addEventListener('change', () => {
+          S[r.k] = input.checked;
+          if (r.k === 'tinnitus') S.tinnitusOff = !input.checked;
+          else if (r.k === 'tinnitusOff') S.tinnitus = !input.checked;
+          else if (r.k === 'reducedMotion') S.v8ReducedMotion = input.checked;
+          else if (r.k === 'v8ReducedMotion') S.reducedMotion = input.checked;
+          this.applySettings();
+        });
       } else if (r.t === 'select') {
         input = document.createElement('select');
         input.id = cid;
@@ -3418,7 +4664,219 @@ const Engine = {
       pv.innerHTML = '<span>实时预览</span><div class="crossPreview"><canvas id="crossPv"></canvas></div><div></div>';
       body.appendChild(pv);
       this.drawCrossPreview();
+      this.renderOpticCalibrationUI(body);
     }
+  },
+
+  renderOpticCalibrationUI(body) {
+    if (!body || typeof Settings === 'undefined') return;
+    const SLOTS = [
+      { id: 'reddot', label: '红点' },
+      { id: 'holo', label: '全息' },
+      { id: 'sniper1', label: '狙击一档' },
+      { id: 'sniper2', label: '狙击二档' },
+    ];
+    if (!this._opticSlot || !SLOTS.some((s) => s.id === this._opticSlot)) this._opticSlot = 'reddot';
+    if (this._opticDist !== 'far') this._opticDist = 'near';
+
+    const getProf = (slot) => {
+      if (typeof Settings.getOpticProfile === 'function') return Settings.getOpticProfile(slot);
+      if (typeof Optics !== 'undefined' && typeof Optics.getProfile === 'function') return Optics.getProfile(slot);
+      const map = (Settings.data && Settings.data.opticProfiles) || {};
+      return Object.assign({ color: '#ff3b30', centerDot: true, lineWidth: 1.5, sens: 1.0 }, map[slot] || {});
+    };
+    const setProf = (slot, patch) => {
+      if (typeof Settings.setOpticProfile === 'function') {
+        Settings.setOpticProfile(slot, patch);
+      } else {
+        if (!Settings.data.opticProfiles) Settings.data.opticProfiles = {};
+        Settings.data.opticProfiles[slot] = Object.assign(getProf(slot), patch);
+      }
+      this.applySettings();
+      this.drawOpticCalibrationPreview();
+    };
+
+    const wrap = document.createElement('div');
+    wrap.id = 'opticCalibPanel';
+    wrap.className = 'optic-calib-panel';
+
+    const head = document.createElement('div');
+    head.className = 'oc-head';
+    const title = document.createElement('h3');
+    title.className = 'oc-title';
+    title.textContent = '分倍率瞄具校准 (T03)';
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.id = 'btnOpticReset';
+    resetBtn.className = 'mini';
+    resetBtn.textContent = '恢复瞄具默认';
+    resetBtn.addEventListener('click', () => {
+      if (typeof Settings.resetOpticProfiles === 'function') Settings.resetOpticProfiles();
+      this.applySettings();
+      this.renderSettings();
+      if (typeof Sound !== 'undefined') Sound.play('ui_click');
+    });
+    head.appendChild(title);
+    head.appendChild(resetBtn);
+    wrap.appendChild(head);
+
+    const slotBar = document.createElement('div');
+    slotBar.className = 'oc-slots';
+    slotBar.setAttribute('role', 'group');
+    slotBar.setAttribute('aria-label', '选择校准瞄具档位');
+    for (const sl of SLOTS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'mini oc-slot-btn' + (this._opticSlot === sl.id ? ' on' : '');
+      b.dataset.opticSlot = sl.id;
+      b.textContent = sl.label;
+      b.setAttribute('aria-pressed', this._opticSlot === sl.id ? 'true' : 'false');
+      b.addEventListener('click', () => {
+        this._opticSlot = sl.id;
+        this.renderSettings();
+        if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.35 });
+      });
+      slotBar.appendChild(b);
+    }
+    wrap.appendChild(slotBar);
+
+    const prof = getProf(this._opticSlot);
+
+    // 颜色
+    const rowColor = document.createElement('div');
+    rowColor.className = 'srow oc-row';
+    const lblC = document.createElement('label');
+    lblC.setAttribute('for', 'oc_color');
+    lblC.textContent = '分划颜色';
+    const inpC = document.createElement('input');
+    inpC.type = 'color'; inpC.id = 'oc_color'; inpC.value = prof.color || '#ff3b30';
+    const valC = document.createElement('div');
+    valC.className = 'val'; valC.textContent = String(inpC.value).toUpperCase();
+    inpC.addEventListener('input', () => {
+      valC.textContent = inpC.value.toUpperCase();
+      setProf(this._opticSlot, { color: inpC.value });
+    });
+    rowColor.appendChild(lblC); rowColor.appendChild(inpC); rowColor.appendChild(valC);
+    wrap.appendChild(rowColor);
+
+    // 中心点
+    const rowDot = document.createElement('div');
+    rowDot.className = 'srow oc-row';
+    const lblD = document.createElement('label');
+    lblD.setAttribute('for', 'oc_dot');
+    lblD.textContent = '中心瞄点';
+    const inpD = document.createElement('input');
+    inpD.type = 'checkbox'; inpD.id = 'oc_dot'; inpD.checked = prof.centerDot !== false;
+    const valD = document.createElement('div'); valD.className = 'val';
+    inpD.addEventListener('change', () => setProf(this._opticSlot, { centerDot: inpD.checked }));
+    rowDot.appendChild(lblD); rowDot.appendChild(inpD); rowDot.appendChild(valD);
+    wrap.appendChild(rowDot);
+
+    // 线宽
+    const rowLw = document.createElement('div');
+    rowLw.className = 'srow oc-row';
+    const lblL = document.createElement('label');
+    lblL.setAttribute('for', 'oc_lw');
+    lblL.textContent = '分划线宽';
+    const inpL = document.createElement('input');
+    inpL.type = 'range'; inpL.id = 'oc_lw'; inpL.min = 0.5; inpL.max = 3.0; inpL.step = 0.1;
+    inpL.value = Number(prof.lineWidth || 1.5);
+    this._syncRangeCss(inpL);
+    const valL = document.createElement('div'); valL.className = 'val';
+    const numL = document.createElement('input');
+    numL.type = 'number'; numL.className = 'snum'; numL.min = 0.5; numL.max = 3.0; numL.step = 0.1;
+    numL.value = Number(prof.lineWidth || 1.5).toFixed(1);
+    const commitLw = (raw) => {
+      const cl = clamp(parseFloat(raw) || 1.5, 0.5, 3.0);
+      inpL.value = cl; this._syncRangeCss(inpL); numL.value = cl.toFixed(1);
+      setProf(this._opticSlot, { lineWidth: cl });
+    };
+    inpL.addEventListener('input', () => commitLw(inpL.value));
+    numL.addEventListener('change', () => commitLw(numL.value));
+    valL.appendChild(numL);
+    rowLw.appendChild(lblL); rowLw.appendChild(inpL); rowLw.appendChild(valL);
+    wrap.appendChild(rowLw);
+
+    // 灵敏度
+    const rowSens = document.createElement('div');
+    rowSens.className = 'srow oc-row';
+    const lblS = document.createElement('label');
+    lblS.setAttribute('for', 'oc_sens');
+    lblS.textContent = '档位灵敏度倍率';
+    const inpS = document.createElement('input');
+    inpS.type = 'range'; inpS.id = 'oc_sens'; inpS.min = 0.2; inpS.max = 2.5; inpS.step = 0.05;
+    inpS.value = Number(prof.sens || 1.0);
+    this._syncRangeCss(inpS);
+    const valS = document.createElement('div'); valS.className = 'val';
+    const numS = document.createElement('input');
+    numS.type = 'number'; numS.className = 'snum'; numS.min = 0.2; numS.max = 2.5; numS.step = 0.05;
+    numS.value = Number(prof.sens || 1.0).toFixed(2);
+    const commitSens = (raw) => {
+      const cl = clamp(parseFloat(raw) || 1.0, 0.2, 2.5);
+      inpS.value = cl; this._syncRangeCss(inpS); numS.value = cl.toFixed(2);
+      setProf(this._opticSlot, { sens: cl });
+    };
+    inpS.addEventListener('input', () => commitSens(inpS.value));
+    numS.addEventListener('change', () => commitSens(numS.value));
+    valS.appendChild(numS);
+    rowSens.appendChild(lblS); rowSens.appendChild(inpS); rowSens.appendChild(valS);
+    wrap.appendChild(rowSens);
+
+    // 远近目标对照实时预览
+    const pvWrap = document.createElement('div');
+    pvWrap.className = 'oc-preview-wrap';
+    const pvHead = document.createElement('div');
+    pvHead.className = 'oc-pv-head';
+    const pvLbl = document.createElement('span');
+    pvLbl.textContent = '远近目标即时对照（不改变弹着点）';
+    const distBar = document.createElement('div');
+    distBar.className = 'oc-dist-btns';
+    for (const [dm, dl] of [['near', '近距靶'], ['far', '远距靶']]) {
+      const db = document.createElement('button');
+      db.type = 'button';
+      db.className = 'mini' + (this._opticDist === dm ? ' on' : '');
+      db.dataset.opticDist = dm;
+      db.textContent = dl;
+      db.addEventListener('click', () => {
+        this._opticDist = dm;
+        distBar.querySelectorAll('[data-optic-dist]').forEach((el) => el.classList.toggle('on', el.dataset.opticDist === dm));
+        this.drawOpticCalibrationPreview();
+      });
+      distBar.appendChild(db);
+    }
+    pvHead.appendChild(pvLbl);
+    pvHead.appendChild(distBar);
+    const pvCanvas = document.createElement('canvas');
+    pvCanvas.id = 'opticCalibCanvas';
+    pvCanvas.width = 280;
+    pvCanvas.height = 148;
+    pvWrap.appendChild(pvHead);
+    pvWrap.appendChild(pvCanvas);
+    wrap.appendChild(pvWrap);
+
+    body.appendChild(wrap);
+    this.drawOpticCalibrationPreview();
+  },
+
+  drawOpticCalibrationPreview() {
+    const c = $('opticCalibCanvas');
+    if (!c) return;
+    const slot = this._opticSlot || 'reddot';
+    const dist = this._opticDist === 'far' ? 'far' : 'near';
+    const leftHand = !!(Settings && Settings.data && Settings.data.leftHand);
+    if (typeof Optics !== 'undefined' && typeof Optics.renderCalibrationPreview === 'function') {
+      Optics.renderCalibrationPreview(c, slot, dist, leftHand);
+      return;
+    }
+    const ctx = c.getContext && c.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.fillStyle = '#11161f';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.strokeStyle = '#ff3b30';
+    ctx.beginPath();
+    ctx.arc(c.width / 2, c.height / 2, 16, 0, Math.PI * 2);
+    ctx.stroke();
   },
 
   drawCrossPreview() {
@@ -3470,6 +4928,12 @@ const Engine = {
     if (this.game) {
       this.game.specFirstPerson = S.specFirstPerson !== false;
       if (!this.game.net && this.game.opts) this.game.opts.lowGrav = !!S.lowGrav;
+      if (this.game.net && typeof this.game.net.sendPref === 'function') {
+        try { this.game.net.sendPref({ pickupEquipMode: S.pickupEquipMode || 'always_equip' }); } catch (_) { /* ignore */ }
+      }
+    }
+    if (typeof Lobby !== 'undefined' && typeof Lobby.syncPickupPref === 'function') {
+      try { Lobby.syncPickupPref(S.pickupEquipMode || 'always_equip'); } catch (_) { /* ignore */ }
     }
     if (typeof Sound !== 'undefined') {
       if (Sound.setVolume) Sound.setVolume(S.muted ? 0 : S.volume);
@@ -3480,12 +4944,17 @@ const Engine = {
       if (S.sharpness != null) this.final.uniforms.sharpness.value = S.sharpness;
       this.final.uniforms.darkFlash.value = S.darkFlash ? 1.0 : 0.0;
     }
+    if (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.syncFromSettings === 'function') {
+      const aqState = AdaptiveGfx.syncFromSettings(S);
+      this.applyAdaptiveState(aqState);
+    }
     if (rebuild) this.buildComposer();
     else if (this._lastScale !== (S.renderScale || 1)) {
       this._lastScale = S.renderScale || 1;
       this.buildComposer();
     }
     this.drawCrossPreview();
+    this.drawOpticCalibrationPreview();
   },
 };
 
@@ -3514,6 +4983,9 @@ Engine.boot().catch((e) => {
   console.error(e);
   if (typeof SandstormLog !== 'undefined') {
     SandstormLog.error('sandstorm', 'engine boot failed: ' + (e && e.message ? e.message : String(e)), { immediate: true });
+  }
+  if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordError === 'function') {
+    FeedbackReporter.recordError('engine.boot', e && e.message ? e.message : String(e));
   }
   const f = $('fatal'); f.classList.remove('hidden');
   f.textContent = '启动失败：' + (e && e.message ? e.message : e) + '\n\n请确认浏览器支持 WebGL（推荐 Edge / Chrome 最新版）。';

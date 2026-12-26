@@ -4,6 +4,17 @@
 // Weapons (32), Melee/Knives (6), Skins (21), Charms (6 + none), Honors (6)
 // ============================================================================
 
+export type SandstormExtendedMapId =
+  | 'neon_harbor'
+  | 'polar_outpost'
+  | 'abandoned_mall'
+  | 'subway_station'
+  | 'island_resort'
+  | 'foundry_factory'
+  | 'ancient_courtyard'
+  | 'abyssal_base'
+  | 'lost_station';
+
 export type SandstormMapId =
   | 'dust'
   | 'frost'
@@ -14,7 +25,8 @@ export type SandstormMapId =
   | 'biolab'
   | 'orbital'
   | 'citadel'
-  | 'iwanna';
+  | 'iwanna'
+  | SandstormExtendedMapId;
 
 export type SandstormClientModeId =
   | 'comp'
@@ -26,7 +38,12 @@ export type SandstormClientModeId =
   | 'range'
   | 'zombie'
   | 'parkour'
-  | 'knife_arena';
+  | 'knife_arena'
+  | 'heist'
+  | 'sniper_duel'
+  | 'domination'
+  | 'escape'
+  | 'prophunt';
 
 export type SandstormOnlineModeId =
   | 'elimination'
@@ -37,9 +54,160 @@ export type SandstormOnlineModeId =
   | 'ffa'
   | 'zombie'
   | 'parkour'
-  | 'knife_arena';
+  | 'knife_arena'
+  | 'heist'
+  | 'sniper_duel'
+  | 'domination'
+  | 'escape'
+  | 'prophunt';
+
+export type SandstormV9ModeId = 'heist' | 'sniper_duel' | 'domination' | 'escape' | 'prophunt';
+
+export type SandstormSniperDuelTeamSize = 1 | 2 | 5;
+export type SandstormSniperDuelWeaponId = 'awp' | 'ssg08' | 'scar20' | 'barrett';
+export type SandstormSniperDuelRules = {
+  teamSize: SandstormSniperDuelTeamSize;
+  noscopeOnly: boolean;
+  oneShotKill: boolean;
+  sniperWeapon?: SandstormSniperDuelWeaponId;
+};
 
 export type SandstormModeGroup = 'tactical' | 'arcade' | 'training';
+
+// Classic scripts mirror this catalog in core.js. A04 compares the two at runtime.
+export const SANDSTORM_KITS = {
+  pistol01: { primary: null, secondary: 'deagle', secondaryReserve: 35, helmet: false, nades: ['flash'] },
+  rifle01: { primary: 'ak47', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['smoke', 'flash'] },
+  smg01: { primary: 'p90', secondary: 'usp', secondaryReserve: 24, helmet: true, nades: ['flash', 'flash'] },
+  shotgun01: { primary: 'xm1014', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['smoke', 'he'] },
+  sniper01: { primary: 'awp', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['flash'] },
+  light01: { primary: 'famas', secondary: 'glock', secondaryReserve: 40, helmet: false, nades: ['flash', 'smoke'] },
+} as const;
+export const SANDSTORM_KIT_VERSION = 1;
+export const SANDSTORM_KIT_VERSION_V9 = 2;
+export const SANDSTORM_KIT_VERSION_MAX = SANDSTORM_KIT_VERSION_V9;
+export const SANDSTORM_SUPPORTED_KIT_VERSIONS = [
+  SANDSTORM_KIT_VERSION,
+  SANDSTORM_KIT_VERSION_V9,
+] as const;
+export const SANDSTORM_MAX_ACTIVE_NADES = 12;
+
+export function isSandstormDeepSpaceMap(mapId: unknown): boolean {
+  const id = typeof mapId === 'string' ? mapId.trim().toLowerCase() : '';
+  return id === 'orbital' || id === 'iwanna' || id === 'lost_station';
+}
+
+export function isSandstormCompetitiveMode(mode: unknown): boolean {
+  const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  return m === 'comp' || m === 'elimination' || m === 'wingman';
+}
+
+// F08 + AGENTS.md: 仅标准排位竞技房（comp/elimination/wingman）与深空轨道图/跑酷锁定默认气候；
+// 标准非竞技房（TDM/FFA/Domination/Heist 等）允许自由同步全部 6 套气候预设。
+export function isSandstormWeatherLocked(
+  mode: unknown,
+  mapId: unknown,
+  isRankedStandard: boolean,
+): boolean {
+  const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  if (isSandstormDeepSpaceMap(mapId) || m === 'parkour') return true;
+  return Boolean(isRankedStandard && isSandstormCompetitiveMode(m));
+}
+
+// Batch 5 M06: Extended entertainment kits (explicitly distinct from the 6 V8 kits above).
+export const SANDSTORM_KITS_V9 = {
+  akimbo_smoke01: {
+    primary: null,
+    secondary: 'elite',
+    secondaryReserve: 120,
+    helmet: true,
+    nades: ['smoke', 'smoke'],
+    label: '双持加烟',
+  },
+  melee_taser01: {
+    primary: null,
+    secondary: null,
+    secondaryReserve: 0,
+    melee: 'karambit',
+    zeus: true,
+    helmet: true,
+    nades: ['smoke', 'flash'],
+    label: '近战加电击',
+  },
+  nade_fest01: {
+    primary: null,
+    secondary: 'p250',
+    secondaryReserve: 26,
+    helmet: true,
+    nades: ['he', 'flash', 'smoke'],
+    requiresRule: 'infinite_nades',
+    label: '无限投掷狂欢',
+  },
+} as const;
+
+export const SANDSTORM_FUN_RULES_V9 = {
+  infinite_nades: {
+    id: 'infinite_nades',
+    name: '无限投掷（娱乐）',
+    shortName: '无限投掷',
+    nonRankedOnly: true,
+    maxActiveNades: SANDSTORM_MAX_ACTIVE_NADES,
+    refillDelaySec: 1.6,
+    throwCooldownSec: 1.2,
+  },
+} as const;
+
+export type SameLoadoutValidationOptions = {
+  extendedKits?: boolean;
+  infiniteNades?: boolean;
+  selectedKitId?: string;
+};
+
+export function sameLoadoutError(
+  enabled: unknown,
+  version: unknown,
+  mode: unknown,
+  mutators: unknown,
+  opts?: SameLoadoutValidationOptions,
+): string {
+  const needsV9 = Boolean(opts?.extendedKits || opts?.infiniteNades);
+  if (enabled === undefined || enabled === false) {
+    if (opts?.selectedKitId === 'nade_fest01' && !opts?.infiniteNades) {
+      return '无限投掷狂欢套装仅限开启无限投掷娱乐规则';
+    }
+    return '';
+  }
+  const expectedVersion = needsV9 ? SANDSTORM_KIT_VERSION_V9 : SANDSTORM_KIT_VERSION;
+  if (enabled !== true || version !== expectedVersion) return '同装对决套装版本不兼容，请更新客户端';
+  if (mode !== 'elimination' && mode !== 'wingman' && mode !== 'retake') return '同装对决仅限回合制自定义房间';
+  if (Array.isArray(mutators) && mutators.some(m => ['randomgun', 'pistol', 'sniper', 'scout'].includes(String(m).trim().toLowerCase()))) {
+    return '同装对决与强制武器词条互斥';
+  }
+  if (opts?.selectedKitId === 'nade_fest01' && !opts?.infiniteNades) {
+    return '无限投掷狂欢套装仅限开启无限投掷娱乐规则';
+  }
+  return '';
+}
+
+export function compareExtendedKitsAgainstV8(): {
+  v8Ids: string[];
+  v9Ids: string[];
+  duplicates: string[];
+  distinctAdded: string[];
+} {
+  const sig = (k: { primary?: string | null; secondary?: string | null; zeus?: boolean; nades: readonly string[]; requiresRule?: string }) =>
+    `${k.primary ?? ''}|${k.secondary ?? ''}|${k.zeus ? 'zeus' : ''}|${[...k.nades].sort().join(',')}|${k.requiresRule ?? ''}`;
+  const v8Ids = Object.keys(SANDSTORM_KITS);
+  const v8Sigs = new Set(Object.values(SANDSTORM_KITS).map((k) => sig(k)));
+  const v9Ids = Object.keys(SANDSTORM_KITS_V9);
+  const duplicates: string[] = [];
+  const distinctAdded: string[] = [];
+  for (const [kitId, kit] of Object.entries(SANDSTORM_KITS_V9)) {
+    if (v8Ids.includes(kitId) || v8Sigs.has(sig(kit))) duplicates.push(kitId);
+    else distinctAdded.push(kitId);
+  }
+  return { v8Ids, v9Ids, duplicates, distinctAdded };
+}
 
 export type SandstormMutatorId =
   | 'pistol'
@@ -165,8 +333,10 @@ export type SandstormMapMeta = {
   en: string;
   subtitle: string;
   tag?: string;
+  conceptCode?: 'L01' | 'L02' | 'L03' | 'L04' | 'L05' | 'L06' | 'L07' | 'L08' | 'L09' | 'L10';
   accent: string;
   isNew?: boolean;
+  hasLowGravity?: boolean;
   modes: readonly SandstormClientModeId[];
 };
 
@@ -337,10 +507,11 @@ export const SANDSTORM_MAPS: readonly SandstormMapMeta[] = [
     id: 'skyline',
     name: '霓虹天际塔',
     en: 'Neon Skyline',
-    subtitle: '雨夜赛博摩天楼顶 · 三层立体可碎玻璃天桥',
+    subtitle: '雨夜赛博摩天楼顶 · 楼顶停机坪、垂直绕行与可碎玻璃天桥',
+    conceptCode: 'L03',
     accent: '#06b6d4',
     isNew: true,
-    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'],
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'domination', 'prophunt', 'heist', 'sniper_duel'],
   },
   {
     id: 'biolab',
@@ -381,13 +552,130 @@ export const SANDSTORM_MAPS: readonly SandstormMapMeta[] = [
   },
 ] as const;
 
-export const SANDSTORM_MAP_IDS: readonly SandstormMapId[] = SANDSTORM_MAPS.map((m) => m.id);
+// Batch 6 (L01-L10): 9 new distinct maps (L03 upgrades `skyline` in-place — zero duplicate aliases!)
+export const SANDSTORM_EXTENDED_MAPS: readonly SandstormMapMeta[] = [
+  {
+    id: 'neon_harbor',
+    name: '霓虹港湾',
+    en: 'Neon Harbor',
+    subtitle: '暴雨夜港 · 室内街区、码头栈桥与双层垂直绕行',
+    tag: 'L01 雨夜',
+    conceptCode: 'L01',
+    accent: '#38bdf8',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'heist', 'domination', 'prophunt'],
+  },
+  {
+    id: 'polar_outpost',
+    name: '极地前哨',
+    en: 'Polar Outpost',
+    subtitle: '暴风雪科研站 · 中远距对狙线与掩体近路绕后',
+    tag: 'L02 暴雪',
+    conceptCode: 'L02',
+    accent: '#7dd3fc',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'sniper_duel', 'domination'],
+  },
+  {
+    id: 'abandoned_mall',
+    name: '废弃商场',
+    en: 'Abandoned Mall',
+    subtitle: '多层中庭、扶梯坡道、外圈店铺与地下停车场',
+    tag: 'L04 占点',
+    conceptCode: 'L04',
+    accent: '#f59e0b',
+    isNew: true,
+    modes: ['domination', 'prophunt', 'comp', 'tdm', 'ffa', 'armsrace', 'zombie', 'heist'],
+  },
+  {
+    id: 'subway_station',
+    name: '地下铁',
+    en: 'Subway Station',
+    subtitle: '双侧站台、铁轨隧道、可穿行废弃车厢与维修转点道',
+    tag: 'L05 地铁',
+    conceptCode: 'L05',
+    accent: '#64748b',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'domination', 'heist'],
+  },
+  {
+    id: 'island_resort',
+    name: '海上孤岛',
+    en: 'Island Resort',
+    subtitle: '热带度假村、海景别墅、细沙海岸与浅水边界快节奏攻防',
+    tag: 'L06 海岛',
+    conceptCode: 'L06',
+    accent: '#14b8a6',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'domination', 'prophunt'],
+  },
+  {
+    id: 'foundry_factory',
+    name: '熔炉工厂',
+    en: 'Foundry Factory',
+    subtitle: '重型钢铁炉区、高架工业管道与多层金属栈道',
+    tag: 'L07 工业',
+    conceptCode: 'L07',
+    accent: '#f97316',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'domination', 'escape'],
+  },
+  {
+    id: 'ancient_courtyard',
+    name: '古城迷踪',
+    en: 'Ancient Courtyard',
+    subtitle: '中式四合庭院、青石长巷、游廊与开放越墙投掷点',
+    tag: 'L08 古城',
+    conceptCode: 'L08',
+    accent: '#ef4444',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'prophunt', 'knife_arena'],
+  },
+  {
+    id: 'abyssal_base',
+    name: '深海基地',
+    en: 'Abyssal Base',
+    subtitle: '深海耐压观测舱、密闭气闸连廊与可破坏内部隔断玻璃',
+    tag: 'L09 深海',
+    conceptCode: 'L09',
+    accent: '#0284c7',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'escape', 'domination'],
+  },
+  {
+    id: 'lost_station',
+    name: '失落空间站',
+    en: 'Lost Station',
+    subtitle: '深空战舰廊道与中枢局部失重交战区 (0.42g)',
+    tag: 'L10 失重',
+    conceptCode: 'L10',
+    accent: '#8b5cf6',
+    isNew: true,
+    hasLowGravity: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'domination', 'sniper_duel', 'zombie'],
+  },
+] as const;
+
+export const SANDSTORM_ALL_MAPS: readonly SandstormMapMeta[] = [
+  ...SANDSTORM_MAPS,
+  ...SANDSTORM_EXTENDED_MAPS,
+];
+
+export const SANDSTORM_EXTENDED_MAP_IDS: readonly SandstormExtendedMapId[] =
+  SANDSTORM_EXTENDED_MAPS.map((m) => m.id as SandstormExtendedMapId);
+export const SANDSTORM_EXTENDED_MAP_SET: ReadonlySet<string> = new Set(SANDSTORM_EXTENDED_MAP_IDS);
+
+export const SANDSTORM_MAP_IDS: readonly SandstormMapId[] = SANDSTORM_ALL_MAPS.map((m) => m.id);
 export const SANDSTORM_MAP_SET: ReadonlySet<string> = new Set(SANDSTORM_MAP_IDS);
 export const SANDSTORM_MAPS_BY_ID: Readonly<Record<SandstormMapId, SandstormMapMeta>> =
-  Object.fromEntries(SANDSTORM_MAPS.map((m) => [m.id, m])) as Record<
+  Object.fromEntries(SANDSTORM_ALL_MAPS.map((m) => [m.id, m])) as Record<
     SandstormMapId,
     SandstormMapMeta
   >;
+
+export function isExtendedSandstormMap(raw: unknown): raw is SandstormExtendedMapId {
+  return typeof raw === 'string' && SANDSTORM_EXTENDED_MAP_SET.has(raw);
+}
 
 // ----------------------------------------------------------------------------
 // 2. Client Modes (10) & Online ArenaGameMode (9)
@@ -498,12 +786,89 @@ export const SANDSTORM_MODES: readonly SandstormModeMeta[] = [
   },
 ] as const;
 
-export const SANDSTORM_CLIENT_MODE_IDS: readonly SandstormClientModeId[] = SANDSTORM_MODES.map(
+export const SANDSTORM_MODES_V9: readonly (SandstormModeMeta & {
+  onlineMode: SandstormV9ModeId;
+  fallbackMode: SandstormClientModeId;
+  enabledByDefault: true;
+})[] = [
+  {
+    id: 'heist',
+    onlineMode: 'heist',
+    name: '战术夺金 · 5v5 劫案',
+    shortName: '战术夺金',
+    group: 'tactical',
+    description: '5v5 争夺物资点与高价值保险箱，携带减速、阵亡掉落并护送至撤离区',
+    accent: '#eab308',
+    isNew: true,
+    defaultMap: 'harbor',
+    fallbackMode: 'comp',
+    enabledByDefault: true,
+  },
+  {
+    id: 'sniper_duel',
+    onlineMode: 'sniper_duel',
+    name: '狙击对决 · 独立规则',
+    shortName: '狙击对决',
+    group: 'tactical',
+    description: '1v1 / 2v2 / 5v5 狙击与近战限定，对称无直视出生池，可选仅盲狙与一击决胜',
+    accent: '#0ea5e9',
+    isNew: true,
+    defaultMap: 'ship',
+    fallbackMode: 'wingman',
+    enabledByDefault: true,
+  },
+  {
+    id: 'domination',
+    onlineMode: 'domination',
+    name: '三点占领 · A/B/C',
+    shortName: '三点占领',
+    group: 'arcade',
+    description: 'A/B/C 据点争夺，双方同在暂停进度、多点加速得分与安全复活检查',
+    accent: '#10b981',
+    isNew: true,
+    defaultMap: 'dust',
+    fallbackMode: 'tdm',
+    enabledByDefault: true,
+  },
+  {
+    id: 'escape',
+    onlineMode: 'escape',
+    name: '感染逃生 · 突围撤离',
+    shortName: '感染逃生',
+    group: 'arcade',
+    description: '人类沿多段路线开机关、等电梯、守防线并限时撤离，感染者绕后追击',
+    accent: '#84cc16',
+    isNew: true,
+    defaultMap: 'biolab',
+    fallbackMode: 'zombie',
+    enabledByDefault: true,
+  },
+  {
+    id: 'prophunt',
+    onlineMode: 'prophunt',
+    name: '捉迷藏 · 道具伪装',
+    shortName: '捉迷藏',
+    group: 'arcade',
+    description: '伪装为场景箱桶桌椅、锁定朝向、定时提示音、猎人误击扣血与终局加速',
+    accent: '#f472b6',
+    isNew: true,
+    defaultMap: 'frost',
+    fallbackMode: 'tdm',
+    enabledByDefault: true,
+  },
+] as const;
+
+export const SANDSTORM_ALL_MODES: readonly SandstormModeMeta[] = [
+  ...SANDSTORM_MODES,
+  ...SANDSTORM_MODES_V9,
+];
+
+export const SANDSTORM_CLIENT_MODE_IDS: readonly SandstormClientModeId[] = SANDSTORM_ALL_MODES.map(
   (m) => m.id,
 );
 export const SANDSTORM_CLIENT_MODE_SET: ReadonlySet<string> = new Set(SANDSTORM_CLIENT_MODE_IDS);
 export const SANDSTORM_MODES_BY_ID: Readonly<Record<SandstormClientModeId, SandstormModeMeta>> =
-  Object.fromEntries(SANDSTORM_MODES.map((m) => [m.id, m])) as Record<
+  Object.fromEntries(SANDSTORM_ALL_MODES.map((m) => [m.id, m])) as Record<
     SandstormClientModeId,
     SandstormModeMeta
   >;
@@ -520,15 +885,139 @@ export const SANDSTORM_ONLINE_MODES: readonly SandstormOnlineModeMeta[] = SANDST
   ...(m.isNew ? { isNew: true } : {}),
 }));
 
+export const SANDSTORM_ALL_ONLINE_MODES: readonly SandstormOnlineModeMeta[] =
+  SANDSTORM_ALL_MODES.filter(
+    (m): m is SandstormModeMeta & { onlineMode: SandstormOnlineModeId } => m.onlineMode !== null,
+  ).map((m) => ({
+    id: m.onlineMode,
+    clientMode: m.id,
+    name: m.name,
+    shortName: m.shortName,
+    group: m.group,
+    accent: m.accent,
+    ...(m.isNew ? { isNew: true } : {}),
+  }));
+
 export const SANDSTORM_ONLINE_MODE_IDS: readonly SandstormOnlineModeId[] =
-  SANDSTORM_ONLINE_MODES.map((m) => m.id);
+  SANDSTORM_ALL_ONLINE_MODES.map((m) => m.id);
 export const SANDSTORM_ONLINE_MODE_SET: ReadonlySet<string> = new Set(SANDSTORM_ONLINE_MODE_IDS);
 export const SANDSTORM_ONLINE_MODES_BY_ID: Readonly<
   Record<SandstormOnlineModeId, SandstormOnlineModeMeta>
-> = Object.fromEntries(SANDSTORM_ONLINE_MODES.map((m) => [m.id, m])) as Record<
+> = Object.fromEntries(SANDSTORM_ALL_ONLINE_MODES.map((m) => [m.id, m])) as Record<
   SandstormOnlineModeId,
   SandstormOnlineModeMeta
 >;
+
+export const SANDSTORM_V9_MODE_SET: ReadonlySet<string> = new Set(
+  SANDSTORM_MODES_V9.map((m) => m.id),
+);
+
+export function isV9ModeId(raw: unknown): raw is SandstormV9ModeId {
+  return typeof raw === 'string' && SANDSTORM_V9_MODE_SET.has(raw);
+}
+
+const SNIPER_DUEL_WEAPONS = new Set<SandstormSniperDuelWeaponId>([
+  'awp',
+  'ssg08',
+  'scar20',
+  'barrett',
+]);
+const SNIPER_DUEL_BLOCKED_MUTATORS = new Set(['pistol', 'sniper', 'scout', 'randomgun']);
+
+export function sanitizeSniperDuelRules(raw: unknown): SandstormSniperDuelRules {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  const rawSize = Number(obj.teamSize);
+  const teamSize: SandstormSniperDuelTeamSize =
+    rawSize === 2 ? 2 : rawSize === 5 ? 5 : 1;
+  const noscopeOnly = obj.noscopeOnly === true;
+  const oneShotKill = obj.oneShotKill === true;
+  const rawWeapon = typeof obj.sniperWeapon === 'string' ? obj.sniperWeapon.trim().toLowerCase() : '';
+  const sniperWeapon: SandstormSniperDuelWeaponId = SNIPER_DUEL_WEAPONS.has(
+    rawWeapon as SandstormSniperDuelWeaponId,
+  )
+    ? (rawWeapon as SandstormSniperDuelWeaponId)
+    : 'awp';
+  return { teamSize, noscopeOnly, oneShotKill, sniperWeapon };
+}
+
+export function validateSniperDuelRoom(
+  mode: unknown,
+  rawRules: unknown,
+  mutators: unknown,
+): string {
+  if (mode !== 'sniper_duel') return '';
+  if (rawRules !== undefined && rawRules !== null) {
+    if (typeof rawRules !== 'object' || Array.isArray(rawRules)) {
+      return '狙击对决规则配置必须为对象';
+    }
+    const obj = rawRules as Record<string, unknown>;
+    if (obj.teamSize !== undefined && obj.teamSize !== 1 && obj.teamSize !== 2 && obj.teamSize !== 5) {
+      return '狙击对决队伍人数仅支持 1v1、2v2 或 5v5';
+    }
+    if (obj.noscopeOnly !== undefined && typeof obj.noscopeOnly !== 'boolean') {
+      return '仅盲狙标识必须为布尔值';
+    }
+    if (obj.oneShotKill !== undefined && typeof obj.oneShotKill !== 'boolean') {
+      return '一击决胜标识必须为布尔值';
+    }
+    if (
+      obj.sniperWeapon !== undefined &&
+      (typeof obj.sniperWeapon !== 'string' ||
+        !SNIPER_DUEL_WEAPONS.has(obj.sniperWeapon.trim().toLowerCase() as SandstormSniperDuelWeaponId))
+    ) {
+      return '狙击对决武器仅支持 awp、ssg08、scar20 或 barrett';
+    }
+  }
+  if (
+    Array.isArray(mutators) &&
+    mutators.some((m) => SNIPER_DUEL_BLOCKED_MUTATORS.has(String(m).trim().toLowerCase()))
+  ) {
+    return '狙击对决为独立规则模式，不可与武器类词条叠加';
+  }
+  return '';
+}
+
+export function formatSniperDuelRuleTags(rules?: Partial<SandstormSniperDuelRules> | null): string[] {
+  const safe = sanitizeSniperDuelRules(rules);
+  const tags: string[] = [`${safe.teamSize}v${safe.teamSize}`, '仅狙击+近战'];
+  if (safe.noscopeOnly) tags.push('仅盲狙');
+  if (safe.oneShotKill) tags.push('一击决胜');
+  return tags;
+}
+
+export function computeRoomActiveRuleTags(input: {
+  mode?: unknown;
+  sniperDuel?: Partial<SandstormSniperDuelRules> | null;
+  sameLoadout?: boolean;
+  extendedKits?: boolean;
+  infiniteNades?: boolean;
+  maxActiveNades?: number;
+}): string[] {
+  const tags: string[] = [];
+  if (input.mode === 'sniper_duel') {
+    tags.push(...formatSniperDuelRuleTags(input.sniperDuel));
+  } else if (input.mode === 'heist') {
+    tags.push('5v5 夺金', '保险箱撤离');
+  } else if (input.mode === 'domination') {
+    tags.push('A/B/C 占领', '多点加速');
+  } else if (input.mode === 'escape') {
+    tags.push('机关撤离', '生化追击');
+  } else if (input.mode === 'prophunt') {
+    tags.push('道具伪装', '误击扣血');
+  }
+  if (input.sameLoadout) {
+    tags.push(input.extendedKits || input.infiniteNades ? '同装扩展 v2' : '同装对决');
+  }
+  if (input.infiniteNades) {
+    const cap = Number.isInteger(input.maxActiveNades)
+      ? Math.max(1, Math.min(SANDSTORM_MAX_ACTIVE_NADES, Number(input.maxActiveNades)))
+      : SANDSTORM_MAX_ACTIVE_NADES;
+    tags.push(`无限投掷(上限${cap})`);
+  }
+  return tags.slice(0, 8);
+}
 
 // ----------------------------------------------------------------------------
 // 3. Mutators (8)

@@ -1,0 +1,318 @@
+{
+  "startedAt": "2026-12-24T05:51:05.002Z",
+  "finishedAt": "2026-12-24T05:52:44.032Z",
+  "globalWindowsSettingsModified": false,
+  "dxgiAdapters": [
+    {
+      "index": 0,
+      "description": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "vendorId": "0x10DE",
+      "deviceId": "0x28E0",
+      "luidHigh": 0,
+      "luidLow": 80049,
+      "dedicatedVramMb": 7956,
+      "flags": "0x0"
+    },
+    {
+      "index": 1,
+      "description": "AMD Radeon(TM) 610M",
+      "vendorId": "0x1002",
+      "deviceId": "0x164E",
+      "luidHigh": 0,
+      "luidLow": 91457,
+      "dedicatedVramMb": 485,
+      "flags": "0x0"
+    },
+    {
+      "index": 2,
+      "description": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "vendorId": "0x10DE",
+      "deviceId": "0x28E0",
+      "luidHigh": 0,
+      "luidLow": 132469,
+      "dedicatedVramMb": 7956,
+      "flags": "0x0"
+    },
+    {
+      "index": 3,
+      "description": "Microsoft Basic Render Driver",
+      "vendorId": "0x1414",
+      "deviceId": "0x008C",
+      "luidHigh": 0,
+      "luidLow": 91360,
+      "dedicatedVramMb": 0,
+      "flags": "0x2"
+    }
+  ],
+  "nvidiaRun": {
+    "args": [
+      "--use-angle=d3d11"
+    ],
+    "vendor": "Google Inc. (NVIDIA)",
+    "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    "confirmedNvidia": true,
+    "maps": [
+      {
+        "mapId": "dust",
+        "vendor": "Google Inc. (NVIDIA)",
+        "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "glError": 0,
+        "skyVisible": true,
+        "timerStart": "10:00",
+        "timerEnd": "9:57",
+        "timerChanged": true,
+        "meanLuma": 149.23,
+        "nonZeroPixels": 2304,
+        "viewport": {
+          "width": 1280,
+          "height": 720,
+          "dpr": 1
+        },
+        "stats": {
+          "frames": 413,
+          "rafHz": 165,
+          "meanMs": 6.061,
+          "p50Ms": 6.1,
+          "p95Ms": 6.2,
+          "p99Ms": 6.2,
+          "minMs": 5.9,
+          "maxMs": 6.2,
+          "jitterStdMs": 0.068,
+          "histogram": {
+            "lt_5ms": 0,
+            "5.0_6.5ms": 413,
+            "6.5_8.0ms": 0,
+            "8.0_12.0ms": 0,
+            "12.0_16.7ms": 0,
+            "gte_16_7ms": 0
+          }
+        },
+        "screenshot": "e05-gpu-nvidia.webp",
+        "screenshotBytes": 102276,
+        "consoleErrors": []
+      },
+      {
+        "mapId": "foundry_factory",
+        "vendor": "Google Inc. (NVIDIA)",
+        "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "glError": 0,
+        "skyVisible": true,
+        "timerStart": "9:59",
+        "timerEnd": "9:56",
+        "timerChanged": true,
+        "meanLuma": 122.42,
+        "nonZeroPixels": 2304,
+        "viewport": {
+          "width": 1280,
+          "height": 720,
+          "dpr": 1
+        },
+        "stats": {
+          "frames": 413,
+          "rafHz": 165,
+          "meanMs": 6.061,
+          "p50Ms": 6.1,
+          "p95Ms": 6.1,
+          "p99Ms": 6.2,
+          "minMs": 5.9,
+          "maxMs": 6.2,
+          "jitterStdMs": 0.061,
+          "histogram": {
+            "lt_5ms": 0,
+            "5.0_6.5ms": 413,
+            "6.5_8.0ms": 0,
+            "8.0_12.0ms": 0,
+            "12.0_16.7ms": 0,
+            "gte_16_7ms": 0
+          }
+        },
+        "screenshot": null,
+        "screenshotBytes": null,
+        "consoleErrors": []
+      },
+      {
+        "mapId": "lost_station",
+        "vendor": "Google Inc. (NVIDIA)",
+        "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "glError": 0,
+        "skyVisible": false,
+        "timerStart": "9:59",
+        "timerEnd": "9:56",
+        "timerChanged": true,
+        "meanLuma": 44.21,
+        "nonZeroPixels": 2304,
+        "viewport": {
+          "width": 1280,
+          "height": 720,
+          "dpr": 1
+        },
+        "stats": {
+          "frames": 413,
+          "rafHz": 165,
+          "meanMs": 6.061,
+          "p50Ms": 6.1,
+          "p95Ms": 6.2,
+          "p99Ms": 6.2,
+          "minMs": 5.7,
+          "maxMs": 6.4,
+          "jitterStdMs": 0.07,
+          "histogram": {
+            "lt_5ms": 0,
+            "5.0_6.5ms": 413,
+            "6.5_8.0ms": 0,
+            "8.0_12.0ms": 0,
+            "12.0_16.7ms": 0,
+            "gte_16_7ms": 0
+          }
+        },
+        "screenshot": null,
+        "screenshotBytes": null,
+        "consoleErrors": []
+      }
+    ]
+  },
+  "amdAttempts": [
+    {
+      "label": "d3d11+adapter-luid-dec",
+      "args": [
+        "--use-angle=d3d11",
+        "--use-adapter-luid=0,91457"
+      ],
+      "ok": true,
+      "vendor": "Google Inc. (AMD)",
+      "renderer": "ANGLE (AMD, AMD Radeon(TM) 610M (0x0000164E) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "boundAmd": true
+    }
+  ],
+  "amdRun": {
+    "selectedBy": "d3d11+adapter-luid-dec",
+    "args": [
+      "--use-angle=d3d11",
+      "--use-adapter-luid=0,91457"
+    ],
+    "vendor": "Google Inc. (AMD)",
+    "renderer": "ANGLE (AMD, AMD Radeon(TM) 610M (0x0000164E) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    "confirmedAmd": true,
+    "maps": [
+      {
+        "mapId": "dust",
+        "vendor": "Google Inc. (AMD)",
+        "renderer": "ANGLE (AMD, AMD Radeon(TM) 610M (0x0000164E) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "glError": 0,
+        "skyVisible": true,
+        "timerStart": "10:00",
+        "timerEnd": "9:57",
+        "timerChanged": true,
+        "meanLuma": 177.8,
+        "nonZeroPixels": 2304,
+        "viewport": {
+          "width": 1280,
+          "height": 720,
+          "dpr": 1
+        },
+        "stats": {
+          "frames": 109,
+          "rafHz": 43.55,
+          "meanMs": 22.964,
+          "p50Ms": 24.2,
+          "p95Ms": 30.3,
+          "p99Ms": 30.4,
+          "minMs": 6,
+          "maxMs": 42.5,
+          "jitterStdMs": 4.576,
+          "histogram": {
+            "lt_5ms": 0,
+            "5.0_6.5ms": 2,
+            "6.5_8.0ms": 0,
+            "8.0_12.0ms": 0,
+            "12.0_16.7ms": 0,
+            "gte_16_7ms": 107
+          }
+        },
+        "screenshot": "e05-gpu-amd.webp",
+        "screenshotBytes": 107098,
+        "consoleErrors": []
+      },
+      {
+        "mapId": "foundry_factory",
+        "vendor": "Google Inc. (AMD)",
+        "renderer": "ANGLE (AMD, AMD Radeon(TM) 610M (0x0000164E) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "glError": 0,
+        "skyVisible": true,
+        "timerStart": "9:59",
+        "timerEnd": "9:56",
+        "timerChanged": true,
+        "meanLuma": 135.86,
+        "nonZeroPixels": 2304,
+        "viewport": {
+          "width": 1280,
+          "height": 720,
+          "dpr": 1
+        },
+        "stats": {
+          "frames": 109,
+          "rafHz": 43.23,
+          "meanMs": 23.131,
+          "p50Ms": 24.2,
+          "p95Ms": 30.3,
+          "p99Ms": 42.4,
+          "minMs": 6,
+          "maxMs": 78.8,
+          "jitterStdMs": 7.538,
+          "histogram": {
+            "lt_5ms": 0,
+            "5.0_6.5ms": 3,
+            "6.5_8.0ms": 0,
+            "8.0_12.0ms": 0,
+            "12.0_16.7ms": 0,
+            "gte_16_7ms": 106
+          }
+        },
+        "screenshot": null,
+        "screenshotBytes": null,
+        "consoleErrors": []
+      },
+      {
+        "mapId": "lost_station",
+        "vendor": "Google Inc. (AMD)",
+        "renderer": "ANGLE (AMD, AMD Radeon(TM) 610M (0x0000164E) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "glError": 0,
+        "skyVisible": false,
+        "timerStart": "9:59",
+        "timerEnd": "9:57",
+        "timerChanged": true,
+        "meanLuma": 45.04,
+        "nonZeroPixels": 2304,
+        "viewport": {
+          "width": 1280,
+          "height": 720,
+          "dpr": 1
+        },
+        "stats": {
+          "frames": 108,
+          "rafHz": 43.04,
+          "meanMs": 23.233,
+          "p50Ms": 24.2,
+          "p95Ms": 30.2,
+          "p99Ms": 42.4,
+          "minMs": 6,
+          "maxMs": 78.8,
+          "jitterStdMs": 8.309,
+          "histogram": {
+            "lt_5ms": 0,
+            "5.0_6.5ms": 3,
+            "6.5_8.0ms": 0,
+            "8.0_12.0ms": 0,
+            "12.0_16.7ms": 2,
+            "gte_16_7ms": 103
+          }
+        },
+        "screenshot": null,
+        "screenshotBytes": null,
+        "consoleErrors": []
+      }
+    ]
+  },
+  "amdCrossVendorVerified": true,
+  "honestBoundaryNote": "Both NVIDIA GeForce RTX 4060 Laptop GPU and AMD Radeon 610M were bound and verified per-process without modifying global Windows GPU settings."
+}

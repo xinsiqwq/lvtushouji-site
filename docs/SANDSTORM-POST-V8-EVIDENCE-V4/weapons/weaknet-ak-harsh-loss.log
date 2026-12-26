@@ -1,0 +1,9 @@
+=== SANDSTORM Weak-Net Regression Bench (PASS) ===
+Seed:      19542  |  Preset: harsh-loss
+Transport: up=110ms down=65ms jitter=±55ms loss=15.0% reorder=18.0% dup=15.0% disconnect=2200ms+900ms (measuredRTT=188ms)
+FirstShot: host=1125ms client=1093.75ms delta=31.25ms
+FinalAmmo: host=22 client=22 diff=0
+PosCorr:   count=8 avg=1.9194m max=5.8967m finalDrift=0.0006m
+Events:    duplicatesApplied=0 suppressed=4 (kills=1, medals=1, breakables=1)
+Packets:   sent=654 delivered=544 dropped=176 (blackout=112) reordered=390 duplicated=81 retransmits=10
+Checks:    firstShotRecorded=OK shotsFired=OK finalAmmoConverged=OK zeroDuplicateEvents=OK breakablesSynced=OK positionCorrectionBounded=OK reconnectRecovered=OK

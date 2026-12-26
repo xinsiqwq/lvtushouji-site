@@ -668,6 +668,7 @@ export type ArenaMatchPlayerStat = {
   headshots: number;
   damage: number;
   score: number;
+  mvps?: number;
   userId?: string;
   rankId?: string;
   verified?: boolean;
@@ -683,6 +684,8 @@ export type ArenaMatchRecord = {
   scoreRed: number;
   scoreBlue: number;
   mvpName: string;
+  mvpActorId?: string | null;
+  mvpUserId?: string | null;
   mvpKills: number;
   mvpDeaths: number;
   mvpHeadshots: number;
@@ -704,6 +707,8 @@ export type ArenaSubmitMatchRequest = {
   scoreRed: number;
   scoreBlue: number;
   mvpName: string;
+  mvpActorId?: string | null;
+  mvpUserId?: string | null;
   mvpKills: number;
   mvpDeaths: number;
   mvpHeadshots: number;

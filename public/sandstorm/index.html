@@ -22,10 +22,15 @@
   <div id="testFireBanner" class="hidden" role="status"></div>
   <div id="medalBanner" class="hidden" aria-live="polite"></div>
 
-  <!-- 准星下方换弹进度条 / 投掷力度胶囊 / 场景交互提示 -->
+  <!-- 准星下方换弹进度条 / 投掷力度胶囊 / 场景交互提示 / 拾取确认提示 -->
   <div id="reloadBar" class="hidden"></div>
   <div id="nadeThrowPill" class="hidden"></div>
   <div id="contextPrompt" class="hidden" aria-live="polite"></div>
+  <div id="pickupToast" class="hidden" role="status" aria-live="polite">
+    <span class="pt-badge" data-r="badge">已装备</span>
+    <strong class="pt-name" data-r="name"></strong>
+    <span class="pt-skin hidden" data-r="skin"></span>
+  </div>
 
   <!-- 左上：雷达 2.0 + 经济 + 网络图（流式堆叠零碰撞） -->
   <div id="topleft">
@@ -47,7 +52,17 @@
   <!-- 顶部比分与计时 -->
   <div id="topbar">
     <div class="side ct"><div class="alive" id="aliveCT"></div><div class="score" id="scoreCT">0</div></div>
-    <div id="timerBox"><div id="timer">1:55</div><div id="bombIcon" class="hidden">C4</div></div>
+    <div id="timerBox">
+      <div id="bombRingWrap" class="hidden" aria-hidden="true">
+        <svg class="bomb-ring-svg" viewBox="0 0 44 44">
+          <circle class="bomb-ring-bg" cx="22" cy="22" r="18"></circle>
+          <circle class="bomb-ring-fg" id="bombRingArc" cx="22" cy="22" r="18" stroke-dasharray="113.097" stroke-dashoffset="0"></circle>
+        </svg>
+        <span class="bomb-ring-crit hidden" id="bombRingCrit">临界</span>
+      </div>
+      <div id="timer">1:55</div>
+      <div id="bombIcon" class="hidden">C4</div>
+    </div>
     <div class="side t"><div class="score" id="scoreT">0</div><div class="alive" id="aliveT"></div></div>
   </div>
   <div id="timeoutBanner" class="hidden" role="status" aria-live="polite">
@@ -58,9 +73,11 @@
   </div>
   <div id="arBar" class="hidden"></div>
 
-  <!-- 异变生化模式专属 HUD / 星际跑酷 HUD 3.0 / 3D I Wanna 机关反馈 -->
+  <!-- 异变生化模式专属 HUD / 星际跑酷 HUD 3.0 / Batch 5 模式专属条 / 3D I Wanna 机关反馈 -->
   <div id="zombieHud" class="hidden"></div>
   <div id="parkourHud" class="hidden"></div>
+  <div id="modeV9Hud" class="hidden" role="region" aria-label="玩法模式专属状态"></div>
+  <div id="lowGravZoneBadge" class="hidden" role="status" aria-live="polite">低重力区 0.42g</div>
   <div id="iwannaToast" class="hidden" aria-live="polite"></div>
   <div id="iwannaDeath" class="hidden" role="status" aria-live="assertive"></div>
 
@@ -77,9 +94,59 @@
       </div>
       <div class="rp-challenge" id="rpChallenge"></div>
       <div class="rp-badges" id="rpBadges"></div>
-      <div class="rp-keys">T 30s挑战 · M 跟枪训练 · H 抛物线 · N 复投上颗雷 · J 动/静靶 · K 弹着 · L 清屏</div>
+      <div class="rp-cs" id="rpCounterStrafe">
+        <div class="rp-cs-head">
+          <span class="rp-cs-title">急停十枪训练</span>
+          <div class="rp-cs-btns">
+            <button type="button" class="mini" data-cs-act="toggle" id="btnCsToggle">开始 (U)</button>
+            <button type="button" class="mini" data-cs-act="reset" id="btnCsReset">重置</button>
+          </div>
+        </div>
+        <div class="rp-cs-stats" id="rpCsStats">按 U 开始 10 枪急停采样</div>
+        <div class="rp-cs-log" id="rpCsLog"></div>
+      </div>
+      <div class="rp-nb" id="rpNadeBookmarks">
+        <div class="rp-cs-head">
+          <span class="rp-cs-title">投掷书签 (T04)</span>
+          <button type="button" class="mini" data-nb-act="save" id="btnNbSave">保存点位</button>
+        </div>
+        <div class="rp-nb-list" id="rpNadeBmList"></div>
+      </div>
+      <div class="rp-v9" id="rpWeaponsV9">
+        <div class="rp-cs-head">
+          <span class="rp-cs-title">候选武器验证台 (W01–W08)</span>
+          <button type="button" class="mini primary" data-v9-act="compare-w01" id="btnW01Compare">W01 对比</button>
+        </div>
+        <div class="rp-v9-grid" id="rpWeaponsV9List"></div>
+      </div>
+      <div class="rp-keys">T 30s挑战 · M 跟枪 · U 急停十枪 · H 抛物线 · N 复投 · J 动/静靶 · K 弹着 · L 清屏</div>
     </div>
     <div id="radioFeed" aria-live="polite"></div>
+  </div>
+
+  <!-- T01 回防训练局内快捷栏（同局重试 / 重新随机 / 结算提前或超时秒数） -->
+  <div id="retakeTrainBar" class="hidden" role="region" aria-label="回防训练控制栏">
+    <div class="rtb-meta" id="rtbMeta"></div>
+    <div class="rtb-outcome hidden" id="rtbOutcome"></div>
+    <div class="rtb-actions">
+      <button type="button" class="mini primary" data-rt-act="retry" id="btnRtRetry">同局重试</button>
+      <button type="button" class="mini" data-rt-act="rerand" id="btnRtRerand">重新随机</button>
+      <button type="button" class="mini" data-rt-act="editor" id="btnRtOpenEditor">回防配置</button>
+    </div>
+  </div>
+
+  <!-- T05 投掷跟随小窗 PiP（严格仅在练习/靶场启用） -->
+  <div id="nadePipWrap" class="hidden" role="region" aria-label="投掷跟随小窗">
+    <div class="np-head">
+      <span class="np-title" id="nadePipTitle">投掷跟随 · 练习专属</span>
+      <span class="np-bounces" id="nadePipBounces">反弹 0</span>
+      <button type="button" class="mini np-close" data-np-act="close" id="btnNpClose" aria-label="关闭投掷小窗">✕</button>
+    </div>
+    <div class="np-viewport" id="nadePipViewport"></div>
+    <div class="np-foot">
+      <span class="np-delta" id="nadePipDelta">等待落点…</span>
+      <button type="button" class="mini" data-np-act="replay" id="btnNpReplay">落点回放</button>
+    </div>
   </div>
 
   <div id="center"></div>
@@ -96,7 +163,7 @@
 
   <div id="weaponbar"></div>
   <div id="ammobox">
-    <div class="ammo-top"><span id="fireMode" class="hidden"></span><div id="wname">AK-47</div></div>
+    <div class="ammo-top"><span id="v9WeaponBadge" class="hidden"></span><span id="fireMode" class="hidden"></span><div id="wname">AK-47</div></div>
     <div><span id="mag">30</span><span id="reserve">/ 90</span></div>
   </div>
 
@@ -144,6 +211,129 @@
 <div id="buymenu" class="hidden"></div>
 <div id="vcursor" class="hidden"></div>
 
+<!-- ============ R01 回合雷达时间轴复盘抽屉 ============ -->
+<div id="replayTimelineModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="rtlTitle">
+  <div class="panel wide rtl-panel">
+    <div class="rtl-head">
+      <div class="rtl-head-left">
+        <h2 id="rtlTitle" class="ptitle" style="margin:0">回合雷达时间轴</h2>
+        <span id="rtVisBadge" class="rtl-vis-badge fog">本人合法视野（局内）</span>
+      </div>
+      <div class="rtl-head-right">
+        <label for="rtRoundSelect" class="visually-hidden">选择回合</label>
+        <select id="rtRoundSelect" class="sselect rtl-round-sel"></select>
+        <button type="button" id="btnRtClose" class="mini">关闭</button>
+      </div>
+    </div>
+    <div class="rtl-body">
+      <div class="rtl-canvas-col">
+        <canvas id="rtRadarCanvas" width="420" height="420"></canvas>
+        <div class="rtl-controls">
+          <button type="button" class="mini" id="btnRtPrevKf" data-rtl-act="prev">⏮ 关键帧</button>
+          <button type="button" class="mini primary" id="btnRtPlay" data-rtl-act="play">▶ 播放</button>
+          <button type="button" class="mini" id="btnRtNextKf" data-rtl-act="next">关键帧 ⏭</button>
+          <input type="range" id="rtScrub" min="0" max="100" step="0.1" value="0" aria-label="时间轴进度">
+          <span id="rtTimeLabel" class="rtl-time">0.0s / 0.0s</span>
+        </div>
+      </div>
+      <div class="rtl-side-col">
+        <div class="rtl-sec-title">关键事件节点</div>
+        <div id="rtEventList" class="rtl-event-list"></div>
+        <div class="rtl-sec-title">道具贡献统计 (R02)</div>
+        <div id="rtUtilSummary" class="rtl-util-summary"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ T01 回防训练编辑器弹窗 ============ -->
+<div id="retakeEditorModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="retakeEdTitle">
+  <div class="panel wide rte-panel">
+    <div class="rtl-head">
+      <h2 id="retakeEdTitle" class="ptitle" style="margin:0">回防训练编辑器 (T01)</h2>
+      <button type="button" id="btnRteClose" class="mini">关闭</button>
+    </div>
+    <div class="rte-grid" id="rteFormBody">
+      <div class="rte-field">
+        <span>包点 Site</span>
+        <div class="seg" id="rteSite">
+          <button type="button" data-rte="site" data-v="A" class="on">A 点</button>
+          <button type="button" data-rte="site" data-v="B">B 点</button>
+        </div>
+      </div>
+      <div class="rte-field">
+        <span>攻守阵营</span>
+        <div class="seg" id="rteSide">
+          <button type="button" data-rte="playerSide" data-v="CT" class="on">回防 CT</button>
+          <button type="button" data-rte="playerSide" data-v="T">守包 T</button>
+        </div>
+      </div>
+      <div class="rte-field">
+        <span>残局人数</span>
+        <div class="seg" id="rteScenario">
+          <button type="button" data-rte="scenario" data-v="1v2" class="on">1v2</button>
+          <button type="button" data-rte="scenario" data-v="1v3">1v3</button>
+        </div>
+      </div>
+      <div class="rte-field">
+        <label for="rteTimeLeft">C4 剩余时间 (<b id="rteTimeVal">28s</b>)</label>
+        <input type="range" id="rteTimeLeft" min="10" max="40" step="1" value="28">
+      </div>
+      <div class="rte-field">
+        <label class="lbchk" for="rteDefuseKit"><input type="checkbox" id="rteDefuseKit" checked><span>携带拆弹器 (5s 拆除)</span></label>
+      </div>
+      <div class="rte-field">
+        <label for="rteLoadout">装备配置</label>
+        <select id="rteLoadout" class="sselect">
+          <option value="rifle">步枪标配 (AK/M4)</option>
+          <option value="awp">狙击配置 (AWP)</option>
+          <option value="force">强起配置 (冲锋/半甲)</option>
+          <option value="eco">手枪局 (沙鹰/P250)</option>
+        </select>
+      </div>
+      <div class="rte-field">
+        <label for="rteSpawnPreset">出生点预设</label>
+        <select id="rteSpawnPreset" class="sselect">
+          <option value="auto">自动推荐</option>
+          <option value="entry_1">主通道突破 (Entry 1)</option>
+          <option value="entry_2">副通道协防 (Entry 2)</option>
+          <option value="flank">绕后夹击 (Flank)</option>
+        </select>
+      </div>
+      <div class="rte-field">
+        <label for="rteSeed">复现种子 Seed</label>
+        <div class="rte-seed-row">
+          <input type="number" id="rteSeed" min="1" max="4294967295" value="202601">
+          <button type="button" class="mini" id="btnRteRandSeed">随机种子</button>
+        </div>
+      </div>
+    </div>
+    <div class="rte-note">训练模式独立于正式战绩、天梯分与生涯成就。</div>
+    <div class="row-actions">
+      <button type="button" id="btnRteApplyOnly" class="mini">仅保存配置</button>
+      <button type="button" id="btnRteStart" class="primary">应用并开始回防训练</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ W01 靶场定量对比弹窗（MK14 DMR vs SCAR-20 / AWP） ============ -->
+<div id="w01CompareModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="w01CmpTitle">
+  <div class="panel wide w01-cmp-panel">
+    <div class="rtl-head">
+      <h2 id="w01CmpTitle" class="ptitle" style="margin:0">W01 可变倍率精确步枪 · 靶场同场定量对比</h2>
+      <button type="button" id="btnW01CmpClose" class="mini">关闭</button>
+    </div>
+    <div id="w01CompareBody" class="w01-cmp-body"></div>
+    <div class="row-actions">
+      <button type="button" id="btnW01Equip" class="mini">装备 MK14 DMR 实测</button>
+      <button type="button" id="btnW01ToggleBuy" class="mini primary">启用常规购买验证</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ C07 低配静态回退大厅背景层 ============ -->
+<div id="lobbyStaticBackdrop" class="hidden" aria-hidden="true"></div>
+
 <!-- ============ 现代化 5 页签 3D 终端大厅（SANDSTORM v5.0） ============ -->
 <div id="menu" class="hidden">
   <!-- 顶部终端导航栏 -->
@@ -167,6 +357,7 @@
       <button type="button" id="btnGlbPreview" class="tool-btn" title="打开全量 3D GLB 模型与 AI PBR 贴图预览工坊">3D 工坊</button>
       <button type="button" id="btnSettings" class="tool-btn">设置</button>
       <button type="button" id="btnHelp" class="tool-btn">说明</button>
+      <button type="button" id="btnFeedback" class="tool-btn" title="反馈问题并自动附带实时诊断状态 (F8)">问题反馈</button>
       <button type="button" id="btnReturnArcade" class="tool-btn arcade-btn">返回游乐场</button>
       <!-- 兼容 net.js Lobby.init() 与旧版测试选择器的隐藏触发器 -->
       <button type="button" id="btnNet" class="hidden" aria-hidden="true" tabindex="-1">云端联机</button>
@@ -197,10 +388,18 @@
 
       <div class="deploy-sec">
         <div class="deploy-sec-head">
-          <span class="sec-kicker">TACTICAL THEATER · 10 张地图</span>
+          <span class="sec-kicker">TACTICAL THEATER · 19 张地图</span>
           <span class="sec-hint">点击地图实时切换大厅背景光影</span>
         </div>
         <div class="map-grid" id="optMap" role="group" aria-label="战术地图"></div>
+      </div>
+
+      <div class="deploy-sec" id="optWeatherRow">
+        <div class="deploy-sec-head">
+          <span class="sec-kicker">WEATHER PRESET · 6 套动态天气</span>
+          <span class="sec-hint weather-hint" id="optWeatherHint">标准竞技已锁定默认天气</span>
+        </div>
+        <div class="weather-pills" id="optWeatherPresets" role="group" aria-label="地图天气预设"></div>
       </div>
 
       <div class="deploy-sec" id="optMutRow">
@@ -217,6 +416,7 @@
         <div class="opt" id="optGravRow"><span class="opt-lbl">重力环境</span><div class="seg" id="optGrav" role="group" aria-label="重力环境"><button type="button" data-v="0" class="on" aria-pressed="true">标准 1.0g</button><button type="button" data-v="1" class="mars-pill" aria-pressed="false">火星 0.48g</button></div></div>
       </div>
 
+      <div id="lobbyDashboardSummary" class="lobby-dash-summary" aria-label="当前装备与近期战绩速览"></div>
       <div id="careerBar" class="career-bar" aria-label="个人生涯统计"></div>
 
       <div class="deploy-cta-bar">
@@ -231,9 +431,11 @@
     <!-- 右侧 3D 干员展台微控制浮层 -->
     <div id="showcaseControls" class="showcase-controls">
       <div id="showcaseWepLabel" class="showcase-wep-label"></div>
+      <div id="showcaseSquadStrip" class="showcase-squad-strip hidden" aria-label="同台组队成员"></div>
       <div class="showcase-btns">
         <button type="button" id="btnShowcaseCycleWep" class="mini">切换武器</button>
         <button type="button" id="btnShowcaseToggleTeam" class="mini">切换 CT/T</button>
+        <button type="button" id="btnShowcaseInspect" class="mini">检视武器</button>
         <button type="button" id="btnShowcaseSpin" class="mini">360° 旋转</button>
       </div>
     </div>
@@ -295,8 +497,12 @@
             <div class="cc-pills" id="cloudCreateModes"></div>
           </div>
           <div class="cc-sec">
-            <span class="cc-lbl">战场地图（10 张地图）</span>
+            <span class="cc-lbl">战场地图（19 张地图）</span>
             <div class="cc-pills" id="cloudCreateMaps"></div>
+          </div>
+          <div class="cc-sec" id="cloudWeatherRow">
+            <span class="cc-lbl">天气预设（F08） <span id="cloudWeatherHint" class="weather-hint">标准竞技锁定默认</span></span>
+            <div class="cc-pills" id="cloudCreateWeather"></div>
           </div>
           <div class="cc-sec">
             <span class="cc-lbl">混搭词条（8 款）</span>
@@ -326,6 +532,9 @@
   <section id="tabHall" class="term-panel tab-panel-full hidden" role="tabpanel" aria-label="战绩荣誉殿堂">
     <div id="tabHallBody" class="term-scroll-body"></div>
   </section>
+
+  <!-- C07 好友上线与邀请侧边提示栈（可关闭、去重） -->
+  <aside id="friendToastStack" class="friend-toast-stack" aria-live="polite" aria-label="好友上线与邀请提示"></aside>
 </div>
 
 <!-- ============ 云端联机房间弹窗（net.js Lobby 控制，保留全部原生 ID） ============ -->
@@ -445,6 +654,7 @@
     <button type="button" id="btnPauseArmory">军械工坊 3.0</button>
     <button type="button" id="btnPauseSettings">设置</button>
     <button type="button" id="btnPauseHelp">操作说明</button>
+    <button type="button" id="btnPauseFeedback">问题反馈 (F8)</button>
     <button type="button" id="btnQuit">退出到主菜单</button>
     <button type="button" id="btnPauseReturnArcade">返回火星游乐场</button>
     <div class="hint" id="pauseHint" aria-live="polite"></div>
@@ -499,18 +709,122 @@
       </div>
     </div>
     <div class="arm-bottom">
-      <div class="arm-customize-bar">
-        <div class="arm-wear-ctl">
-          <label for="armWearRange">磨损度 Float</label>
-          <input type="range" id="armWearRange" min="0" max="0.75" step="0.01" value="0.08">
-          <span id="armWearVal" class="arm-wear-val">0.08 · 崭新出厂</span>
+      <div class="arm-subtabs" id="armSubTabs" role="tablist" aria-label="军械工坊自定义功能">
+        <button type="button" role="tab" class="mini on" data-asub="skins" aria-selected="true">涂装与挂件</button>
+        <button type="button" role="tab" class="mini" data-asub="stickers" aria-selected="false">贴纸编辑器 (C01)</button>
+        <button type="button" role="tab" class="mini" data-asub="nametag" aria-selected="false">武器铭牌 (C02)</button>
+        <button type="button" role="tab" class="mini" data-asub="gloves" aria-selected="false">独立手套 (C03)</button>
+        <button type="button" role="tab" class="mini" data-asub="reactive" aria-selected="false">动态涂装与惯性 (C05)</button>
+        <button type="button" role="tab" class="mini" data-asub="loadouts" aria-selected="false">个人装备预设 (C06)</button>
+      </div>
+      <div id="armPanelSkins" class="arm-subpanel">
+        <div class="arm-customize-bar">
+          <div class="arm-wear-ctl">
+            <label for="armWearRange">磨损度 Float</label>
+            <input type="range" id="armWearRange" min="0" max="0.75" step="0.01" value="0.08">
+            <span id="armWearVal" class="arm-wear-val">0.08 · 崭新出厂</span>
+          </div>
+          <div class="arm-charms-wrap">
+            <span class="arm-charms-lbl">3D 挂件</span>
+            <div class="arm-charms" id="armCharms" role="group" aria-label="3D 战术挂件"></div>
+          </div>
         </div>
-        <div class="arm-charms-wrap">
-          <span class="arm-charms-lbl">3D 挂件</span>
-          <div class="arm-charms" id="armCharms" role="group" aria-label="3D 战术挂件"></div>
+        <div class="arm-skins" id="armSkins" aria-label="武器皮肤"></div>
+      </div>
+
+      <!-- C01 武器贴纸编辑器 -->
+      <div id="armPanelStickers" class="arm-subpanel hidden" role="tabpanel" aria-label="武器贴纸编辑器">
+        <div class="arm-v9-row">
+          <div class="arm-v9-slots" id="armStickerSlots" role="group" aria-label="贴纸槽位"></div>
+          <span id="armStickerOpticFlag" class="arm-optic-flag safe">镜心安全区：正常（未遮挡瞄具中心）</span>
+          <div class="arm-v9-btns">
+            <button type="button" id="btnArmStickerRemove" class="mini">移除本槽</button>
+            <button type="button" id="btnArmStickerCancel" class="mini">取消草稿</button>
+            <button type="button" id="btnArmStickerSave" class="mini primary">保存贴纸</button>
+          </div>
+        </div>
+        <div class="arm-v9-catalog" id="armStickerCatalog" role="group" aria-label="可选贴纸图样"></div>
+        <div class="arm-v9-sliders">
+          <label>X <input type="range" id="armStickerX" min="-0.85" max="0.85" step="0.01" value="0"></label>
+          <label>Y <input type="range" id="armStickerY" min="-0.55" max="0.55" step="0.01" value="0"></label>
+          <label>缩放 <input type="range" id="armStickerScale" min="0.4" max="1.8" step="0.05" value="1"></label>
+          <label>旋转 <input type="range" id="armStickerRot" min="-180" max="180" step="5" value="0"></label>
+          <label>刮磨 (0–4) <input type="range" id="armStickerScrape" min="0" max="4" step="1" value="0"></label>
         </div>
       </div>
-      <div class="arm-skins" id="armSkins" aria-label="武器皮肤"></div>
+
+      <!-- C02 自定义武器铭牌 -->
+      <div id="armPanelNameTag" class="arm-subpanel hidden" role="tabpanel" aria-label="自定义武器铭牌">
+        <div class="arm-v9-row">
+          <label for="armNameTagInput" class="arm-v9-lbl">武器铭牌（1–20 字符，支持中文，纯文本安全展示）</label>
+          <input type="text" id="armNameTagInput" maxlength="20" spellcheck="false" autocomplete="off" placeholder="输入自定义武器名称，例如：赤沙龙魂">
+          <button type="button" id="btnArmNameTagSave" class="mini primary">保存铭牌</button>
+          <button type="button" id="btnArmNameTagClear" class="mini">清除铭牌</button>
+        </div>
+        <div class="arm-v9-row arm-nt-preview-row">
+          <span class="arm-v9-lbl">纯文本铭牌预览：</span>
+          <strong id="armNameTagPreview" class="arm-nt-plaque">未设置铭牌</strong>
+          <span id="armNameTagMsg" class="hint" aria-live="polite"></span>
+        </div>
+      </div>
+
+      <!-- C03 独立手套饰品 -->
+      <div id="armPanelGloves" class="arm-subpanel hidden" role="tabpanel" aria-label="独立手套饰品">
+        <div class="arm-v9-row">
+          <div class="seg" id="armGloveTeam" role="group" aria-label="手套阵营搭配">
+            <button type="button" data-gteam="CT" class="on">CT 阵营手套</button>
+            <button type="button" data-gteam="T">T 阵营手套</button>
+          </div>
+          <div class="arm-wear-ctl">
+            <label for="armGloveWear">手套磨损</label>
+            <input type="range" id="armGloveWear" min="0" max="0.75" step="0.01" value="0.12">
+            <span id="armGloveWearVal" class="arm-wear-val">0.12 · 略有磨损</span>
+          </div>
+        </div>
+        <div class="arm-v9-catalog" id="armGloveList" role="group" aria-label="可选手套款式"></div>
+      </div>
+
+      <!-- C05 动态涂装与挂件换弹惯性 -->
+      <div id="armPanelReactive" class="arm-subpanel hidden" role="tabpanel" aria-label="动态涂装与挂件惯性">
+        <div class="arm-v9-row">
+          <span class="arm-v9-lbl">动态反应涂装（随单回合击杀 / 残局状态递进，回合结束自动恢复默认）</span>
+          <button type="button" id="btnArmCharmInertia" class="mini primary">预览挂件换弹惯性</button>
+        </div>
+        <div class="arm-v9-catalog" id="armReactiveSkins" role="group" aria-label="动态涂装列表"></div>
+        <div class="arm-v9-row">
+          <span class="arm-v9-lbl">预览阶段：</span>
+          <div class="seg" id="armReactiveStages" role="group" aria-label="动态涂装预览阶段">
+            <button type="button" data-rstage="0" class="on">阶段 0 · 默认</button>
+            <button type="button" data-rstage="1">阶段 1 · 首杀</button>
+            <button type="button" data-rstage="2">阶段 2 · 连杀</button>
+            <button type="button" data-rstage="3">阶段 3 · 残局炽热</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- C06 个人装备预设（按 CT/T 与模式） -->
+      <div id="armPanelLoadouts" class="arm-subpanel hidden" role="tabpanel" aria-label="个人装备预设">
+        <div class="arm-v9-row">
+          <strong class="arm-v9-title">个人装备预设（按 CT/T 与模式）</strong>
+          <span class="hint">区别于云端房间规则预设 · 跨设备云同步，未解锁或移除物品自动安全回退</span>
+        </div>
+        <div class="arm-v9-row">
+          <div class="seg" id="armLoadoutTeam" role="group" aria-label="预设阵营">
+            <button type="button" data-lteam="CT" class="on">CT 阵营</button>
+            <button type="button" data-lteam="T">T 阵营</button>
+          </div>
+          <div class="seg" id="armLoadoutMode" role="group" aria-label="预设模式分组">
+            <button type="button" data-lmode="default" class="on">通用默认</button>
+            <button type="button" data-lmode="comp">竞技爆破</button>
+            <button type="button" data-lmode="tdm">死斗热手</button>
+            <button type="button" data-lmode="fun">娱乐模式</button>
+          </div>
+          <button type="button" id="btnArmLoadoutSave" class="mini primary">保存当前外观至此预设</button>
+          <button type="button" id="btnArmLoadoutApply" class="mini">载入此预设预览</button>
+        </div>
+        <div id="armLoadoutSummary" class="arm-loadout-summary"></div>
+      </div>
+
       <div class="arm-actions">
         <span class="hint" id="armStatus" aria-live="polite"></span>
         <button type="button" id="btnArmResetSkins" class="mini danger-ghost">重置全部皮肤</button>
@@ -572,6 +886,166 @@
   </div>
 </div>
 
+<!-- ============ E07 问题反馈与实时状态诊断上报弹窗 (F8) ============ -->
+<div id="feedbackModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="fbTitle">
+  <div class="panel wide fb-panel">
+    <div class="fb-head">
+      <div>
+        <h2 id="fbTitle" class="ptitle">问题反馈 · 实时状态采集</h2>
+        <div class="fb-sub">自动抓取当前局内/联机/渲染真实状态（已做敏感信息脱敏），支持一键上报或离线导出</div>
+      </div>
+      <button type="button" id="btnFbClose" class="fb-close-btn" aria-label="关闭问题反馈窗口">✕</button>
+    </div>
+
+    <div id="fbSuccess" class="fb-success hidden" role="status" aria-live="polite">
+      <div class="fb-success-main">
+        <span class="fb-success-tag">上报成功</span>
+        <span>反馈编号：<code id="fbReportId"></code></span>
+        <button type="button" id="btnFbCopyId" class="fb-mini-btn">复制编号</button>
+      </div>
+      <div id="fbSuccessMeta" class="fb-success-meta"></div>
+    </div>
+
+    <form id="fbForm" class="fb-form" novalidate>
+      <div class="fb-grid-2">
+        <label class="fb-field" for="fbCategory">
+          <span>问题分类 *</span>
+          <select id="fbCategory" name="category" required>
+            <option value="render_flicker">画面闪烁 / 渲染异常</option>
+            <option value="net_sync">联机同步 / 掉线延迟</option>
+            <option value="gameplay_bug" selected>玩法逻辑 / 武器异常</option>
+            <option value="controls_stuck">按键卡死 / 视角锁定</option>
+            <option value="audio_ui">音频 / HUD 界面</option>
+            <option value="performance">帧率卡顿 / 性能</option>
+            <option value="other">其他问题</option>
+          </select>
+        </label>
+        <label class="fb-field" for="fbSeverity">
+          <span>严重程度 *</span>
+          <select id="fbSeverity" name="severity" required>
+            <option value="low">低（轻微体验）</option>
+            <option value="medium" selected>中（影响对局）</option>
+            <option value="high">高（严重故障）</option>
+            <option value="critical">紧急（崩溃 / 无法游玩）</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="fb-field" for="fbSummary">
+        <span>问题摘要（2～120 字）*</span>
+        <input id="fbSummary" name="summary" type="text" maxlength="120" required autocomplete="off" placeholder="例如：重连后地面出现已拾取的残留 AK-47 / 某地图地板偶发闪烁">
+      </label>
+
+      <div class="fb-grid-2">
+        <label class="fb-field" for="fbDescription">
+          <span>详细描述（选填，最多 2000 字）</span>
+          <textarea id="fbDescription" name="description" rows="3" maxlength="2000" placeholder="描述发生时的表现、频率或预期行为…"></textarea>
+        </label>
+        <label class="fb-field" for="fbRepro">
+          <span>复现步骤（选填，最多 1500 字）</span>
+          <textarea id="fbRepro" name="reproSteps" rows="3" maxlength="1500" placeholder="1. 进入…&#10;2. 操作…&#10;3. 触发异常…"></textarea>
+        </label>
+      </div>
+
+      <div class="fb-diag-box">
+        <div class="fb-diag-top">
+          <div class="fb-diag-title">实时运行状态快照</div>
+          <div class="fb-diag-tools">
+            <label class="fb-shot-toggle" for="fbIncludeShot">
+              <input id="fbIncludeShot" type="checkbox" checked>
+              <span>附带截图</span>
+            </label>
+            <button type="button" id="btnFbRefresh" class="fb-mini-btn">刷新状态</button>
+            <button type="button" id="btnFbTogglePreview" class="fb-mini-btn" aria-expanded="false" aria-controls="fbPreviewBody">展开实时 JSON</button>
+          </div>
+        </div>
+        <div id="fbStateChips" class="fb-chips"></div>
+        <div class="fb-diag-meta-row">
+          <span id="fbStateSize" class="fb-meta-txt"></span>
+        </div>
+
+        <div id="fbShotDropzone" class="fb-shot-dropzone" aria-label="问题截图上传区，支持选择本地图片、Ctrl+V 粘贴或拖拽上传">
+          <input type="file" id="fbShotFile" accept="image/png,image/jpeg,image/webp" class="visually-hidden">
+          <div class="fb-shot-bar">
+            <div class="fb-shot-actions">
+              <button type="button" id="btnFbCaptureCanvas" class="fb-mini-btn">抓取游戏画面</button>
+              <button type="button" id="btnFbUploadShot" class="fb-mini-btn">选择本地图片</button>
+              <button type="button" id="btnFbClearShot" class="fb-mini-btn" disabled>清除截图</button>
+            </div>
+            <span id="fbShotSource" class="fb-shot-badge hidden"></span>
+          </div>
+          <div class="fb-shot-body">
+            <div id="fbShotPreviewWrap" class="fb-shot-wrap hidden">
+              <img id="fbShotImg" alt="当前反馈截图压缩预览">
+            </div>
+            <span id="fbShotMeta" class="fb-meta-txt">未附带截图 · 可点击「抓取游戏画面」「选择本地图片」，或直接 Ctrl+V 粘贴 / 拖拽 PNG、JPG、WebP</span>
+          </div>
+          <div id="fbShotHint" class="fb-meta-txt">原图上限 20 MiB，自动压缩编码为 Data URL（含头上限 360 KiB / 368,640 字符，对应解码后图像约 270 KiB；客户端压缩目标 &lt;= 340 KiB Data URL / 约 255 KiB 图像字节）</div>
+        </div>
+
+        <div id="fbPreviewBody" class="fb-preview-body hidden">
+          <pre id="fbStatePreview" class="fb-json-pre"></pre>
+        </div>
+      </div>
+
+      <div id="fbStatus" class="fb-status" role="status" aria-live="polite"></div>
+
+      <div class="fb-actions">
+        <div class="fb-actions-left">
+          <button type="button" id="btnFbCopyJson">复制诊断 JSON</button>
+          <button type="button" id="btnFbDownloadJson">下载诊断文件</button>
+        </div>
+        <div class="fb-actions-right">
+          <button type="button" id="btnFbCancel">取消</button>
+          <button type="submit" id="btnFbSubmit" class="primary">上传反馈</button>
+        </div>
+      </div>
+    </form>
+
+    <div id="fbHistoryWrap" class="fb-history hidden">
+      <div class="fb-hist-title">本机最近提交记录</div>
+      <div id="fbHistoryList" class="fb-hist-list"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ C08 对局富媒体加载页（零人为延迟，就绪即隐，绝不暴露敌方出生点） ============ -->
+<div id="matchLoadingOverlay" class="hidden" role="status" aria-live="polite" aria-label="对局加载界面">
+  <div class="ml-shell">
+    <div class="ml-hero">
+      <div id="mlMapVisual" class="ml-map-visual">
+        <img id="mlMapImg" class="ml-map-img hidden" alt="当前战术地图实景预览">
+        <div id="mlMapFallback" class="ml-map-fallback">
+          <span id="mlModeBadge" class="ml-mode-badge">5v5 爆破竞技</span>
+          <h2 id="mlMapTitle" class="ml-map-title">炽沙小镇</h2>
+          <div id="mlMapEn" class="ml-map-en">DUST TOWN</div>
+          <p id="mlMapDesc" class="ml-map-desc"></p>
+        </div>
+      </div>
+      <div class="ml-minimap-card">
+        <div class="ml-sec-title">战术平面图 · 包点与我方允许出生区</div>
+        <canvas id="mlMinimapCanvas" width="220" height="220"></canvas>
+        <div id="mlMinimapLegend" class="ml-minimap-legend">仅显示我方出生区与包点 · 敌方坐标已加密隐藏</div>
+      </div>
+    </div>
+    <div class="ml-mid">
+      <div class="ml-roster-col">
+        <div class="ml-sec-title ct">反恐精英 CT</div>
+        <div id="mlRosterCT" class="ml-roster-list"></div>
+      </div>
+      <div id="mlPersonalCard" class="ml-personal-card"></div>
+      <div class="ml-roster-col">
+        <div class="ml-sec-title t">恐怖分子 T</div>
+        <div id="mlRosterT" class="ml-roster-list"></div>
+      </div>
+    </div>
+    <div class="ml-foot">
+      <span class="ml-tip-kicker">战术提示</span>
+      <span id="mlTipText" class="ml-tip-text"></span>
+    </div>
+  </div>
+</div>
+
 <!-- ============ 载入 ============ -->
 <div id="loading">
   <div class="logo">沙暴行动</div>
@@ -599,13 +1073,22 @@
 <script src="js/audio.js"></script>
 <script src="js/textures.js"></script>
 <script src="js/skins.js"></script>
+<script src="js/cosmetics-v9.js"></script>
 <script src="js/gunsmith.js"></script>
 <script src="js/optics.js"></script>
+<script src="js/qol-tactics.js"></script>
+<script src="js/training-counterstrafe.js"></script>
+<script src="js/adaptive-gfx.js"></script>
+<script src="js/env-destruct-doors.js"></script>
+<script src="js/volumetric-util.js"></script>
+<script src="js/weather-presets.js"></script>
 <script src="js/world.js"></script>
 <script src="js/map.js"></script>
 <script src="js/maps-v5.js"></script>
+<script src="js/maps-v9.js"></script>
 <script src="js/nav.js"></script>
 <script src="js/weapons.js"></script>
+<script src="js/weapons-v9.js"></script>
 <script src="js/gltf-models.js"></script>
 <script src="js/models.js"></script>
 <script src="js/effects.js"></script>
@@ -616,6 +1099,11 @@
 <script src="js/contracts.js"></script>
 <script src="js/parkour.js"></script>
 <script src="js/modes-fun.js"></script>
+<script src="js/modes-v9.js"></script>
+<script src="js/replay-timeline.js"></script>
+<script src="js/achievements-v9.js"></script>
+<script src="js/training-retake.js"></script>
+<script src="js/training-nades.js"></script>
 <script src="js/killcam-mvp.js"></script>
 <script src="js/perf-diag.js"></script>
 <script src="js/touch-hud.js"></script>
@@ -623,6 +1111,7 @@
 <script src="js/lobby-ui.js"></script>
 <script src="js/net.js"></script>
 <script src="js/game.js"></script>
+<script src="js/feedback.js"></script>
 <script src="js/main.js"></script>
 </body>
 </html>

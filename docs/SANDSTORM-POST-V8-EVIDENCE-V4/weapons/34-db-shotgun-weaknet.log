@@ -1,0 +1,23 @@
+=== SANDSTORM Post-V8 V3 — W02 db_shotgun 4-Preset Weak-Net Audit (seed=19542) ===
+Overall: PASS
+
+--- 1. Host vs Client Recoil Multiplier Parity (deterministic RNG=0.5) ---
+  Single-Barrel: host(pellets=9, cd=0.28s, punchP=4.715) vs client(pellets=9, cd=0.28s, punchP=4.715) ratio=1x parity=OK
+  Double-Barrel: host(pellets=18, cd=0.48s, punchP=7.30825) vs client(pellets=18, cd=0.48s, punchP=7.30825) ratio=1x parity=OK
+  Note: Host and Client double-barrel recoil multipliers match 1:1 (1.55x)
+
+--- 2. W01–W08 Default Buy Menu & Switch Audit ---
+  W01 mk14_dmr        slot=1 price=3650 entOnly=false regDefault=false menu(comp/tdm/range)=0/0/0 buyState(comp/tdm/range)=0/0/1
+  W02 db_shotgun      slot=1 price=1450 entOnly=false regDefault=false menu(comp/tdm/range)=0/0/0 buyState(comp/tdm/range)=0/0/1
+  W03 lever_rifle     slot=1 price=2400 entOnly=false regDefault=false menu(comp/tdm/range)=0/0/0 buyState(comp/tdm/range)=0/0/1
+  W04 mp5sd           slot=1 price=1500 entOnly=false regDefault=false menu(comp/tdm/range)=0/0/0 buyState(comp/tdm/range)=0/0/1
+  W05 riot_shield     slot=1 price=1800 entOnly=true  regDefault=false menu(comp/tdm/range)=0/1/1 buyState(comp/tdm/range)=0/1/1
+  W06 crossbow        slot=1 price=2850 entOnly=false regDefault=false menu(comp/tdm/range)=0/0/0 buyState(comp/tdm/range)=0/0/1
+  W07 flare_gun       slot=2 price=800  entOnly=true  regDefault=false menu(comp/tdm/range)=0/1/1 buyState(comp/tdm/range)=0/1/1
+  W08 throwing_knife  slot=3 price=600  entOnly=false regDefault=false menu(comp/tdm/range)=0/0/0 buyState(comp/tdm/range)=0/0/1
+
+--- 3. 4-Preset Weak-Net Simulation Results (128Hz) ---
+  [clean      ] PASS | shots H/C=4/4 (single=2, double=2) | shell0->1->2=true | midReloadInt=true | switchInt=true | finalAmmo H=2/18 C=2/18 | posCorr count=0 max=0m drift=0.0005m | sounds=[shot_db_shotgun,step_sand,shot_db_shotgun_double,deploy]
+  [wifi-jitter] PASS | shots H/C=4/4 (single=2, double=2) | shell0->1->2=true | midReloadInt=true | switchInt=true | finalAmmo H=2/18 C=2/18 | posCorr count=0 max=0m drift=0.0005m | sounds=[shot_db_shotgun,step_sand,shot_db_shotgun_double,deploy]
+  [cellular   ] PASS | shots H/C=5/6 (single=2, double=3) | shell0->1->2=true | midReloadInt=true | switchInt=true | finalAmmo H=2/16 C=2/16 | posCorr count=3 max=4.7501m drift=0.0004m | sounds=[shot_db_shotgun,step_sand,shot_db_shotgun_double,deploy]
+  [harsh-loss ] PASS | shots H/C=5/6 (single=2, double=3) | shell0->1->2=true | midReloadInt=true | switchInt=true | finalAmmo H=2/16 C=2/16 | posCorr count=20 max=6.515m drift=0.0004m | sounds=[shot_db_shotgun,step_sand,shot_db_shotgun_double,deploy]

@@ -257,6 +257,18 @@ class World {
     this.breakables = [];
     this.breakableById = new Map();
     this.onBreakableShatter = null;
+    this.onBreakableStage = null;
+    this.chandeliers = [];
+    this.chandelierById = new Map();
+    this.doors = [];
+    this.doorById = new Map();
+    this.doorRound = 0;
+    this.onDoorToggle = null;
+    this.surfaceZones = [];
+    this.microProps = [];
+    this.microPropById = new Map();
+    this.propRound = 0;
+    this._envLastVisualTick = -1;
     this.movingPlatforms = [];
     this.movingPlatformById = new Map();
     this.crumbleTiles = [];
@@ -282,7 +294,7 @@ class World {
     this.cell = cell; this.min = minXZ; this.n = Math.ceil((maxXZ - minXZ) / cell);
     this.grid = null; this.stamp = 1; this.marks = null;
     this.tr = { frac: 1, nx: 0, ny: 0, nz: 0, startSolid: false, box: null, isSurf: false };
-    this.rh = { t: 0, nx: 0, ny: 0, nz: 0, box: null, breakableId: null, isSurf: false };
+    this.rh = { t: 0, nx: 0, ny: 0, nz: 0, box: null, breakableId: null, doorId: null, propId: null, isSurf: false };
     this.tmp = [];
     this._surfRes = { hit: false, normal: { x: 0, y: 1, z: 0 }, nx: 0, ny: 1, nz: 0, isSurf: false, walkable: false, surf: null, penetration: 0 };
     this._segOut = { d2: 0, sy: 0, tx: 0, ty: 0, tz: 0, interior: false };
@@ -626,17 +638,22 @@ class World {
     return null;
   }
 
-  // ---------------- Breakable: 可击碎钢化玻璃 / 通风口百叶栅栏 ----------------
+  // ---------------- Breakable: 可击碎钢化玻璃 / 木门木板 / 通风口百叶栅栏（F02 分阶段破坏） ----------------
   addBreakable(def) {
     if (!def) return null;
-    const id = def.id || ('brk_' + this.breakables.length);
+    const id = def.id === undefined ? 'brk_' + this.breakables.length : def.id;
+    // 与 ArenaRoomDO.BREAKABLE_ID_RE 保持一致，拒绝重复注册以免留下无主碰撞盒。
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,48}$/.test(id) || this.breakableById.has(id)) return null;
     const mn = _W5_MATH.toArr3(def.min);
     const mx = _W5_MATH.toArr3(def.max);
     const minX = Math.min(mn[0], mx[0]), maxX = Math.max(mn[0], mx[0]);
     const minY = Math.min(mn[1], mx[1]), maxY = Math.max(mn[1], mx[1]);
     const minZ = Math.min(mn[2], mx[2]), maxZ = Math.max(mn[2], mx[2]);
-    const kind = def.kind === 'vent' ? 'vent' : 'glass';
-    const maxHp = def.hp != null ? Math.max(1, Number(def.hp)) : (kind === 'vent' ? 50 : 30);
+    const kind = def.kind === 'vent' ? 'vent' : def.kind === 'wood' ? 'wood' : 'glass';
+    const visualKind = def.visualKind || null;
+    const maxHp = def.hp != null ? Math.max(1, Number(def.hp)) : (kind === 'wood' ? 75 : kind === 'vent' ? 50 : 30);
+    const defaultMaxStage = (visualKind === 'lamp') ? 1 : (kind === 'glass' || kind === 'wood') ? 2 : 1;
+    const maxStage = def.maxStage != null ? Math.max(1, Math.min(2, Math.round(Number(def.maxStage)))) : defaultMaxStage;
     const box = this.add(minX, minY, minZ, maxX, maxY, maxZ, kind, {
       breakableId: id,
       noDecal: kind === 'glass',
@@ -658,9 +675,16 @@ class World {
       hp: maxHp,
       maxHp,
       kind,
+      visualKind,
+      stage: 0,
+      maxStage,
       broken: false,
+      holes: [],
+      _holeMeshes: [],
+      chandelierId: def.chandelierId || null,
       box,
       mesh: def.mesh || null,
+      crackedMesh: def.crackedMesh || null,
       brokenMesh: def.brokenMesh || null,
     };
     this.breakables.push(br);
@@ -673,29 +697,50 @@ class World {
   }
 
   damageBreakable(id, dmg, hitPoint, hitNormal) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.damageBreakable === 'function') {
+      return EnvInteract.damageBreakable(this, id, dmg, hitPoint, hitNormal);
+    }
     const br = this.breakableById.get(id);
-    if (!br) return { broken: false, breakable: null };
-    if (br.broken) return { broken: false, alreadyBroken: true, breakable: br };
+    if (!br) return { broken: false, stageChanged: false, prevStage: 0, stage: 0, maxStage: 1, breakable: null };
+    const maxS = br.maxStage != null ? br.maxStage : 1;
+    const prevStage = br.stage || 0;
+    if (br.broken || prevStage >= maxS) {
+      return { broken: false, alreadyBroken: true, stageChanged: false, prevStage, stage: prevStage, maxStage: maxS, breakable: br };
+    }
     const amount = Math.max(0, Number(dmg) || 0);
     br.hp = Math.max(0, br.hp - amount);
-    if (br.hp <= 0) {
-      br.broken = true;
-      br.box.disabled = true;
-      if (br.mesh) br.mesh.visible = false;
-      if (br.brokenMesh) br.brokenMesh.visible = true;
-      if (typeof this.onBreakableShatter === 'function') {
-        try {
-          this.onBreakableShatter(br, hitPoint || br.center, hitNormal || { x: 0, y: 1, z: 0 });
-        } catch (e) { /* keep physics resilient */ }
-      }
-      return { broken: true, breakable: br };
+    let nextStage = prevStage;
+    if (br.hp <= 0) nextStage = maxS;
+    else if (maxS >= 2 && br.hp <= br.maxHp * 0.58) nextStage = Math.max(prevStage, 1);
+    if (br.kind === 'wood' && nextStage < maxS && amount > 0 && br.holes.length < 12) {
+      const hp = hitPoint || br.center;
+      const hn = hitNormal || { x: 0, y: 0, z: 1 };
+      br.holes.push({ x: hp.x || 0, y: hp.y || 0, z: hp.z || 0, nx: hn.x || 0, ny: hn.y || 0, nz: hn.z || 1, cosmeticOnly: true });
     }
-    return { broken: false, breakable: br };
+    const stageChanged = nextStage !== prevStage;
+    const becameBroken = nextStage >= maxS;
+    br.stage = nextStage;
+    br.broken = becameBroken;
+    br.box.disabled = becameBroken;
+    if (br.mesh) br.mesh.visible = !becameBroken;
+    if (br.crackedMesh) br.crackedMesh.visible = (!becameBroken && nextStage >= 1);
+    if (br.brokenMesh) br.brokenMesh.visible = becameBroken;
+    if (stageChanged && typeof this.onBreakableStage === 'function') {
+      try { this.onBreakableStage(br, prevStage, nextStage, hitPoint || br.center, hitNormal || { x: 0, y: 1, z: 0 }); } catch (e) { /* resilient */ }
+    }
+    if (becameBroken && typeof this.onBreakableShatter === 'function') {
+      try {
+        this.onBreakableShatter(br, hitPoint || br.center, hitNormal || { x: 0, y: 1, z: 0 });
+      } catch (e) { /* keep physics resilient */ }
+    }
+    return { broken: becameBroken, stageChanged, prevStage, stage: nextStage, maxStage: maxS, breakable: br };
   }
 
   damageBreakablesInRadius(pos, radius, maxDmg = 140) {
     const shattered = [];
-    if (!this.breakables.length || !pos || !(radius > 0)) return shattered;
+    if (!pos || !(radius > 0)) return shattered;
+    this.impulseChandeliersInRadius(pos, radius * 1.25, Math.max(2.5, maxDmg * 0.032));
+    if (!this.breakables.length) return shattered;
     const px = Array.isArray(pos) ? pos[0] : pos.x;
     const py = Array.isArray(pos) ? pos[1] : pos.y;
     const pz = Array.isArray(pos) ? pos[2] : pos.z;
@@ -716,15 +761,32 @@ class World {
     return shattered;
   }
 
-  resetBreakables() {
+  resetBreakables(round = 0) {
+    this.breakableRound = round;
     this._padCooldowns.clear();
     for (let i = 0; i < this.breakables.length; i++) {
       const br = this.breakables[i];
       br.hp = br.maxHp;
+      br.stage = 0;
       br.broken = false;
       br.box.disabled = false;
-      if (br.mesh) br.mesh.visible = true;
-      if (br.brokenMesh) br.brokenMesh.visible = false;
+      if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.applyBreakableVisualStage === 'function') {
+        EnvInteract.applyBreakableVisualStage(br, 0);
+      } else {
+        if (Array.isArray(br.holes)) br.holes.length = 0;
+        if (br.mesh) br.mesh.visible = true;
+        if (br.crackedMesh) br.crackedMesh.visible = false;
+        if (br.brokenMesh) br.brokenMesh.visible = false;
+      }
+    }
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.resetChandeliers === 'function') {
+      EnvInteract.resetChandeliers(this);
+    } else if (Array.isArray(this.chandeliers)) {
+      for (let i = 0; i < this.chandeliers.length; i++) {
+        const ch = this.chandeliers[i];
+        ch.swayX = ch.swayZ = ch.velX = ch.velZ = 0;
+        if (ch.mesh && ch.mesh.rotation) { ch.mesh.rotation.z = 0; ch.mesh.rotation.x = 0; }
+      }
     }
   }
 
@@ -736,27 +798,327 @@ class World {
     return out;
   }
 
-  syncBrokenBreakables(brokenIds, emitFx = false) {
-    const set = brokenIds instanceof Set ? brokenIds : new Set(Array.isArray(brokenIds) ? brokenIds : []);
+  getBreakableStates() {
+    const out = [];
     for (let i = 0; i < this.breakables.length; i++) {
       const br = this.breakables[i];
-      const shouldBreak = set.has(br.id);
-      if (shouldBreak && !br.broken) {
-        br.hp = 0;
-        br.broken = true;
-        br.box.disabled = true;
-        if (br.mesh) br.mesh.visible = false;
-        if (br.brokenMesh) br.brokenMesh.visible = true;
-        if (emitFx && typeof this.onBreakableShatter === 'function') {
-          try { this.onBreakableShatter(br, br.center, { x: 0, y: 1, z: 0 }); } catch (e) { /* ignore */ }
-        }
-      } else if (!shouldBreak && br.broken) {
-        br.hp = br.maxHp;
-        br.broken = false;
-        br.box.disabled = false;
-        if (br.mesh) br.mesh.visible = true;
-        if (br.brokenMesh) br.brokenMesh.visible = false;
+      if ((br.stage || 0) > 0) out.push({ id: br.id, stage: br.stage, st: br.stage });
+    }
+    return out;
+  }
+
+  exportBreakableStates() {
+    return this.getBreakableStates();
+  }
+
+  // 同回合破损单调累加。WS、P2P 和晚到快照都不能修复已破损物体。
+  beginBreakableRound(round) {
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0 || round < (this.breakableRound || 0)) return false;
+    if (round > (this.breakableRound || 0)) this.resetBreakables(round);
+    return true;
+  }
+
+  mergeBreakableStages(entries, round, emitFx = false) {
+    if ((!Array.isArray(entries) && !(entries instanceof Set)) || !this.beginBreakableRound(round)) return;
+    this.syncBreakableStages(entries, emitFx, true);
+  }
+
+  syncBreakableStages(entries, emitFx = false, additive = false) {
+    const stageMap = new Map();
+    const iter = entries instanceof Set ? Array.from(entries) : (Array.isArray(entries) ? entries : []);
+    for (let i = 0; i < iter.length; i++) {
+      const item = iter[i];
+      if (typeof item === 'string') {
+        const br = this.breakableById.get(item);
+        const maxS = br && br.maxStage != null ? br.maxStage : 2;
+        stageMap.set(item, Math.max(stageMap.get(item) || 0, maxS));
+      } else if (item && typeof item === 'object' && typeof item.id === 'string') {
+        const br = this.breakableById.get(item.id);
+        const maxS = br && br.maxStage != null ? br.maxStage : 2;
+        const rawSt = item.stage != null ? item.stage : item.st;
+        const st = (rawSt != null && Number.isFinite(Number(rawSt)))
+          ? clamp(Math.round(Number(rawSt)), 0, maxS)
+          : maxS;
+        stageMap.set(item.id, Math.max(stageMap.get(item.id) || 0, st));
       }
+    }
+    for (let i = 0; i < this.breakables.length; i++) {
+      const br = this.breakables[i];
+      const maxS = br.maxStage != null ? br.maxStage : 1;
+      const hasEntry = stageMap.has(br.id);
+      const targetStage = hasEntry ? Math.min(maxS, stageMap.get(br.id)) : 0;
+      if (additive && !hasEntry) continue;
+      if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.applyBreakableStage === 'function') {
+        EnvInteract.applyBreakableStage(this, br.id, targetStage, { emitFx, additive });
+      } else {
+        const prevStage = br.stage || 0;
+        const nextStage = additive ? Math.max(prevStage, targetStage) : targetStage;
+        const isBroken = nextStage >= maxS;
+        br.stage = nextStage;
+        br.broken = isBroken;
+        br.box.disabled = isBroken;
+        br.hp = isBroken ? 0 : (nextStage === 0 ? br.maxHp : Math.min(br.hp, Math.max(1, Math.ceil(br.maxHp * 0.5))));
+        if (br.mesh) br.mesh.visible = !isBroken;
+        if (br.crackedMesh) br.crackedMesh.visible = (!isBroken && nextStage >= 1);
+        if (br.brokenMesh) br.brokenMesh.visible = isBroken;
+        if (nextStage === 0 && Array.isArray(br.holes)) br.holes.length = 0;
+        if (emitFx && nextStage > prevStage) {
+          if (typeof this.onBreakableStage === 'function') {
+            try { this.onBreakableStage(br, prevStage, nextStage, br.center, { x: 0, y: 1, z: 0 }); } catch (e) { /* ignore */ }
+          }
+          if (isBroken && prevStage < maxS && typeof this.onBreakableShatter === 'function') {
+            try { this.onBreakableShatter(br, br.center, { x: 0, y: 1, z: 0 }); } catch (e) { /* ignore */ }
+          }
+        }
+      }
+    }
+  }
+
+  mergeBrokenBreakables(ids, round, emitFx = false) {
+    this.mergeBreakableStages(ids, round, emitFx);
+  }
+
+  syncBrokenBreakables(brokenIds, emitFx = false, additive = false) {
+    this.syncBreakableStages(brokenIds, emitFx, additive);
+  }
+
+  // ---------------- F02 Chandeliers / F03 Doors / F04 SurfaceZones / F05 MicroProps ----------------
+  addChandelier(def) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.registerChandelier === 'function') {
+      return EnvInteract.registerChandelier(this, def);
+    }
+    if (!def) return null;
+    const id = def.id || ('ch_' + this.chandeliers.length);
+    if (this.chandelierById.has(id)) return null;
+    const pv = _W5_MATH.toArr3(def.pivot || def.pos, [0, 3.0, 0]);
+    const ch = {
+      id,
+      pivot: { x: pv[0], y: pv[1], z: pv[2] },
+      armLen: def.armLen != null ? Math.max(0.25, Number(def.armLen)) : 0.75,
+      swayX: 0, swayZ: 0, velX: 0, velZ: 0,
+      maxAngle: def.maxAngle != null ? Number(def.maxAngle) : 0.58,
+      stiffness: def.stiffness != null ? Number(def.stiffness) : 11.5,
+      damping: def.damping != null ? Number(def.damping) : 2.1,
+      mesh: def.mesh || null,
+      breakableId: def.breakableId || null,
+    };
+    this.chandeliers.push(ch);
+    this.chandelierById.set(id, ch);
+    return ch;
+  }
+
+  impulseChandelier(idOrPos, impulseVec, radius) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.impulseChandelier === 'function') {
+      return EnvInteract.impulseChandelier(this, idOrPos, impulseVec, radius);
+    }
+    return 0;
+  }
+
+  impulseChandeliersInRadius(pos, radius, power) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.onExplosionChandeliers === 'function') {
+      return EnvInteract.onExplosionChandeliers(this, pos, radius, power);
+    }
+    return 0;
+  }
+
+  addDoor(def) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.registerDoor === 'function') {
+      return EnvInteract.registerDoor(this, def);
+    }
+    return null;
+  }
+
+  getDoor(id) {
+    return id ? (this.doorById.get(id) || null) : null;
+  }
+
+  toggleDoor(doorId, actorPos, opts) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.toggleDoor === 'function') {
+      return EnvInteract.toggleDoor(this, doorId, actorPos, opts);
+    }
+    return { ok: false, changed: false, doorId, door: null };
+  }
+
+  findInteractableDoor(eyePos, dir, maxDist = 2.8) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.findInteractableDoor === 'function') {
+      return EnvInteract.findInteractableDoor(this, eyePos, dir, maxDist);
+    }
+    return null;
+  }
+
+  findNearbyDoor(eyePos, dir, maxDist = 2.8) {
+    return this.findInteractableDoor(eyePos, dir, maxDist);
+  }
+
+  exportDoorStates() {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.exportDoorStates === 'function') {
+      return EnvInteract.exportDoorStates(this);
+    }
+    return [];
+  }
+
+  getDoorStates() {
+    return this.exportDoorStates();
+  }
+
+  applyDoorStates(list, opts) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.applyDoorStates === 'function') {
+      return EnvInteract.applyDoorStates(this, list, opts);
+    }
+    return 0;
+  }
+
+  syncDoorStates(list, opts) {
+    return this.applyDoorStates(list, opts);
+  }
+
+  beginDoorRound(round) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.beginDoorRound === 'function') {
+      return EnvInteract.beginDoorRound(this, round);
+    }
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0 || round < (this.doorRound || 0)) return false;
+    if (round > (this.doorRound || 0)) this.resetDoors(round);
+    return true;
+  }
+
+  resetDoors(round) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.resetDoors === 'function') {
+      EnvInteract.resetDoors(this, round);
+    } else if (round != null && Number.isSafeInteger(round) && round >= 0) {
+      this.doorRound = round;
+    }
+  }
+
+  addSurfaceZone(def) {
+    if (!def) return null;
+    const mn = _W5_MATH.toArr3(def.min, [0, -0.5, 0]);
+    const mx = _W5_MATH.toArr3(def.max, [1, 0.2, 1]);
+    const zone = {
+      id: def.id || ('sz_' + this.surfaceZones.length),
+      surface: def.surface || 'water',
+      minX: Math.min(mn[0], mx[0]), maxX: Math.max(mn[0], mx[0]),
+      minY: Math.min(mn[1], mx[1]), maxY: Math.max(mn[1], mx[1]),
+      minZ: Math.min(mn[2], mx[2]), maxZ: Math.max(mn[2], mx[2]),
+      waterLevel: def.waterLevel != null ? Number(def.waterLevel) : Math.max(mn[1], mx[1]),
+    };
+    this.surfaceZones.push(zone);
+    return zone;
+  }
+
+  getSurfaceType(x, y, z) {
+    let px = x, py = y, pz = z;
+    if (x != null && typeof x === 'object') {
+      if (Array.isArray(x)) { px = Number(x[0]) || 0; py = Number(x[1]) || 0; pz = Number(x[2]) || 0; }
+      else { px = Number(x.x) || 0; py = Number(x.y) || 0; pz = Number(x.z) || 0; }
+    } else {
+      px = Number(px) || 0; py = Number(py) || 0; pz = Number(pz) || 0;
+    }
+    // 1. 显式地表区（浅水/沙滩等）优先判定，确保水面与硬地严格隔离绝不混用
+    for (let i = 0; i < this.surfaceZones.length; i++) {
+      const sz = this.surfaceZones[i];
+      if (px >= sz.minX && px <= sz.maxX && pz >= sz.minZ && pz <= sz.maxZ && py >= sz.minY - 0.35 && py <= sz.maxY + 0.55) {
+        return sz.surface;
+      }
+    }
+    // 2. 从脚下最近承托碰撞盒材质映射标准地表类型
+    if (this.grid) {
+      const list = this.grid[this.ci(pz) * this.n + this.ci(px)];
+      let bestTop = -Infinity;
+      let bestMat = null;
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i];
+        if (b.disabled || b.doorId || b.isCoverProp) continue;
+        if (px < b.minX || px > b.maxX || pz < b.minZ || pz > b.maxZ) continue;
+        if (b.maxY <= py + 0.35 && b.maxY > bestTop && (py - b.maxY) <= 1.35) {
+          bestTop = b.maxY;
+          bestMat = b.mat;
+        }
+      }
+      if (bestMat) {
+        if (bestMat === 'water') return 'water';
+        if (bestMat === 'sand' || bestMat === 'mars_sand' || bestMat === 'sack') return 'sand';
+        if (bestMat === 'snow') return 'snow';
+        if (bestMat === 'ice') return 'ice';
+        if (bestMat === 'wood' || bestMat === 'crate' || bestMat === 'door' || bestMat === 'beam' || bestMat === 'rubber' || bestMat === 'cloth') return 'wood';
+        if (bestMat === 'glass') return 'glass';
+        if (bestMat === 'metal' || bestMat === 'mars_panel' || bestMat === 'ship_deck' || bestMat === 'vent' || bestMat === 'neon' || bestMat === 'paint' || bestMat === 'darkmetal' || bestMat === 'cyber_panel' || bestMat === 'orbital_deck') return 'metal';
+        return 'stone';
+      }
+    }
+    return 'stone';
+  }
+
+  addMicroProp(def) {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.register === 'function') {
+      return EnvInteract.MicroProps.register(this, def);
+    }
+    return null;
+  }
+
+  onBulletHitProp(ray) {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.onBulletHitProp === 'function') {
+      return EnvInteract.MicroProps.onBulletHitProp(this, ray);
+    }
+    return null;
+  }
+
+  impulseProp(idOrRay, impulse, hitPt) {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.impulseProp === 'function') {
+      return EnvInteract.MicroProps.impulseProp(this, idOrRay, impulse, hitPt);
+    }
+    return null;
+  }
+
+  onExplosionProps(center, radius, power, opts) {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.onExplosionProps === 'function') {
+      return EnvInteract.MicroProps.onExplosionProps(this, center, radius, power, opts);
+    }
+    return [];
+  }
+
+  impulsePropsInRadius(center, radius, power, opts) {
+    return this.onExplosionProps(center, radius, power, opts);
+  }
+
+  exportPropStates() {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.exportPropStates === 'function') {
+      return EnvInteract.MicroProps.exportPropStates(this);
+    }
+    return [];
+  }
+
+  getCoverPropStates() {
+    return this.exportPropStates();
+  }
+
+  applyPropStates(list, opts) {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.applyPropStates === 'function') {
+      return EnvInteract.MicroProps.applyPropStates(this, list, opts);
+    }
+    return 0;
+  }
+
+  syncCoverPropStates(list, opts) {
+    return this.applyPropStates(list, opts);
+  }
+
+  beginPropRound(round) {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.beginPropRound === 'function') {
+      return EnvInteract.MicroProps.beginPropRound(this, round);
+    }
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0 || round < (this.propRound || 0)) return false;
+    if (round > (this.propRound || 0)) this.resetMicroProps(round);
+    return true;
+  }
+
+  resetMicroProps(round) {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.reset === 'function') {
+      EnvInteract.MicroProps.reset(this, round);
+    } else if (round != null && Number.isSafeInteger(round) && round >= 0) {
+      this.propRound = round;
     }
   }
 
@@ -986,7 +1348,7 @@ class World {
     return null;
   }
 
-  updateDynamic(dt, time) {
+  updateDynamic(dt, time, actors) {
     const step = Math.max(0, Math.min(0.1, Number(dt) || 0));
     const t = (typeof time === 'number' && Number.isFinite(time)) ? time : (this._dynTime + step);
     this._dynTime = t;
@@ -1071,6 +1433,14 @@ class World {
         l.mesh.position.set(l.baseCenter[0] + ox, l.baseCenter[1] + oy, l.baseCenter[2] + oz);
       }
     }
+
+    // 4. Batch 4 环境交互：动态门平滑开关（含防挤墙安全）、吊灯阻尼摆动与轻量物理道具
+    if (typeof EnvInteract !== 'undefined') {
+      if (typeof EnvInteract.updateDoors === 'function') EnvInteract.updateDoors(this, step, actors);
+      if (typeof EnvInteract.updateChandeliers === 'function') EnvInteract.updateChandeliers(this, step);
+      if (EnvInteract.MicroProps && typeof EnvInteract.MicroProps.update === 'function') EnvInteract.MicroProps.update(this, step);
+      this._envLastVisualTick = t;
+    }
   }
 
   _restoreCrumbleTile(tile) {
@@ -1149,7 +1519,11 @@ class World {
         l.mesh.position.set(l.baseCenter[0] + ox, l.baseCenter[1] + oy, l.baseCenter[2] + oz);
       }
     }
-    if (includeBreakables) this.resetBreakables();
+    if (includeBreakables) {
+      this.resetBreakables();
+      this.resetDoors();
+      this.resetMicroProps();
+    }
   }
 
   // ---------------- v5.2 3D I Wanna 整蛊机关原语 ----------------
@@ -1452,22 +1826,53 @@ class World {
     const id = def.id || ('grav_' + this.gravityZones.length);
     const mn = _W5_MATH.toArr3(def.min);
     const mx = _W5_MATH.toArr3(def.max);
+    const minX = Math.min(mn[0], mx[0]), maxX = Math.max(mn[0], mx[0]);
+    const minY = Math.min(mn[1], mx[1]), maxY = Math.max(mn[1], mx[1]);
+    const minZ = Math.min(mn[2], mx[2]), maxZ = Math.max(mn[2], mx[2]);
+    const rawMul = def.gravityMul != null
+      ? Number(def.gravityMul)
+      : (def.gravityScale != null ? Number(def.gravityScale) : 0.42);
+    const mul = Number.isFinite(rawMul) ? clamp(rawMul, 0.15, 2.0) : 0.42;
+    const label = typeof def.label === 'string' && def.label.trim()
+      ? def.label.trim()
+      : (mul < 0.95 ? `低重力区 ${mul.toFixed(2)}g` : `重力区 ${mul.toFixed(2)}g`);
     const gz = {
       id,
-      minX: Math.min(mn[0], mx[0]), maxX: Math.max(mn[0], mx[0]),
-      minY: Math.min(mn[1], mx[1]), maxY: Math.max(mn[1], mx[1]),
-      minZ: Math.min(mn[2], mx[2]), maxZ: Math.max(mn[2], mx[2]),
-      gravityScale: def.gravityScale != null ? Number(def.gravityScale) : 0.38,
+      minX, maxX, minY, maxY, minZ, maxZ,
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      gravityMul: mul,
+      gravityScale: mul,
+      label,
       mesh: def.mesh || null,
     };
-    this.gravityZones.push(gz);
+    const existingIdx = this.gravityZones.findIndex((z) => z.id === id);
+    if (existingIdx >= 0) this.gravityZones[existingIdx] = gz;
+    else this.gravityZones.push(gz);
     return gz;
   }
 
   getGravityZone(pos, height) {
-    if (!this.gravityZones.length || !pos) return null;
-    const cy = pos.y + (height > 0 ? height * 0.5 : 0.9);
-    const px = pos.x, pz = pos.z;
+    if (!this.gravityZones.length || pos == null) return null;
+    let px = 0, py = 0, pz = 0;
+    let h = height;
+    if (typeof pos === 'number') {
+      px = pos;
+      py = Number(height) || 0;
+      pz = Number(arguments[2]) || 0;
+      h = arguments.length >= 4 ? Number(arguments[3]) || 0 : 0;
+    } else if (Array.isArray(pos)) {
+      px = Number(pos[0]) || 0;
+      py = Number(pos[1]) || 0;
+      pz = Number(pos[2]) || 0;
+      if (h === undefined) h = 1.8;
+    } else {
+      px = Number(pos.x) || 0;
+      py = Number(pos.y) || 0;
+      pz = Number(pos.z) || 0;
+      if (h === undefined) h = 1.8;
+    }
+    const cy = py + (h > 0 ? h * 0.5 : 0);
     for (let i = 0; i < this.gravityZones.length; i++) {
       const gz = this.gravityZones[i];
       if (px >= gz.minX && px <= gz.maxX && cy >= gz.minY && cy <= gz.maxY && pz >= gz.minZ && pz <= gz.maxZ) {
@@ -1475,6 +1880,16 @@ class World {
       }
     }
     return null;
+  }
+
+  getGravityMultiplier(x, y, z, height = 0) {
+    if (!this.gravityZones.length) return 1.0;
+    const gz = (x != null && typeof x === 'object')
+      ? this.getGravityZone(x, y)
+      : this.getGravityZone(Number(x) || 0, Number(y) || 0, Number(z) || 0, Number(height) || 0);
+    if (!gz) return 1.0;
+    const mul = gz.gravityMul != null ? gz.gravityMul : gz.gravityScale;
+    return Number.isFinite(mul) ? mul : 1.0;
   }
 
   _revealInvisibleBlock(fb, fullOpacity = 0.92) {
@@ -1893,9 +2308,177 @@ class World {
     const list = this.query(x - hw, y, z - hw, x + hw, y + h, z + hw, ignoreBreakables);
     for (let i = 0; i < list.length; i++) {
       const b = list[i];
-      if (x - hw < b.maxX - eps && x + hw > b.minX + eps && y < b.maxY - eps && y + h > b.minY + eps && z - hw < b.maxZ - eps && z + hw > b.minZ + eps) return b;
+      if (x - hw < b.maxX - eps && x + hw > b.minX + eps && y < b.maxY - eps && y + h > b.minY + eps && z - hw < b.maxZ - eps && z + hw > b.minZ + eps) {
+        // 摆动中间角的动态门使用精确 2D 门扇线段距离判定，杜绝斜角 AABB 虚空卡人
+        if (b.doorRef && typeof EnvInteract !== 'undefined' && typeof EnvInteract.closestPointOnDoorLeaf2D === 'function') {
+          const d = b.doorRef;
+          const s = Math.abs(Math.sin(d.angle)), c = Math.abs(Math.cos(d.angle));
+          if (s > 0.16 && c > 0.16) {
+            const cp = EnvInteract.closestPointOnDoorLeaf2D(d, d.angle, x, z);
+            if (cp.dist >= hw + d.thickness * 0.5 - eps) continue;
+          }
+        }
+        return b;
+      }
     }
     return null;
+  }
+
+  // 非对称水平半宽碰撞盒(脚底中心 x,y,z；X半宽 hx，Z半宽 hz，高 h)，用于 M05 捉迷藏真实伪装道具碰撞
+  overlapHullXZ(x, y, z, hx, hz, h, eps = 0.0005, ignoreBreakables = false) {
+    const list = this.query(x - hx, y, z - hz, x + hx, y + h, z + hz, ignoreBreakables);
+    const maxH = Math.max(hx, hz);
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      if (x - hx < b.maxX - eps && x + hx > b.minX + eps && y < b.maxY - eps && y + h > b.minY + eps && z - hz < b.maxZ - eps && z + hz > b.minZ + eps) {
+        if (b.doorRef && typeof EnvInteract !== 'undefined' && typeof EnvInteract.closestPointOnDoorLeaf2D === 'function') {
+          const d = b.doorRef;
+          const s = Math.abs(Math.sin(d.angle)), c = Math.abs(Math.cos(d.angle));
+          if (s > 0.16 && c > 0.16) {
+            const cp = EnvInteract.closestPointOnDoorLeaf2D(d, d.angle, x, z);
+            if (cp.dist >= maxH + d.thickness * 0.5 - eps) continue;
+          }
+        }
+        return b;
+      }
+    }
+    return null;
+  }
+
+  traceHullXZ(sx, sy, sz, ex, ey, ez, hx, hz, h) {
+    const r = this.tr;
+    r.frac = 1; r.nx = r.ny = r.nz = 0; r.startSolid = false; r.box = null; r.isSurf = false;
+    const dx = ex - sx, dy = ey - sy, dz = ez - sz;
+    const minX = Math.min(sx, ex) - hx, maxX = Math.max(sx, ex) + hx;
+    const minY = Math.min(sy, ey), maxY = Math.max(sy, ey) + h;
+    const minZ = Math.min(sz, ez) - hz, maxZ = Math.max(sz, ez) + hz;
+    const list = this.query(minX, minY, minZ, maxX, maxY, maxZ);
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      const t = slab(b.minX - hx, b.minY - h, b.minZ - hz, b.maxX + hx, b.maxY, b.maxZ + hz, sx, sy, sz, dx, dy, dz);
+      if (t === Infinity) continue;
+      let tt = t;
+      if (t < 0) {
+        if (S_axis < 0) { r.startSolid = true; continue; }
+        const dAx = S_axis === 0 ? dx : S_axis === 1 ? dy : dz;
+        const depth = -t * Math.abs(dAx);
+        if (depth < 0.002) tt = 0; else { r.startSolid = true; continue; }
+      }
+      if (tt < r.frac) {
+        r.frac = tt; r.box = b; r.isSurf = false;
+        r.nx = S_axis === 0 ? S_sign : 0; r.ny = S_axis === 1 ? S_sign : 0; r.nz = S_axis === 2 ? S_sign : 0;
+      }
+    }
+    if (this.surfs.length) {
+      const hw = Math.max(hx, hz);
+      const cp = this._cpOut;
+      for (let si = 0; si < this.surfs.length; si++) {
+        const sf = this.surfs[si];
+        if (sf.maxX < minX || sf.minX > maxX || sf.maxY < minY || sf.minY > maxY || sf.maxZ < minZ || sf.minZ > maxZ) continue;
+        const tris = sf.tris;
+        for (let ti = 0; ti < tris.length; ti++) {
+          const tri = tris[ti];
+          if (tri.maxX < minX || tri.minX > maxX || tri.maxY < minY || tri.minY > maxY || tri.maxZ < minZ || tri.minZ > maxZ) continue;
+          let nx = tri.nx, ny = tri.ny, nz = tri.nz, td = tri.d;
+          let denom = dx * nx + dy * ny + dz * nz;
+          if (sf.doubleSided && denom > 1e-7) { nx = -nx; ny = -ny; nz = -nz; td = -td; denom = -denom; }
+          if (denom >= -1e-7) continue;
+          const cy = ny >= 0 ? (sy + hw) : (sy + h - hw);
+          const ox = sx - nx * hw;
+          const oy = cy - ny * hw;
+          const oz = sz - nz * hw;
+          const startDist = ox * nx + oy * ny + oz * nz - td;
+          if (startDist < -0.18) continue;
+          const t = startDist <= 0 ? 0 : -startDist / denom;
+          if (t < 0 || t >= r.frac) continue;
+          const hxPt = ox + dx * t, hyPt = oy + dy * t, hzPt = oz + dz * t;
+          _W5_MATH.closestPtOnTri(hxPt, hyPt, hzPt, tri.v0, tri.v1, tri.v2, cp);
+          const ex2 = (hxPt - cp.x) * (hxPt - cp.x) + (hyPt - cp.y) * (hyPt - cp.y) + (hzPt - cp.z) * (hzPt - cp.z);
+          if (ex2 > (hw * 0.72) * (hw * 0.72)) continue;
+          r.frac = t;
+          r.nx = nx; r.ny = ny; r.nz = nz;
+          r.box = sf.proxyBox;
+          r.isSurf = tri.isSlope;
+        }
+      }
+    }
+    return r;
+  }
+
+  unstickXZ(p, hx, hz, h, horizontalOnly = false) {
+    for (let it = 0; it < 4; it++) {
+      const b = this.overlapHullXZ(p.x, p.y, p.z, hx, hz, h, 0.0002);
+      if (!b) {
+        if (this.surfs.length) this.resolveSurfs(p, Math.max(hx, hz), h, null);
+        return true;
+      }
+      const c = horizontalOnly
+        ? [
+            [(p.x + hx) - b.minX, -1, 0, 0], [b.maxX - (p.x - hx), 1, 0, 0],
+            [(p.z + hz) - b.minZ, 0, 0, -1], [b.maxZ - (p.z - hz), 0, 0, 1],
+          ]
+        : [
+            [b.maxY - p.y, 0, 1, 0],
+            [(p.x + hx) - b.minX, -1, 0, 0], [b.maxX - (p.x - hx), 1, 0, 0],
+            [(p.z + hz) - b.minZ, 0, 0, -1], [b.maxZ - (p.z - hz), 0, 0, 1],
+            [(p.y + h) - b.minY, 0, -1, 0],
+          ];
+      if (!horizontalOnly) c[0][0] *= 0.7;
+      let best = c[0];
+      for (const k of c) if (k[0] < best[0]) best = k;
+      const d = (!horizontalOnly && best === c[0] ? best[0] / 0.7 : best[0]) + 0.001;
+      p.x += best[1] * d; p.y += best[2] * d; p.z += best[3] * d;
+    }
+    return false;
+  }
+
+  // 贴墙旋转时的水平安全微推：仅在纯水平面内推离单侧墙体且不穿墙、不出界
+  nudgePropClear(p, hx, hz, h, maxNudge = 0.45, bounds = null) {
+    const insideBounds = (cx, cz) => {
+      if (!bounds) return true;
+      return cx - hx >= bounds.minX - 1e-4 && cx + hx <= bounds.maxX + 1e-4 &&
+        cz - hz >= bounds.minZ - 1e-4 && cz + hz <= bounds.maxZ + 1e-4;
+    };
+    if (!this.overlapHullXZ(p.x, p.y, p.z, hx, hz, h, 0.001) && insideBounds(p.x, p.z)) {
+      return { ok: true, nudged: false, x: p.x, y: p.y, z: p.z };
+    }
+    const cand = { x: p.x, y: p.y, z: p.z };
+    if (bounds) {
+      if (cand.x - hx < bounds.minX) cand.x = bounds.minX + hx;
+      if (cand.x + hx > bounds.maxX) cand.x = bounds.maxX - hx;
+      if (cand.z - hz < bounds.minZ) cand.z = bounds.minZ + hz;
+      if (cand.z + hz > bounds.maxZ) cand.z = bounds.maxZ - hz;
+    }
+    for (let it = 0; it < 4; it++) {
+      const b = this.overlapHullXZ(cand.x, cand.y, cand.z, hx, hz, h, 0.0005);
+      if (!b) break;
+      const pushes = [
+        [(cand.x + hx) - b.minX, -1, 0],
+        [b.maxX - (cand.x - hx), 1, 0],
+        [(cand.z + hz) - b.minZ, 0, -1],
+        [b.maxZ - (cand.z - hz), 0, 1],
+      ];
+      let best = pushes[0];
+      for (let i = 1; i < pushes.length; i++) if (pushes[i][0] < best[0]) best = pushes[i];
+      const dist = Math.max(0, best[0]) + 0.002;
+      cand.x += best[1] * dist;
+      cand.z += best[2] * dist;
+      if (bounds) {
+        if (cand.x - hx < bounds.minX) cand.x = bounds.minX + hx;
+        if (cand.x + hx > bounds.maxX) cand.x = bounds.maxX - hx;
+        if (cand.z - hz < bounds.minZ) cand.z = bounds.minZ + hz;
+        if (cand.z + hz > bounds.maxZ) cand.z = bounds.maxZ - hz;
+      }
+    }
+    const disp = Math.hypot(cand.x - p.x, cand.z - p.z);
+    if (disp > maxNudge + 1e-4) return { ok: false, reason: 'nudge_too_far' };
+    if (!insideBounds(cand.x, cand.z)) return { ok: false, reason: 'out_of_bounds' };
+    if (this.overlapHullXZ(cand.x, cand.y, cand.z, hx, hz, h, 0.0005)) return { ok: false, reason: 'still_blocked' };
+    const probeY = p.y + Math.min(0.35, h * 0.5);
+    if (disp > 0.01 && typeof this.clear === 'function' && !this.clear(p.x, probeY, p.z, cand.x, probeY, cand.z)) {
+      return { ok: false, reason: 'wall_between' };
+    }
+    return { ok: true, nudged: disp > 1e-5, x: cand.x, y: cand.y, z: cand.z };
   }
 
   traceHull(sx, sy, sz, ex, ey, ez, hw, h) {
@@ -1986,7 +2569,7 @@ class World {
   // 射线：返回最近命中 {t,nx,ny,nz,box,breakableId,isSurf}；skipRamp 用于烘焙/贴花
   raycast(ox, oy, oz, dx, dy, dz, maxDist, out, skipRamp) {
     const r = out || this.rh;
-    r.box = null; r.breakableId = null; r.isSurf = false;
+    r.box = null; r.hitMaterial = null; r.breakableId = null; r.doorId = null; r.propId = null; r.isSurf = false;
     const cell = this.cell, n = this.n, min = this.min;
     const st = ++this.stamp, mk = this.marks;
     let cx = this.ci(ox), cz = this.ci(oz);
@@ -2041,7 +2624,10 @@ class World {
     } else {
       r.nx = ba === 0 ? bs : 0; r.ny = ba === 1 ? bs : 0; r.nz = ba === 2 ? bs : 0;
     }
+    r.hitMaterial = bb.mat === 'glass' ? 'glass' : (MATS[bb.mat]?.fx || 'stone');
     r.breakableId = bb.breakableId || null;
+    r.doorId = bb.doorId || null;
+    r.propId = bb.propId || null;
     r.isSurf = !!bb.isSurf;
     return r;
   }
@@ -2080,7 +2666,7 @@ class World {
     for (let i = 0; i < list.length; i++) {
       const b = list[i];
       if (b.disabled) continue;
-      if (ignoreBreakables && b.breakableId) continue;
+      if (ignoreBreakables && (b.breakableId || b.doorId || b.isCoverProp)) continue;
       if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ && b.maxY <= maxY + 1e-4 && b.maxY > best) best = b.maxY;
     }
     return best;
@@ -2093,7 +2679,7 @@ class World {
     for (let i = 0; i < list.length; i++) {
       const b = list[i];
       if (b.disabled) continue;
-      if (ignoreBreakables && b.breakableId) continue;
+      if (ignoreBreakables && (b.breakableId || b.doorId || b.isCoverProp)) continue;
       if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) continue;
       const top = b.maxY;
       // 去重：距离小于 0.15m 的高度合并取最高

@@ -1,0 +1,5 @@
+#01 {"generated":[{"t":"snd","n":"ping","p":[12,1,6],"o":{"vol":0.72,"ref":6,"maxDist":34},"s":1,"srcId":1,"propHint":1,"ht":0},{"t":"prophunt_hint","id":1,"srcId":1,"maxDist":34,"p":[12,1,6],"ht":0},{"t":"snd","n":"ping","p":[12,0,12],"o":{"vol":0.72,"ref":6,"maxDist":34},"s":2,"srcId":2,"propHint":1,"ht":0},{"t":"prophunt_hint","id":2,"srcId":2,"maxDist":34,"p":[12,0,12],"ht":0}],"spectator":[]}
+#24 {"hostFlying":1,"guestFlying":1,"guestMag":0}
+#32 [[0.5,10,0.05,0.05],[1,10,0.1,0.1],[1.1,10,0.11,0.11],[5,10,0.5,0.5]]
+#23 {"id":"flare_gun","before":{"ok":false,"reason":"cooldown","cooldownLeft":18},"initial":1,"mag":1,"sounds":[],"calls":0}
+#19 {"aliveAfterEvent":true,"aliveAfterMirror":true,"spawnSeq":3,"killedSq":-1}
