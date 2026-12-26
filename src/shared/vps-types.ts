@@ -500,6 +500,7 @@ export type VpsLiveFrame = {
   processes?: VpsProcessEntry[];
   sshSessions?: VpsSshSession[];
   sshLogins?: VpsSshLoginEntry[];
+  applied?: VpsAgentReport['applied'];
 };
 
 /** Config view handed to the agent in every sync response. */

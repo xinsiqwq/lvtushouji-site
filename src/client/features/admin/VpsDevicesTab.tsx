@@ -852,7 +852,7 @@ export default function VpsDevicesTab({
         syncRefreshTimerRef.current = window.setTimeout(() => {
           syncRefreshTimerRef.current = null;
           onRefreshAfterSync();
-        }, 2500);
+        }, 3200);
         return true;
       }
     } catch {
@@ -874,9 +874,11 @@ export default function VpsDevicesTab({
       if (ok) {
         onStatus('已通知边缘节点立即同步，约 2～3 秒后自动刷新状态。');
       } else {
-        onStatus('未能直连触发即时同步，节点将在下一次常规心跳自动完成同步。');
+        onRefreshAfterSync();
+        onStatus('已刷新云端最新状态（直连唤醒未响应，节点将在下一次常规心跳自动同步）。');
       }
     } catch (err) {
+      onRefreshAfterSync();
       onError(err instanceof Error ? err.message : '触发即时同步失败');
     } finally {
       setSyncingNow(false);

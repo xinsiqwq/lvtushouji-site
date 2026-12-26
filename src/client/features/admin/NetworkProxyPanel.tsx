@@ -220,6 +220,19 @@ function parseLiveFrame(raw: string): VpsLiveFrame | null {
       ...(Array.isArray(parsed.processes) ? { processes: parsed.processes } : {}),
       ...(Array.isArray(parsed.sshSessions) ? { sshSessions: parsed.sshSessions } : {}),
       ...(Array.isArray(parsed.sshLogins) ? { sshLogins: parsed.sshLogins } : {}),
+      ...(parsed.applied && typeof parsed.applied === 'object'
+        ? {
+            applied: {
+              configHash: typeof parsed.applied.configHash === 'string' ? parsed.applied.configHash : '',
+              appliedAt: typeof parsed.applied.appliedAt === 'string' ? parsed.applied.appliedAt : '',
+              controlEnabled: parsed.applied.controlEnabled === true,
+              localControlAllowed: parsed.applied.localControlAllowed === true,
+              errors: Array.isArray(parsed.applied.errors)
+                ? parsed.applied.errors.filter((e): e is string => typeof e === 'string')
+                : [],
+            },
+          }
+        : {}),
     };
   } catch {
     return null;
@@ -1678,8 +1691,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   }, [liveRunning, liveRing.length, trendView]);
 
   useEffect(() => {
-    if (writing || liveRunning) {
+    if (writing) {
       activeRead.current?.abort();
+      return;
+    }
+    if (liveRunning) {
       return;
     }
     const interval = constrained ? 600_000 : POLL_MS;
@@ -1718,9 +1734,30 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
       void startLive(false, { silentFallback: true });
     }
   }, [data, online, livePhase, startLive]);
-  const localAllowed = report?.applied.localControlAllowed === true;
+  const activeApplied = liveFrame?.applied ?? report?.applied ?? null;
+  const localAllowed = activeApplied?.localControlAllowed === true;
+  const appliedControlEnabled = activeApplied?.controlEnabled === true;
   const canControl =
-    !refreshing && Boolean(online && data?.config.controlEnabled && localAllowed && report?.applied.controlEnabled);
+    !refreshing && Boolean(online && data?.config.controlEnabled && localAllowed && appliedControlEnabled);
+
+  // Fallback status re-check when waiting for node confirmation without liveFrame.applied (e.g. non-SSE or older agent)
+  const pendingConfirmRetriesRef = useRef(0);
+  const waitingControlConfirm = Boolean(
+    online && data?.config.controlEnabled && localAllowed && !appliedControlEnabled && !writing,
+  );
+  useEffect(() => {
+    if (!waitingControlConfirm || Boolean(liveFrame?.applied)) {
+      pendingConfirmRetriesRef.current = 0;
+      return;
+    }
+    if (pendingConfirmRetriesRef.current >= 4) return;
+    const timer = window.setTimeout(() => {
+      if (!mountedRef.current || document.hidden || activeRead.current) return;
+      pendingConfirmRetriesRef.current += 1;
+      void load(true);
+    }, 4_500);
+    return () => window.clearTimeout(timer);
+  }, [waitingControlConfirm, liveFrame?.applied, load, receivedAt]);
 
   /* ---- Active v1.2 data (preferring 2s SSE frame when available) ---- */
   const activeClients = useMemo<VpsActiveClient[]>(
@@ -1892,15 +1929,13 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           cache: 'no-store',
           headers: { Authorization: `Bearer ${res.syncTrigger.token}` },
         })
-          .then((r) => {
-            if (r.ok) {
-              window.setTimeout(() => {
-                if (mountedRef.current) void load(true);
-              }, 2600);
-            }
-          })
           .catch(() => {
             /* Graceful fallback to regular heartbeat */
+          })
+          .finally(() => {
+            window.setTimeout(() => {
+              if (mountedRef.current) void load(true);
+            }, 3200);
           });
       }
       onStatus(
@@ -2340,9 +2375,9 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
               ? `直连推流 ${liveIntervalSec}s（已暂停 60s 常规轮询）`
               : `同步间隔 ${data.latest?.nextSyncSec ?? data.config.syncIntervalSec} 秒`}
           </span>
-          {report?.applied.appliedAt && <span>· 最近应用配置 {fmtAgo(report.applied.appliedAt, now)}</span>}
+          {activeApplied?.appliedAt && <span>· 最近应用配置 {fmtAgo(activeApplied.appliedAt, now)}</span>}
         </div>
-        {report?.applied.errors.map((msg, i) => (
+        {(activeApplied?.errors ?? []).map((msg, i) => (
           <p key={i} className="text-[13px] text-postmark">
             {msg}
           </p>
@@ -2354,7 +2389,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             ))}
           </div>
         )}
-        {online && activeAlerts.length === 0 && !report?.applied.errors.length && (
+        {online && activeAlerts.length === 0 && !(activeApplied?.errors.length) && (
           <p className="mt-4 mb-0 flex items-center gap-1.5 text-[13px] text-emerald-500">
             <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
             一切正常，没有需要处理的告警。
@@ -2914,7 +2949,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             liveIntervalSec={liveIntervalSec}
             online={online}
             localControlAllowed={localAllowed}
-            appliedControlEnabled={report?.applied.controlEnabled === true}
+            appliedControlEnabled={appliedControlEnabled}
             canControl={canControl}
             writing={writing}
             onAliasesChange={handleAliasesChange}

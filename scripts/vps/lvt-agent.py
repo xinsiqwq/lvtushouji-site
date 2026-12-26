@@ -3308,7 +3308,7 @@ class LiveSampler:
 
     def _snapshot_agent_state(self):
         keys = ('month', 'day', 'monthly', 'daily', 'instance', 'last',
-                'inbounds', 'suspended', 'deviceStats', 'recentClients', 'view')
+                'inbounds', 'suspended', 'deviceStats', 'recentClients', 'view', 'hash', 'at')
         if self.agent is None:
             return {}
         lock = getattr(self.agent, 'state_lock', None)
@@ -3318,6 +3318,29 @@ class LiveSampler:
                 return copy.deepcopy({k: s[k] for k in keys if k in s})
         s = getattr(self.agent, 'state', {})
         return copy.deepcopy({k: s[k] for k in keys if k in s})
+
+    def _snapshot_agent_applied(self):
+        if self.agent is None:
+            return None
+        lock = getattr(self.agent, 'state_lock', None)
+        if lock is not None:
+            with lock:
+                s = self.agent.state
+                return dict(
+                    configHash=str(s.get('hash', '') or ''),
+                    appliedAt=str(s.get('at', '') or ''),
+                    controlEnabled=bool(getattr(self.agent, 'control', False)),
+                    localControlAllowed=bool(getattr(self.agent, 'local', False)),
+                    errors=sorted(getattr(self.agent, 'errors', ())),
+                )
+        s = getattr(self.agent, 'state', {})
+        return dict(
+            configHash=str(s.get('hash', '') or ''),
+            appliedAt=str(s.get('at', '') or ''),
+            controlEnabled=bool(getattr(self.agent, 'control', False)),
+            localControlAllowed=bool(getattr(self.agent, 'local', False)),
+            errors=sorted(getattr(self.agent, 'errors', ())),
+        )
 
     def _snapshot_ip_maps(self):
         proxy_ips, xhttp_ips, web_ips = {}, {}, {}
@@ -3525,7 +3548,8 @@ class LiveSampler:
             hysteriaPort=hy2_port,
             devices=build_proxy_devices(state_snap, hy2_online=hy2_online, live_dev_rates=live_dev_rates or None, xray_conns=xray_conns),
         )
-        return dict(
+        applied_payload = self._snapshot_agent_applied()
+        frame = dict(
             t=int(now_ts * 1000),
             intervalSec=self.interval_sec,
             host=host_data,
@@ -3558,6 +3582,9 @@ class LiveSampler:
             sshSessions=ssh_sessions,
             sshLogins=ssh_logins,
         )
+        if applied_payload is not None:
+            frame['applied'] = applied_payload
+        return frame
 
     def _run(self):
         while not self._stop.is_set():
@@ -3874,6 +3901,7 @@ class Agent:
         self.state_lock = threading.RLock()
         self.wake_event = threading.Event()
         self._last_wake_at = 0.0
+        self.confirm_sync_due = False
         self.state = json.loads(STATE.read_text()) if STATE.exists() else {}
         self.window = Window()
         self.prev_client_bytes = {}
@@ -4163,11 +4191,29 @@ class Agent:
         s['pending'] = s.get('pending', [])[len(report['commandResults']):]
         s['seen'] = {k: rec for k, rec in s.get('seen', {}).items()
                      if time.time()-rec['ts'] < 86400 or k in s['pending']}
+        prev_state_sig = (
+            self.control,
+            s.get('hash', ''),
+            s.get('suspended'),
+            tuple(s.get('cappedDevices', [])),
+            tuple(s.get('expiredDevices', [])),
+        )
         self.reconcile(view)
         self.save()
+        ran_commands = False
         if self.control:
             for cmd in commands[:5]:
                 self.command(cmd)
+                ran_commands = True
+        next_state_sig = (
+            self.control,
+            s.get('hash', ''),
+            s.get('suspended'),
+            tuple(s.get('cappedDevices', [])),
+            tuple(s.get('expiredDevices', [])),
+        )
+        if not self.dry and (next_state_sig != prev_state_sig or ran_commands):
+            self.confirm_sync_due = True
 
     def sample_now(self):
         lock = getattr(self, 'state_lock', None)
@@ -4231,7 +4277,11 @@ def main():
         try:
             agent.tick(due)
             if due:
-                deadline = now + agent.state['view']['syncIntervalSec']
+                if getattr(agent, 'confirm_sync_due', False):
+                    agent.confirm_sync_due = False
+                    deadline = time.monotonic() + 1.5
+                else:
+                    deadline = now + agent.state['view']['syncIntervalSec']
                 backoff = 60
         except Exception as exc:
             code = str(getattr(exc, 'code', ''))
@@ -4242,7 +4292,8 @@ def main():
             if due:
                 deadline = now + backoff
                 backoff = min(backoff*2, 600)
-        sleep_sec = max(1.0, 5.0 - (time.monotonic() - now))
+        rem_deadline = max(0.5, deadline - time.monotonic())
+        sleep_sec = min(max(1.0, 5.0 - (time.monotonic() - now)), rem_deadline)
         if agent.wake_event.wait(timeout=sleep_sec):
             agent.wake_event.clear()
             deadline = 0

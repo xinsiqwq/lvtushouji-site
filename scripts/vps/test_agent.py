@@ -1966,6 +1966,62 @@ log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$
         self.assertIn('location = /_lvt_live_device', site_after)
         self.assertIn('GET:Bearer dev1\\.|POST:Bearer sync1\\.', site_after)
 
+    def test_v12_live_applied_snapshot_and_post_reconcile_confirm_sync(self):
+        # 1. LiveSampler._snapshot_agent_applied exposes live controlEnabled/localControlAllowed/configHash
+        agent = a.Agent.__new__(a.Agent)
+        agent.dry = False
+        agent.state_lock = a.threading.RLock()
+        agent.state = {'hash': 'deadbeef01234567', 'at': '2026-12-26T18:00:00+00:00'}
+        agent.control = True
+        agent.local = True
+        agent.errors = {'sample: warn'}
+        sampler = a.LiveSampler(agent=agent, interval_sec=1)
+        applied = sampler._snapshot_agent_applied()
+        self.assertEqual(applied, {
+            'configHash': 'deadbeef01234567',
+            'appliedAt': '2026-12-26T18:00:00+00:00',
+            'controlEnabled': True,
+            'localControlAllowed': True,
+            'errors': ['sample: warn'],
+        })
+
+        # 2. Agent.tick(due=True) sets confirm_sync_due=True when controlEnabled flips False->True,
+        #    and leaves it False on steady-state no-op sync
+        v_on = view()
+        v_on['controlEnabled'] = True
+        agent2 = a.Agent.__new__(a.Agent)
+        agent2.dry = False
+        agent2.state_lock = a.threading.RLock()
+        agent2.state = {'view': dict(v_on, controlEnabled=False), 'hash': '', 'at': ''}
+        agent2.window = a.Window()
+        agent2.conf = {'endpoint': a.ORIGIN + '/api/vps/agent/sync', 'token': 't' * 40, 'allowControl': True}
+        agent2.local = True
+        agent2.control = False
+        agent2.ready = False
+        agent2.errors = set()
+        agent2.protect = ['127.0.0.0/8']
+        agent2.confirm_sync_due = False
+        agent2.before = (0.0, 0, 0, 0, 0)
+
+        def fake_reconcile(new_view):
+            agent2.control = bool(new_view['controlEnabled'])
+            agent2.state.update(view=new_view, hash=new_view['configHash'], at='2026-12-26T18:00:01+00:00')
+            agent2.ready = True
+
+        with (patch.object(agent2, 'load'),
+              patch.object(agent2, 'save'),
+              patch.object(agent2, 'probe'),
+              patch.object(agent2, 'report', return_value={'commandResults': [], 'applied': {'errors': []}}),
+              patch.object(a, 'sync', return_value=(v_on, [])),
+              patch.object(a, 'cpu_net', return_value=(1.0, 0, 0, 0, 0)),
+              patch.object(agent2, 'reconcile', side_effect=fake_reconcile)):
+            agent2.tick(True)
+            self.assertTrue(agent2.confirm_sync_due)
+            # Clear flag and run steady-state sync -> should stay False
+            agent2.confirm_sync_due = False
+            agent2.tick(True)
+            self.assertFalse(agent2.confirm_sync_due)
+
 
 if __name__ == '__main__':
     unittest.main()
