@@ -261,6 +261,8 @@ export interface AdminOverviewSnapshot {
     inboxSubmissions: number;
     mediaLocation: number;
     trashItems: number;
+    feedbackOpen?: number;
+    feedbackCriticalOpen?: number;
   };
   recentPendingRequests: VaultUploadRequestRecord[];
   vaultStats: {

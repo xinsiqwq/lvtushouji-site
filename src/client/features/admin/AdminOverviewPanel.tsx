@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
+  Bug,
   CheckCircle2,
   Clock,
   Cloud,
@@ -44,6 +45,7 @@ export type AdminOverviewTabId =
   | 'cloudflare'
   | 'access'
   | 'logs'
+  | 'feedback'
   | 'usage'
   | 'network'
   | 'security'
@@ -53,6 +55,7 @@ export type AdminOverviewTabId =
 export type OverviewNavigateOptions = {
   vaultSubTab?: 'approvals' | 'files' | 'shares';
   vaultSearch?: string;
+  feedbackId?: string;
 };
 
 type AdminOverviewPanelProps = {
@@ -77,6 +80,7 @@ const VALID_ACTIVITY_TABS = new Set<string>([
   'cloudflare',
   'access',
   'logs',
+  'feedback',
   'usage',
   'network',
   'security',
@@ -295,6 +299,8 @@ export function AdminOverviewPanel({
   }, [snapshot.vaultFiles]);
 
   const pendingVaultRequests = overview?.pending.vaultRequests ?? 0;
+  const openFeedbackCount = overview?.pending.feedbackOpen ?? 0;
+  const criticalFeedbackCount = overview?.pending.feedbackCriticalOpen ?? 0;
   const vaultStats = overview?.vaultStats ?? {
     ...derivedVaultBreakdown,
     activeShares: 0,
@@ -364,6 +370,45 @@ export function AdminOverviewPanel({
 
   return (
     <div className="space-y-6">
+      {/* Pending Player Feedback Quick Banner */}
+      {openFeedbackCount > 0 && (
+        <div
+          className={[
+            'flex flex-wrap items-center justify-between gap-3 rounded-[18px] border px-4 py-3',
+            criticalFeedbackCount > 0
+              ? 'border-postmark/45 bg-postmark/10'
+              : 'border-accent/35 bg-surface/90',
+          ].join(' ')}
+        >
+          <div className="flex items-center gap-2.5 text-[13px] text-ink">
+            <Bug
+              className={[
+                'h-4 w-4 shrink-0',
+                criticalFeedbackCount > 0 ? 'text-postmark' : 'text-accent',
+              ].join(' ')}
+              aria-hidden="true"
+            />
+            <span>
+              有 <strong className="tabular-nums-mono">{openFeedbackCount}</strong> 条待处理玩家问题反馈
+              {criticalFeedbackCount > 0 && (
+                <>
+                  （含 <strong className="tabular-nums-mono text-postmark">{criticalFeedbackCount}</strong> 条紧急）
+                </>
+              )}
+              ，可直接前往一键打包喂给 Agent 排查。
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('feedback')}
+            className="inline-flex min-h-[32px] items-center gap-1 rounded-full bg-cta-bg px-3.5 text-[12px] font-medium text-cta-text"
+          >
+            <span>前往问题反馈</span>
+            <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {/* Row 1: 6 Clickable Operational KPI Cards */}
       <section aria-label="核心运行指标">
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">

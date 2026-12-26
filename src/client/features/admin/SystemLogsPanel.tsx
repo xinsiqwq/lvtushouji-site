@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowUpRight,
+  Bug,
   Check,
   ChevronDown,
   ChevronUp,
@@ -32,9 +34,21 @@ import { apiJson } from '../../lib/api';
 import { getLocalClientLogs, type LocalClientLogEntry } from '../../lib/logger';
 
 type Props = {
+  onOpenFeedback?: (reportId?: string) => void;
   onStatus?: (msg: string) => void;
   onError?: (msg: string) => void;
 };
+
+const FEEDBACK_REPORT_ID_RE = /\[(FB-\d{8}-[A-Za-z0-9]{4,16})\]/i;
+
+function extractFeedbackReportId(entry: AppLogEntry): string | null {
+  const metaId = entry.meta && typeof entry.meta.reportId === 'string' ? entry.meta.reportId.trim() : '';
+  if (metaId && /^FB-\d{8}-[A-Za-z0-9]{4,16}$/i.test(metaId)) {
+    return metaId;
+  }
+  const m = FEEDBACK_REPORT_ID_RE.exec(entry.message || '');
+  return m?.[1] ?? null;
+}
 
 type LevelFilter = 'all' | AppLogLevel;
 type SourceFilter = 'all' | AppLogSource;
@@ -214,7 +228,7 @@ function formatEntryForCopy(entry: AppLogEntry): string {
   return parts.join(' ');
 }
 
-export default function SystemLogsPanel({ onStatus, onError }: Props) {
+export default function SystemLogsPanel({ onOpenFeedback, onStatus, onError }: Props) {
   const [level, setLevel] = useState<LevelFilter>('all');
   const [source, setSource] = useState<SourceFilter>('all');
   const [category, setCategory] = useState<string>('all');
@@ -587,6 +601,17 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
             D1 当前已存 {summary?.total ?? 0} / 3,000 条（超限自动淘汰旧记录，零额外存储费用）
           </span>
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenFeedback && (
+              <button
+                type="button"
+                onClick={() => onOpenFeedback()}
+                className="inline-flex items-center gap-1 rounded-full border border-accent/35 bg-accent/10 px-2.5 py-1 text-[11.5px] font-medium text-accent hover:bg-accent/15"
+              >
+                <Bug className="h-3 w-3" aria-hidden="true" />
+                <span>问题反馈已独立，前往查看</span>
+                <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -806,6 +831,7 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
           <div className="space-y-2">
             {data.items.map((item) => {
               const expanded = expandedId === item.id;
+              const feedbackReportId = extractFeedbackReportId(item);
               const deviceSummary = [item.device?.browser, item.device?.os]
                 .filter(Boolean)
                 .join(' · ');
@@ -896,6 +922,31 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
                       {item.message}
                     </div>
 
+                    {feedbackReportId && onOpenFeedback && (
+                      <div>
+                        <span
+                          role="link"
+                          tabIndex={0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenFeedback(feedbackReportId);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onOpenFeedback(feedbackReportId);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-full border border-accent/40 bg-accent/12 px-2.5 py-0.5 text-[11.5px] font-medium text-accent transition-colors hover:bg-accent/20"
+                        >
+                          <Bug className="h-3 w-3" aria-hidden="true" />
+                          <span>前往「问题反馈」页排查 {feedbackReportId}</span>
+                          <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                        </span>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-ink-muted">
                       {item.path && (
                         <span className="tabular-nums-mono max-w-full truncate">
@@ -970,6 +1021,17 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
 
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-muted">
+                          {feedbackReportId && onOpenFeedback && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenFeedback(feedbackReportId)}
+                              className="inline-flex items-center gap-1 rounded-full border border-accent/40 bg-accent/12 px-2.5 py-0.5 font-medium text-accent hover:bg-accent/20"
+                            >
+                              <Bug className="h-3 w-3" aria-hidden="true" />
+                              <span>打开反馈详情 {feedbackReportId}</span>
+                              <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          )}
                           {item.requestId && (
                             <button
                               type="button"

@@ -9,8 +9,10 @@ import {
   validateAndSanitizeFeedbackPayload,
   type FeedbackCategory,
   type FeedbackDetailRecord,
+  type FeedbackListResponse,
   type FeedbackSeverity,
   type FeedbackStatus,
+  type FeedbackStatusCounts,
   type FeedbackSubmitResponse,
   type FeedbackSummaryItem,
 } from '../../shared/sandstorm-feedback';
@@ -283,46 +285,48 @@ sandstormFeedbackRoutes.post('/api/sandstorm/feedback', async (c) => {
     throw new ApiError('生成反馈单号失败，请重试', 503);
   }
 
-  // Write concise summary entry to app_logs (gracefully catching if table is absent in minimal envs)
-  try {
-    const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
-    const device = parseDevice(c.req.raw);
-    await writeAppLog(
-      costEnv,
-      {
-        level:
-          data.severity === 'critical' || data.severity === 'high' ? 'warn' : 'info',
-        source: 'server',
-        category: 'sandstorm',
-        message: `玩家问题反馈 [${reportId}] (${data.category}/${data.severity}): ${data.summary}`,
-        path: '/api/sandstorm/feedback',
-        method: 'POST',
-        status: 201,
-        visitorId: ctx.visitorId,
-        address: ctx.address,
-        colo: typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL',
-        host: new URL(c.req.url).host,
-        device: { browser: device.browser, os: device.os, type: device.type },
-        meta: {
-          reportId,
-          category: data.category,
-          severity: data.severity,
-          mode: data.extracted.mode,
-          map: data.extracted.map,
-          isOnline: data.extracted.isOnline,
-          fps: data.extracted.fps,
-          rttMs: data.extracted.rttMs,
-          errorCount: data.extracted.errorCount,
-          hasScreenshot: Boolean(data.screenshotDataUrl),
-          screenshotChars: data.screenshotMeta?.dataUrlChars ?? 0,
-          screenshotDecodedBytes: data.screenshotMeta?.decodedBytes ?? 0,
-          userId,
+  // Only critical reports emit a lightweight reminder into app_logs (non-critical reports live solely in the dedicated Feedback panel)
+  if (data.severity === 'critical') {
+    try {
+      const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
+      const device = parseDevice(c.req.raw);
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'error',
+          source: 'server',
+          category: 'sandstorm',
+          message: `[紧急问题反馈] [${reportId}] (${data.category}): ${data.summary} → 前往「问题反馈」页查看现场`,
+          path: '/api/sandstorm/feedback',
+          method: 'POST',
+          status: 201,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          colo: typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL',
+          host: new URL(c.req.url).host,
+          device: { browser: device.browser, os: device.os, type: device.type },
+          meta: {
+            reportId,
+            feedbackTabUrl: `/admin?tab=feedback&id=${encodeURIComponent(reportId)}`,
+            category: data.category,
+            severity: data.severity,
+            mode: data.extracted.mode,
+            map: data.extracted.map,
+            isOnline: data.extracted.isOnline,
+            fps: data.extracted.fps,
+            rttMs: data.extracted.rttMs,
+            errorCount: data.extracted.errorCount,
+            hasScreenshot: Boolean(data.screenshotDataUrl),
+            screenshotChars: data.screenshotMeta?.dataUrlChars ?? 0,
+            screenshotDecodedBytes: data.screenshotMeta?.decodedBytes ?? 0,
+            userId,
+          },
         },
-      },
-      getWaitUntilSafe(c),
-    );
-  } catch {
-    /* Non-fatal if app_logs is unavailable in minimal environments */
+        getWaitUntilSafe(c),
+      );
+    } catch {
+      /* Non-fatal if app_logs is unavailable in minimal environments */
+    }
   }
 
   const resBody: FeedbackSubmitResponse = {
@@ -349,6 +353,8 @@ sandstormFeedbackRoutes.get('/api/sandstorm/feedback', async (c) => {
   const map = (c.req.query('map') || '').trim().slice(0, 32);
   const mode = (c.req.query('mode') || '').trim().slice(0, 32);
   const severity = (c.req.query('severity') || '').trim();
+  const hasScreenshot = (c.req.query('hasScreenshot') || '').trim();
+  const hasErrors = (c.req.query('hasErrors') || '').trim();
   const q = (c.req.query('q') || '').trim().slice(0, 100);
 
   const rawLimit = Number(c.req.query('limit') ?? 30);
@@ -380,6 +386,12 @@ sandstormFeedbackRoutes.get('/api/sandstorm/feedback', async (c) => {
     where.push('severity = ?');
     binds.push(severity);
   }
+  if (hasScreenshot === '1' || hasScreenshot === 'true') {
+    where.push("screenshot_data_url IS NOT NULL AND screenshot_data_url != ''");
+  }
+  if (hasErrors === '1' || hasErrors === 'true') {
+    where.push('error_count > 0');
+  }
   if (map) {
     where.push('map = ?');
     binds.push(map);
@@ -398,7 +410,7 @@ sandstormFeedbackRoutes.get('/api/sandstorm/feedback', async (c) => {
 
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
-  const [rowsRes, countRes] = await db.batch([
+  const [rowsRes, countRes, statsRes] = await db.batch([
     db
       .prepare(
         `SELECT id, created_at, user_id, player_name,
@@ -416,17 +428,144 @@ sandstormFeedbackRoutes.get('/api/sandstorm/feedback', async (c) => {
     db
       .prepare(`SELECT COUNT(*) AS total FROM sandstorm_feedback_reports ${whereSql}`)
       .bind(...binds),
+    db.prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) AS open_cnt,
+              COALESCE(SUM(CASE WHEN status = 'triaged' THEN 1 ELSE 0 END), 0) AS triaged_cnt,
+              COALESCE(SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END), 0) AS resolved_cnt,
+              COALESCE(SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END), 0) AS closed_cnt,
+              COALESCE(SUM(CASE WHEN status = 'open' AND severity = 'critical' THEN 1 ELSE 0 END), 0) AS critical_open_cnt,
+              COALESCE(SUM(CASE WHEN screenshot_data_url IS NOT NULL AND screenshot_data_url != '' THEN 1 ELSE 0 END), 0) AS with_shot_cnt,
+              COALESCE(SUM(CASE WHEN error_count > 0 THEN 1 ELSE 0 END), 0) AS with_err_cnt
+         FROM sandstorm_feedback_reports`,
+    ),
   ]);
 
   const rows = (rowsRes?.results ?? []) as FeedbackSummaryRow[];
   const totalRow = (countRes?.results?.[0] ?? {}) as { total?: number };
+  const statsRow = (statsRes?.results?.[0] ?? {}) as {
+    total?: number;
+    open_cnt?: number;
+    triaged_cnt?: number;
+    resolved_cnt?: number;
+    closed_cnt?: number;
+    critical_open_cnt?: number;
+    with_shot_cnt?: number;
+    with_err_cnt?: number;
+  };
 
-  return c.json({
+  const counts: FeedbackStatusCounts = {
+    open: Number(statsRow.open_cnt ?? 0),
+    triaged: Number(statsRow.triaged_cnt ?? 0),
+    resolved: Number(statsRow.resolved_cnt ?? 0),
+    closed: Number(statsRow.closed_cnt ?? 0),
+    total: Number(statsRow.total ?? 0),
+    criticalOpen: Number(statsRow.critical_open_cnt ?? 0),
+    withScreenshot: Number(statsRow.with_shot_cnt ?? 0),
+    withErrors: Number(statsRow.with_err_cnt ?? 0),
+  };
+
+  const response: FeedbackListResponse = {
     ok: true,
     items: rows.map(mapSummaryRow),
     total: Number(totalRow.total ?? 0),
     limit,
     offset,
+    counts,
+  };
+  return c.json(response);
+});
+
+/**
+ * POST /api/sandstorm/feedback/batch
+ * Admin-only batch status and/or adminNote update (ideal after an Agent resolves a batch of issues).
+ */
+sandstormFeedbackRoutes.post('/api/sandstorm/feedback/batch', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const db = c.get('costEnv').DB;
+  await ensureSandstormFeedbackTable(db);
+
+  let body: Record<string, unknown>;
+  try {
+    body = await readBoundedJson(c.req.raw, 32 * 1024);
+  } catch {
+    throw new ApiError('请求体必须为有效的 JSON 对象', 400);
+  }
+
+  if (!Array.isArray(body.ids)) {
+    throw new ApiError('ids 必须为反馈单号数组', 400);
+  }
+  const uniqueIds = Array.from(
+    new Set(
+      body.ids
+        .filter((item): item is string => typeof item === 'string')
+        .map((id) => id.trim().slice(0, 64))
+        .filter(Boolean),
+    ),
+  );
+  if (uniqueIds.length === 0 || uniqueIds.length > 50) {
+    throw new ApiError('单次批量操作需选择 1～50 条反馈记录', 400);
+  }
+
+  let nextStatus: FeedbackStatus | undefined;
+  if (body.status !== undefined) {
+    if (!isValidFeedbackStatus(body.status)) {
+      throw new ApiError('status 必须为 open、triaged、resolved 或 closed', 400);
+    }
+    nextStatus = body.status;
+  }
+
+  let nextNote: string | undefined;
+  if (body.adminNote !== undefined) {
+    if (typeof body.adminNote !== 'string') {
+      throw new ApiError('adminNote 必须为字符串', 400);
+    }
+    const trimmed = body.adminNote
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ')
+      .trim();
+    if (trimmed.length > FEEDBACK_LIMITS.adminNoteMaxLen) {
+      throw new ApiError(`adminNote 不能超过 ${FEEDBACK_LIMITS.adminNoteMaxLen} 个字符`, 400);
+    }
+    nextNote = trimmed;
+  }
+
+  if (nextStatus === undefined && nextNote === undefined) {
+    throw new ApiError('请至少提供 status 或 adminNote 字段', 400);
+  }
+
+  const appendNote = Boolean(body.appendNote);
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const existingRes = await db
+    .prepare(`SELECT id, status, admin_note FROM sandstorm_feedback_reports WHERE id IN (${placeholders})`)
+    .bind(...uniqueIds)
+    .all<{ id: string; status: string; admin_note: string }>();
+
+  const existingRows = existingRes.results ?? [];
+  if (existingRows.length === 0) {
+    throw new ApiError('未找到匹配的反馈记录', 404);
+  }
+
+  const statements = existingRows.map((row) => {
+    const finalStatus = nextStatus ?? row.status;
+    let finalNote = row.admin_note || '';
+    if (nextNote !== undefined) {
+      if (appendNote && finalNote && nextNote) {
+        finalNote = `${finalNote}\n${nextNote}`.slice(0, FEEDBACK_LIMITS.adminNoteMaxLen);
+      } else {
+        finalNote = nextNote;
+      }
+    }
+    return db
+      .prepare('UPDATE sandstorm_feedback_reports SET status = ?, admin_note = ? WHERE id = ?')
+      .bind(finalStatus, finalNote, row.id);
+  });
+
+  await db.batch(statements);
+
+  return c.json({
+    ok: true,
+    updated: existingRows.length,
+    ids: existingRows.map((row) => row.id),
   });
 });
 
@@ -592,4 +731,31 @@ sandstormFeedbackRoutes.patch('/api/sandstorm/feedback/:id', async (c) => {
       adminNote: nextAdminNote,
     },
   });
+});
+
+/**
+ * DELETE /api/sandstorm/feedback/:id
+ * Admin-only deletion for spam, duplicate, or test reports.
+ */
+sandstormFeedbackRoutes.delete('/api/sandstorm/feedback/:id', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const db = c.get('costEnv').DB;
+  await ensureSandstormFeedbackTable(db);
+
+  const reportId = (c.req.param('id') || '').trim().slice(0, 64);
+  if (!reportId) {
+    throw new ApiError('缺少反馈单号', 400);
+  }
+
+  const existing = await db
+    .prepare('SELECT id FROM sandstorm_feedback_reports WHERE id = ? LIMIT 1')
+    .bind(reportId)
+    .first<{ id: string }>();
+  if (!existing) {
+    throw new ApiError('未找到对应的反馈记录', 404);
+  }
+
+  await db.prepare('DELETE FROM sandstorm_feedback_reports WHERE id = ?').bind(reportId).run();
+
+  return c.json({ ok: true, deletedId: reportId });
 });

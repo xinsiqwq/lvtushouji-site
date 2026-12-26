@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
+  Bug,
   Check,
   Cloud,
   Compass,
@@ -28,6 +29,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { AccessLogScope, CloudflareStatusSnapshot } from '../../../shared/cloudflare-types';
+import type { FeedbackStatusCounts } from '../../../shared/sandstorm-feedback';
 import type {
   AccountLoginResponse,
   AccountSessionUser,
@@ -80,6 +82,7 @@ const SelectionAdminPanel = lazy(() => import('./SelectionAdminPanel'));
 const GDriveAdminPanel = lazy(() => import('./GDriveAdminPanel'));
 const AccessLogsPanel = lazy(() => import('./AccessLogsPanel'));
 const SystemLogsPanel = lazy(() => import('./SystemLogsPanel'));
+const FeedbackAdminPanel = lazy(() => import('./FeedbackAdminPanel'));
 const UsersAdminPanel = lazy(() =>
   import('./UsersAdminPanel').then((m) => ({ default: m.UsersAdminPanel })),
 );
@@ -98,6 +101,7 @@ const VALID_TABS: readonly AdminTab[] = [
   'cloudflare',
   'access',
   'logs',
+  'feedback',
   'usage',
   'network',
   'security',
@@ -208,6 +212,13 @@ const NAV_DOMAINS: readonly NavDomainDef[] = [
         icon: FileText,
       },
       {
+        id: 'feedback',
+        label: '问题反馈',
+        description: '玩家问题反馈现场还原、截图核查与 Agent 一键排查导出',
+        keywords: ['反馈', '问题', 'bug', 'issue', 'agent', '沙暴', 'sandstorm', '截图', 'feedback'],
+        icon: Bug,
+      },
+      {
         id: 'usage',
         label: '用量与备份',
         description: 'R2/D1 月度额度、回收站清理恢复、数据备份与剪贴板治理',
@@ -263,6 +274,11 @@ function parseVaultViewFromSearch(search: string): VaultAdminSubTab | undefined 
   return undefined;
 }
 
+function parseFeedbackIdFromSearch(search: string): string | undefined {
+  const raw = new URLSearchParams(search).get('id')?.trim();
+  return raw && /^FB-\d{8}-[A-Za-z0-9]{4,16}$/i.test(raw) ? raw : undefined;
+}
+
 function readSidebarCollapsedPref(): boolean {
   if (typeof window === 'undefined') return false;
   try {
@@ -282,6 +298,11 @@ type BootstrapAdminResponse = {
 type VaultNavState = {
   subTab?: VaultAdminSubTab;
   searchQuery?: string;
+  nonce: number;
+};
+
+type FeedbackNavState = {
+  reportId?: string;
   nonce: number;
 };
 
@@ -309,6 +330,11 @@ export default function AdminPage() {
     subTab: parseVaultViewFromSearch(search),
     nonce: 0,
   }));
+  const [feedbackNav, setFeedbackNav] = useState<FeedbackNavState>(() => ({
+    reportId: parseFeedbackIdFromSearch(search),
+    nonce: 0,
+  }));
+  const [liveFeedbackCounts, setLiveFeedbackCounts] = useState<FeedbackStatusCounts | null>(null);
   const [accessInitialScope, setAccessInitialScope] = useState<AccessLogScope>(() => {
     const raw = new URLSearchParams(search).get('scope')?.trim();
     return raw === 'cn' || raw === 'overseas' || raw === 'errors' ? raw : 'all';
@@ -350,6 +376,11 @@ export default function AdminPage() {
       const nextView = parseVaultViewFromSearch(search);
       if (nextView) {
         setVaultNav((prev) => ({ subTab: nextView, searchQuery: undefined, nonce: prev.nonce + 1 }));
+      }
+    } else if (next === 'feedback') {
+      const nextFeedbackId = parseFeedbackIdFromSearch(search);
+      if (nextFeedbackId) {
+        setFeedbackNav((prev) => ({ reportId: nextFeedbackId, nonce: prev.nonce + 1 }));
       }
     }
   }, [search]);
@@ -407,9 +438,21 @@ export default function AdminPage() {
           nonce: prev.nonce + 1,
         }));
       }
+      if (tab === 'feedback' && opts?.feedbackId) {
+        setFeedbackNav((prev) => ({
+          reportId: opts.feedbackId,
+          nonce: prev.nonce + 1,
+        }));
+      }
       setMobileDrawerOpen(false);
       setActiveTabState(tab);
-      navigate(tab === 'overview' ? '/admin' : `/admin?tab=${tab}`, { replace: true });
+      const nextPath =
+        tab === 'overview'
+          ? '/admin'
+          : tab === 'feedback' && opts?.feedbackId
+            ? `/admin?tab=feedback&id=${encodeURIComponent(opts.feedbackId)}`
+            : `/admin?tab=${tab}`;
+      navigate(nextPath, { replace: true });
     },
     [activeTab, navigate],
   );
@@ -639,6 +682,9 @@ export default function AdminPage() {
   };
 
   const pendingVaultRequests = overview?.pending.vaultRequests ?? 0;
+  const openFeedbackCount = liveFeedbackCounts?.open ?? overview?.pending.feedbackOpen ?? 0;
+  const criticalFeedbackCount =
+    liveFeedbackCounts?.criticalOpen ?? overview?.pending.feedbackCriticalOpen ?? 0;
   const trashCount = overview?.pending.trashItems ?? snapshot?.trash.length ?? 0;
 
   const activeNavMeta = useMemo(() => {
@@ -663,12 +709,17 @@ export default function AdminPage() {
           domainLabel: domain.label,
           description: item.description,
           keywords: item.keywords,
-          badge: item.id === 'vault' && pendingVaultRequests > 0 ? pendingVaultRequests : undefined,
+          badge:
+            item.id === 'vault' && pendingVaultRequests > 0
+              ? pendingVaultRequests
+              : item.id === 'feedback' && openFeedbackCount > 0
+                ? openFeedbackCount
+                : undefined,
         });
       }
     }
     return list;
-  }, [pendingVaultRequests]);
+  }, [pendingVaultRequests, openFeedbackCount]);
 
   const handleSelectCommandFile = useCallback(
     (file: VaultFileRecord) => {
@@ -1001,6 +1052,7 @@ export default function AdminPage() {
               const Icon = item.icon;
               const selected = activeTab === item.id;
               const showVaultBadge = item.id === 'vault' && pendingVaultRequests > 0;
+              const showFeedbackBadge = item.id === 'feedback' && openFeedbackCount > 0;
               const showTrashBadge = item.id === 'usage' && trashCount > 0;
               const showCfDot = item.id === 'cloudflare' && Boolean(cfLite);
 
@@ -1009,7 +1061,11 @@ export default function AdminPage() {
                   key={item.id}
                   type="button"
                   aria-current={selected ? 'page' : undefined}
-                  title={collapsed ? `${item.label}${showVaultBadge ? ` (${pendingVaultRequests} 待审)` : ''}` : undefined}
+                  title={
+                    collapsed
+                      ? `${item.label}${showVaultBadge ? ` (${pendingVaultRequests} 待审)` : showFeedbackBadge ? ` (${openFeedbackCount} 待处理)` : ''}`
+                      : undefined
+                  }
                   onClick={() => setActiveTab(item.id)}
                   className={[
                     'group relative flex w-full items-center rounded-[13px] transition-colors',
@@ -1048,6 +1104,34 @@ export default function AdminPage() {
                       className="tabular-nums-mono absolute top-1 right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-postmark px-1 text-[9.5px] font-semibold leading-none text-white"
                     >
                       {pendingVaultRequests > 9 ? '9+' : pendingVaultRequests}
+                    </span>
+                  )}
+
+                  {!collapsed && showFeedbackBadge && (
+                    <span
+                      aria-label={`${openFeedbackCount} 条待处理问题反馈`}
+                      className={[
+                        'tabular-nums-mono inline-flex min-w-[20px] items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-none',
+                        criticalFeedbackCount > 0
+                          ? 'bg-postmark text-white'
+                          : selected
+                            ? 'bg-cta-text/20 text-cta-text'
+                            : 'bg-accent/15 text-accent',
+                      ].join(' ')}
+                    >
+                      {openFeedbackCount > 99 ? '99+' : openFeedbackCount}
+                    </span>
+                  )}
+
+                  {collapsed && showFeedbackBadge && (
+                    <span
+                      aria-label={`${openFeedbackCount} 条待处理问题反馈`}
+                      className={[
+                        'tabular-nums-mono absolute top-1 right-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9.5px] font-semibold leading-none text-white',
+                        criticalFeedbackCount > 0 ? 'bg-postmark' : 'bg-accent',
+                      ].join(' ')}
+                    >
+                      {openFeedbackCount > 9 ? '9+' : openFeedbackCount}
                     </span>
                   )}
 
@@ -1575,7 +1659,22 @@ export default function AdminPage() {
                       />
                     )}
                     {activeTab === 'logs' && (
-                      <SystemLogsPanel onStatus={setStatusMsg} onError={setErrorMsg} />
+                      <SystemLogsPanel
+                        onOpenFeedback={(reportId) =>
+                          navigateToTab('feedback', reportId ? { feedbackId: reportId } : undefined)
+                        }
+                        onStatus={setStatusMsg}
+                        onError={setErrorMsg}
+                      />
+                    )}
+                    {activeTab === 'feedback' && (
+                      <FeedbackAdminPanel
+                        initialReportId={feedbackNav.reportId}
+                        navigationNonce={feedbackNav.nonce}
+                        onCountsChange={setLiveFeedbackCounts}
+                        onStatus={setStatusMsg}
+                        onError={setErrorMsg}
+                      />
                     )}
                     {(activeTab === 'usage' || activeTab === 'security') && (
                       <OpsAdminPanel

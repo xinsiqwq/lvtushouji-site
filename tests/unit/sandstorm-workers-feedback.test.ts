@@ -464,16 +464,15 @@ describe('Post-V8 E07 SANDSTORM Issue Feedback Backend', () => {
     expect(rawRow!.description).not.toContain('test.player@example.com');
     expect(rawRow!.description).not.toContain('secretToken123456');
 
-    // Verify concise app_logs summary was recorded
-    const logRow = await env.DB.prepare(
+    // Verify non-critical (high) report is decoupled from app_logs (no noisy summary log written)
+    const nonCriticalLogRow = await env.DB.prepare(
       "SELECT category, level, message FROM app_logs WHERE category = 'sandstorm' AND message LIKE ? LIMIT 1",
     )
       .bind(`%${guestCreated.reportId}%`)
       .first<{ category: string; level: string; message: string }>();
-    expect(logRow).toBeTruthy();
-    expect(logRow!.level).toBe('warn');
+    expect(nonCriticalLogRow).toBeNull();
 
-    // 3. Authenticated user submission attaches verified user_id
+    // 3. Authenticated user critical submission attaches verified user_id AND writes a critical jump reminder to app_logs
     const authedUser = await registerUser('fb_user_01', 'FeedbackUser');
     const authPostRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback`, {
       method: 'POST',
@@ -492,6 +491,20 @@ describe('Post-V8 E07 SANDSTORM Issue Feedback Backend', () => {
     });
     expect(authPostRes.status).toBe(201);
     const authCreated = (await authPostRes.json()) as FeedbackSubmitResponse;
+
+    const criticalLogRow = await env.DB.prepare(
+      "SELECT category, level, message, meta_json FROM app_logs WHERE category = 'sandstorm' AND message LIKE ? LIMIT 1",
+    )
+      .bind(`%${authCreated.reportId}%`)
+      .first<{ category: string; level: string; message: string; meta_json: string }>();
+    expect(criticalLogRow).toBeTruthy();
+    expect(criticalLogRow!.level).toBe('error');
+    const criticalMeta = JSON.parse(criticalLogRow!.meta_json) as {
+      reportId?: string;
+      feedbackTabUrl?: string;
+    };
+    expect(criticalMeta.reportId).toBe(authCreated.reportId);
+    expect(criticalMeta.feedbackTabUrl).toBe(`/admin?tab=feedback&id=${authCreated.reportId}`);
 
     // 4. Detail endpoint auth: missing token -> 401; bad token -> 403; valid header & query token -> 200
     const noTokenDetail = await SELF.fetch(
@@ -563,10 +576,40 @@ describe('Post-V8 E07 SANDSTORM Issue Feedback Backend', () => {
       ok: boolean;
       items: FeedbackSummaryItem[];
       total: number;
+      counts: {
+        open: number;
+        triaged: number;
+        resolved: number;
+        closed: number;
+        total: number;
+        criticalOpen: number;
+        withScreenshot: number;
+        withErrors: number;
+      };
     };
     expect(listAll.ok).toBe(true);
     expect(listAll.total).toBe(2);
     expect(listAll.items).toHaveLength(2);
+    expect(listAll.counts).toEqual({
+      open: 2,
+      triaged: 0,
+      resolved: 0,
+      closed: 0,
+      total: 2,
+      criticalOpen: 1,
+      withScreenshot: 1,
+      withErrors: 2,
+    });
+
+    // Filter by hasScreenshot=1
+    const shotOnlyRes = await SELF.fetch(
+      `${ORIGIN}/api/sandstorm/feedback?hasScreenshot=1`,
+      { headers: { cookie: admin.cookies } },
+    );
+    expect(shotOnlyRes.status).toBe(200);
+    const shotOnly = (await shotOnlyRes.json()) as { items: FeedbackSummaryItem[]; total: number };
+    expect(shotOnly.total).toBe(1);
+    expect(shotOnly.items[0]?.id).toBe(guestCreated.reportId);
     const guestItem = listAll.items.find((x) => x.id === guestCreated.reportId)!;
     expect(guestItem.hasScreenshot).toBe(true);
     expect((guestItem as unknown as Record<string, unknown>).screenshotDataUrl).toBeUndefined();
@@ -654,6 +697,92 @@ describe('Post-V8 E07 SANDSTORM Issue Feedback Backend', () => {
       { headers: { cookie: admin.cookies } },
     );
     expect(missingDetailRes.status).toBe(404);
+
+    // 7. Admin batch status/note update (with appendNote) + DELETE cleanup
+    const unauthBatch = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback/batch`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: authedUser.cookies,
+        'x-travel-csrf': authedUser.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ ids: [guestCreated.reportId], status: 'resolved' }),
+    });
+    expect(unauthBatch.status).toBe(401);
+
+    const batchRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback/batch`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: admin.cookies,
+        'x-travel-csrf': admin.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        ids: [guestCreated.reportId, authCreated.reportId],
+        status: 'resolved',
+        adminNote: 'Fixed in batch commit abc1234',
+        appendNote: true,
+      }),
+    });
+    expect(batchRes.status).toBe(200);
+    const batchJson = (await batchRes.json()) as { ok: boolean; updated: number; ids: string[] };
+    expect(batchJson.updated).toBe(2);
+
+    const afterBatchListRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback?status=resolved`, {
+      headers: { cookie: admin.cookies },
+    });
+    const afterBatch = (await afterBatchListRes.json()) as {
+      items: FeedbackSummaryItem[];
+      counts: { resolved: number; open: number; criticalOpen: number };
+    };
+    expect(afterBatch.counts.resolved).toBe(2);
+    expect(afterBatch.counts.open).toBe(0);
+    expect(afterBatch.counts.criticalOpen).toBe(0);
+    const updatedGuest = afterBatch.items.find((x) => x.id === guestCreated.reportId)!;
+    expect(updatedGuest.adminNote).toContain('已复现，交由渲染管线排查');
+    expect(updatedGuest.adminNote).toContain('Fixed in batch commit abc1234');
+
+    // Admin DELETE removes report cleanly; non-admin rejected
+    const unauthDel = await SELF.fetch(
+      `${ORIGIN}/api/sandstorm/feedback/${guestCreated.reportId}`,
+      {
+        method: 'DELETE',
+        headers: {
+          origin: ORIGIN,
+          cookie: authedUser.cookies,
+          'x-travel-csrf': authedUser.csrfToken,
+        },
+      },
+    );
+    expect(unauthDel.status).toBe(401);
+
+    const delRes = await SELF.fetch(
+      `${ORIGIN}/api/sandstorm/feedback/${guestCreated.reportId}`,
+      {
+        method: 'DELETE',
+        headers: {
+          origin: ORIGIN,
+          cookie: admin.cookies,
+          'x-travel-csrf': admin.csrfToken,
+        },
+      },
+    );
+    expect(delRes.status).toBe(200);
+
+    const delAgain = await SELF.fetch(
+      `${ORIGIN}/api/sandstorm/feedback/${guestCreated.reportId}`,
+      {
+        method: 'DELETE',
+        headers: {
+          origin: ORIGIN,
+          cookie: admin.cookies,
+          'x-travel-csrf': admin.csrfToken,
+        },
+      },
+    );
+    expect(delAgain.status).toBe(404);
   });
 
   it('accepts ~250 KiB screenshot via POST/GET and rejects >360 KiB screenshot (400) and >512 KiB body (413)', async () => {

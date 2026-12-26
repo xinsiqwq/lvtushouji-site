@@ -135,6 +135,39 @@ export interface FeedbackDetailRecord extends Omit<FeedbackSummaryItem, 'hasScre
   userAgent: string | null;
 }
 
+export interface FeedbackStatusCounts {
+  open: number;
+  triaged: number;
+  resolved: number;
+  closed: number;
+  total: number;
+  criticalOpen: number;
+  withScreenshot: number;
+  withErrors: number;
+}
+
+export interface FeedbackListResponse {
+  ok: true;
+  items: FeedbackSummaryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  counts: FeedbackStatusCounts;
+}
+
+export interface FeedbackBatchPatchPayload {
+  ids: string[];
+  status?: FeedbackStatus;
+  adminNote?: string;
+  appendNote?: boolean;
+}
+
+export interface FeedbackBatchPatchResponse {
+  ok: true;
+  updated: number;
+  ids: string[];
+}
+
 export type ValidationResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: string };

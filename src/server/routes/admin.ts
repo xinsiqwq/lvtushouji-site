@@ -3279,6 +3279,7 @@ adminRoutes.get('/overview', async (c) => {
     recentLogRows,
     recentVaultFilesRows,
     recentVaultReqRows,
+    feedbackCountsRow,
   ] = await Promise.all([
     db
       .prepare("SELECT COUNT(*) AS cnt FROM vault_upload_requests WHERE status = 'pending'")
@@ -3429,6 +3430,14 @@ adminRoutes.get('/overview', async (c) => {
         username: string | null;
         display_name: string | null;
       }>(),
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) AS open_cnt,
+                COALESCE(SUM(CASE WHEN status = 'open' AND severity = 'critical' THEN 1 ELSE 0 END), 0) AS critical_open_cnt
+         FROM sandstorm_feedback_reports`,
+      )
+      .first<{ open_cnt: number; critical_open_cnt: number }>()
+      .catch(() => null),
   ]);
 
   const activityItems: Array<AdminOverviewActivityItem & { _ts: number }> = [];
@@ -3565,6 +3574,8 @@ adminRoutes.get('/overview', async (c) => {
       inboxSubmissions: Number(pendingInboxCountRow?.cnt ?? 0),
       mediaLocation: Number(mediaStatsRow?.pending_location ?? 0),
       trashItems: Number(trashCountRow?.cnt ?? 0),
+      feedbackOpen: Number(feedbackCountsRow?.open_cnt ?? 0),
+      feedbackCriticalOpen: Number(feedbackCountsRow?.critical_open_cnt ?? 0),
     },
     recentPendingRequests: recentPendingReqRows.results.map(mapVaultUploadRequestRow),
     vaultStats: {
