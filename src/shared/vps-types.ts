@@ -96,6 +96,10 @@ export type VpsProxyDeviceSpec = {
   monthlyCapGb: number;
   note: string;
   createdAt: string;
+  /** Optional ISO-8601 UTC expiry timestamp; VPS auto-suspends once reached. */
+  expiresAt?: string | null;
+  /** Monotonic credential generation counter; incrementing rotates VPS-local secrets. */
+  keyVersion?: number;
 };
 
 export type VpsProxyDeviceStat = {
@@ -113,6 +117,9 @@ export type VpsProxyDeviceStat = {
   monthDownGb: number;
   monthlyCapGb: number;
   infoPath: string;
+  expiresAt?: string | null;
+  expired?: boolean;
+  keyVersion?: number;
 };
 
 export type VpsCakeHealth = {
@@ -425,6 +432,40 @@ export type VpsLiveTokenResponse = {
   token: string;
   expiresAt: string;
   intervalSec: number;
+};
+
+export type VpsDeviceExportTokenResponse = {
+  exportUrl: string;
+  deviceId: string;
+  token: string;
+  expiresAt: string;
+};
+
+export type VpsDirectSyncTrigger = {
+  syncUrl: string;
+  token: string;
+  expiresAt: string;
+};
+
+export type VpsDirectDeviceProtocolLink = {
+  protocol: VpsProxyProtocol;
+  label: string;
+  port: number;
+  transport: string;
+  uri: string;
+  earlyDataUri?: string;
+};
+
+export type VpsDirectDeviceExportPayload = {
+  deviceId: string;
+  label: string;
+  isDefault: boolean;
+  status: 'ACTIVE' | 'DISABLED' | 'CAPPED' | 'EXPIRED';
+  updatedAt: string;
+  keyVersion: number;
+  protocols: VpsDirectDeviceProtocolLink[];
+  clashYaml: string;
+  rawText: string;
 };
 
 export type VpsLiveFrame = {

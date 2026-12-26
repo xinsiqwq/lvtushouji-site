@@ -54,6 +54,8 @@ OUTBOUND_PROBES = (
 )
 
 _LIVE_AUTH_RE = re.compile(r'^Bearer v1\.([0-9]{1,16})\.([0-9a-fA-F]{32})\.([0-9a-fA-F]{64})$')
+_DEV_EXPORT_AUTH_RE = re.compile(r'^Bearer dev1\.([0-9]{1,16})\.([0-9a-fA-F]{32})\.([0-9a-fA-F]{64})$')
+_SYNC_TRIGGER_AUTH_RE = re.compile(r'^Bearer sync1\.([0-9]{1,16})\.([0-9a-fA-F]{32})\.([0-9a-fA-F]{64})$')
 _DEVICE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{1,23}$')
 _SIZE_RE = re.compile(r'(\d+(?:\.\d+)?)\s*([KMGT]?i?B|[BKMGT])\b', re.IGNORECASE)
 _UNIT_MB = {
@@ -73,7 +75,7 @@ _UNIT_MB = {
 }
 _REDACT_PATTERNS = (
     (re.compile(r'(?i)\bBearer\s+[^\s"\'`,;]+'), 'Bearer [REDACTED]'),
-    (re.compile(r'\bv1\.\d+\.[0-9a-fA-F]{16,}\.[0-9a-fA-F]{32,}\b'), '[REDACTED]'),
+    (re.compile(r'\b(?:v1|dev1|sync1)\.\d+\.[0-9a-fA-F]{16,}\.[0-9a-fA-F]{32,}\b'), '[REDACTED]'),
     (re.compile(r'(?i)\b(authorization|token|secret|password|apikey|api_key)\s*[:=]\s*[^\s"\'`,;&]+'), r'\1=[REDACTED]'),
     (re.compile(r'(?i)\b(trojan|vless|hysteria2|hy2)://[^\s"\'`,;]+'), r'\1://[REDACTED]'),
 )
@@ -249,6 +251,10 @@ def validate(v):
                 check(isinstance(d['note'], str) and len(d['note']) <= 120)
             if 'createdAt' in d and d['createdAt'] is not None:
                 check(isinstance(d['createdAt'], str) and len(d['createdAt']) <= 40)
+            if 'expiresAt' in d and d['expiresAt'] is not None:
+                check(isinstance(d['expiresAt'], str) and len(d['expiresAt']) <= 40)
+            if 'keyVersion' in d and d['keyVersion'] is not None:
+                check(type(d['keyVersion']) is int and 1 <= d['keyVersion'] <= 10000)
     return v
 
 
@@ -427,7 +433,7 @@ def save_device_secrets(secrets_map):
 
 
 def ensure_device_secrets(specs, secrets_map):
-    """Ensure local credentials exist for each sub-device; never logs or transmits secrets."""
+    """Ensure local credentials exist for each sub-device and rotate when keyVersion increments."""
     updated = {k: dict(v) for k, v in (secrets_map or {}).items() if isinstance(v, dict)}
     wanted = {s['id'] for s in specs}
     changed = False
@@ -436,21 +442,51 @@ def ensure_device_secrets(specs, secrets_map):
         changed = True
     for spec in specs:
         did = spec['id']
+        want_ver = int(spec.get('keyVersion') or 1)
         sec = updated.get(did)
         if not isinstance(sec, dict):
             sec = {}
             updated[did] = sec
             changed = True
-        if not sec.get('trojanPassword'):
+        cur_ver = int(sec.get('keyVersion') or 1)
+        rotating = want_ver > cur_ver
+        if rotating or not sec.get('trojanPassword'):
             sec['trojanPassword'] = secrets.token_urlsafe(24)
             changed = True
-        if not sec.get('vlessUuid'):
+        if rotating or not sec.get('vlessUuid'):
             sec['vlessUuid'] = str(uuid.uuid4())
             changed = True
-        if not sec.get('hy2Password'):
+        if rotating or not sec.get('hy2Password'):
             sec['hy2Password'] = secrets.token_urlsafe(24)
             changed = True
+        if sec.get('keyVersion') != want_ver:
+            sec['keyVersion'] = want_ver
+            changed = True
     return updated, changed
+
+
+def parse_iso_ts(raw):
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        if s.endswith('Z') or s.endswith('z'):
+            s = s[:-1] + '+00:00'
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def device_expired(spec, now=None):
+    exp_ts = parse_iso_ts(spec.get('expiresAt'))
+    if exp_ts is None:
+        return False
+    return (time.time() if now is None else float(now)) >= exp_ts
 
 
 def device_capped(state, spec):
@@ -528,17 +564,11 @@ def extract_server_uri_meta(xray_raw, site_text='', hy2_text=''):
     return meta, default_creds
 
 
-def render_device_uri_file(dev_id, label, protocols, creds, meta, enabled=True, capped_flag=False):
-    """Render local-only 0600 URI file for a single device (never sent to Worker)."""
+def build_device_protocol_links(dev_id, protocols, creds, meta):
+    """Build structured per-protocol share URIs strictly in-memory on VPS."""
     host = meta.get('host') or PROXY_HOST
-    status = 'ACTIVE' if (enabled and not capped_flag) else ('CAPPED' if capped_flag else 'DISABLED')
-    lines = [
-        f'# LVT Edge Proxy Device: {label} ({dev_id})',
-        f'# Status: {status} | Updated: {iso()}',
-        '# Local-only credentials (mode 0600). Keep private.',
-        '',
-    ]
     q = urllib.parse.quote
+    links = []
     if 'trojan' in protocols and creds.get('trojanPassword') and meta.get('wsPath'):
         ws_path = meta['wsPath']
         pw_q = q(creds['trojanPassword'], safe='')
@@ -548,22 +578,29 @@ def render_device_uri_file(dev_id, label, protocols, creds, meta, enabled=True, 
         ed_path = ws_path + ('&ed=2048' if '?' in ws_path else '?ed=2048')
         uri_ed = (f'trojan://{pw_q}@{host}:443?security=tls&sni={host}&type=ws'
                   f'&host={host}&path={q(ed_path, safe="")}#{q(f"LVT-Trojan-ED-{dev_id}", safe="")}')
-        lines.extend([
-            '[Trojan-WS-443]',
-            uri,
-            '# Optional 0-RTT early-data variant (?ed=2048 for Clash/Mihomo/v2rayN/Sing-box):',
-            f'# {uri_ed}',
-            '',
-        ])
+        links.append(dict(
+            protocol='trojan',
+            label='Trojan WS',
+            port=443,
+            transport='TCP · WS + TLS',
+            uri=uri,
+            earlyDataUri=uri_ed,
+        ))
     if 'xhttp' in protocols and creds.get('vlessUuid') and meta.get('xhttpPath'):
         uid = creds['vlessUuid']
         xp = meta['xhttpPath']
         uri = (f'vless://{uid}@{host}:443?encryption=none&security=tls&sni={host}'
                f'&type=xhttp&host={host}&path={q(xp, safe="")}&mode=auto#{q(f"LVT-XHTTP-{dev_id}", safe="")}')
-        lines.extend(['[VLESS-XHTTP-443]', uri, ''])
+        links.append(dict(
+            protocol='xhttp',
+            label='VLESS XHTTP',
+            port=443,
+            transport='TCP · HTTP/2 XHTTP',
+            uri=uri,
+        ))
     if 'reality' in protocols and creds.get('vlessUuid') and meta.get('realityPbk'):
         uid = creds['vlessUuid']
-        rport = meta.get('realityPort', 8443)
+        rport = int(meta.get('realityPort', 8443))
         sni = meta.get('realitySni') or 'www.microsoft.com'
         pbk = meta['realityPbk']
         sid = meta.get('realitySid', '')
@@ -580,18 +617,369 @@ def render_device_uri_file(dev_id, label, protocols, creds, meta, enabled=True, 
         ]
         qs = '&'.join(p for p in params if p)
         uri = f'vless://{uid}@{host}:{rport}?{qs}#{q(f"LVT-Reality-{dev_id}", safe="")}'
-        lines.extend(['[VLESS-REALITY-8443]', uri, ''])
+        links.append(dict(
+            protocol='reality',
+            label='VLESS Reality',
+            port=rport,
+            transport=f'TCP · REALITY ({sni})',
+            uri=uri,
+        ))
     if 'hysteria2' in protocols and creds.get('hy2Password') and meta.get('hy2Port'):
-        hport = meta['hy2Port']
+        hport = int(meta['hy2Port'])
         auth = f'{q(dev_id, safe="")}:{q(creds["hy2Password"], safe="")}'
         uri = f'hysteria2://{auth}@{host}:{hport}/?sni={host}#{q(f"LVT-Hy2-{dev_id}", safe="")}'
-        lines.extend(['[Hysteria2-UDP-8443]', uri, ''])
+        links.append(dict(
+            protocol='hysteria2',
+            label='Hysteria2',
+            port=hport,
+            transport='UDP · QUIC Hysteria2',
+            uri=uri,
+        ))
+    return links
+
+
+def render_clash_mihomo_yaml(dev_id, label, protocols, creds, meta):
+    """Render ready-to-import Mihomo (Clash.Meta) YAML strictly in-memory on VPS."""
+    host = meta.get('host') or PROXY_HOST
+    j = json.dumps
+    suffix = '' if dev_id == 'default' else f'-{dev_id}'
+    proxy_blocks = []
+    proxy_names = []
+
+    if 'reality' in protocols and creds.get('vlessUuid') and meta.get('realityPbk'):
+        name = f'LVT-Reality{suffix}'
+        proxy_names.append(name)
+        rport = int(meta.get('realityPort', 8443))
+        sni = meta.get('realitySni') or 'www.microsoft.com'
+        flow = meta.get('realityFlow') or 'xtls-rprx-vision'
+        sid = meta.get('realitySid', '')
+        block = [
+            f'  - name: {j(name)}',
+            '    type: vless',
+            f'    server: {j(host)}',
+            f'    port: {rport}',
+            f'    uuid: {j(creds["vlessUuid"])}',
+            '    network: tcp',
+            '    udp: true',
+            '    tls: true',
+        ]
+        if flow:
+            block.append(f'    flow: {j(flow)}')
+        block.extend([
+            f'    servername: {j(sni)}',
+            '    client-fingerprint: chrome',
+            '    reality-opts:',
+            f'      public-key: {j(meta["realityPbk"])}',
+            f'      short-id: {j(sid)}',
+            '      support-x25519mlkem768: true',
+        ])
+        proxy_blocks.append('\n'.join(block))
+
+    if 'hysteria2' in protocols and creds.get('hy2Password') and meta.get('hy2Port'):
+        name = f'LVT-Hy2{suffix}'
+        proxy_names.append(name)
+        hport = int(meta['hy2Port'])
+        hy2_auth = f"{dev_id}:{creds['hy2Password']}"
+        block = [
+            f'  - name: {j(name)}',
+            '    type: hysteria2',
+            f'    server: {j(host)}',
+            f'    port: {hport}',
+            f'    password: {j(hy2_auth)}',
+            f'    sni: {j(host)}',
+            '    alpn:',
+            '      - h3',
+            '    skip-cert-verify: false',
+        ]
+        proxy_blocks.append('\n'.join(block))
+
+    if 'xhttp' in protocols and creds.get('vlessUuid') and meta.get('xhttpPath'):
+        name = f'LVT-XHTTP{suffix}'
+        proxy_names.append(name)
+        block = [
+            f'  - name: {j(name)}',
+            '    type: vless',
+            f'    server: {j(host)}',
+            '    port: 443',
+            f'    uuid: {j(creds["vlessUuid"])}',
+            '    udp: true',
+            '    tls: true',
+            f'    servername: {j(host)}',
+            '    client-fingerprint: chrome',
+            '    alpn:',
+            '      - h2',
+            '      - http/1.1',
+            '    network: xhttp',
+            '    xhttp-opts:',
+            f'      path: {j(meta["xhttpPath"])}',
+            f'      host: {j(host)}',
+            '      mode: auto',
+        ]
+        proxy_blocks.append('\n'.join(block))
+
+    if 'trojan' in protocols and creds.get('trojanPassword') and meta.get('wsPath'):
+        name = f'LVT-Trojan{suffix}'
+        proxy_names.append(name)
+        block = [
+            f'  - name: {j(name)}',
+            '    type: trojan',
+            f'    server: {j(host)}',
+            '    port: 443',
+            f'    password: {j(creds["trojanPassword"])}',
+            '    udp: true',
+            f'    sni: {j(host)}',
+            '    client-fingerprint: chrome',
+            '    alpn:',
+            '      - http/1.1',
+            '    skip-cert-verify: false',
+            '    network: ws',
+            '    ws-opts:',
+            f'      path: {j(meta["wsPath"])}',
+            '      headers:',
+            f'        Host: {j(host)}',
+        ]
+        proxy_blocks.append('\n'.join(block))
+
+    select_members = ['      - ♻️ 自动选择'] + [f'      - {j(n)}' for n in proxy_names] + ['      - DIRECT']
+    auto_members = [f'      - {j(n)}' for n in proxy_names] or ['      - DIRECT']
+    safe_label = re.sub(r'[\r\n]+', ' ', str(label or dev_id)).strip()
+
+    lines = [
+        '# =====================================================================',
+        f'#  mihomo (Clash.Meta) 配置 · 设备：{safe_label} ({dev_id})',
+        '#  适用：Clash Verge Rev / Mihomo Party / FlClash / CMFA / ClashX Meta',
+        '#  由 VPS 本地实时生成（零落库），请勿公开分享',
+        '# =====================================================================',
+        '',
+        'mixed-port: 7890',
+        'allow-lan: false',
+        'bind-address: "*"',
+        'mode: rule',
+        'log-level: warning',
+        'ipv6: true',
+        'unified-delay: true',
+        'tcp-concurrent: true',
+        'find-process-mode: strict',
+        'global-client-fingerprint: chrome',
+        'external-controller: 127.0.0.1:9090',
+        '',
+        'profile:',
+        '  store-selected: true',
+        '  store-fake-ip: true',
+        '',
+        'geodata-mode: true',
+        'geodata-loader: standard',
+        'geo-auto-update: true',
+        'geo-update-interval: 24',
+        'geox-url:',
+        '  geoip: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"',
+        '  geosite: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"',
+        '  mmdb: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb"',
+        '',
+        'sniffer:',
+        '  enable: true',
+        '  force-dns-mapping: true',
+        '  parse-pure-ip: true',
+        '  override-destination: true',
+        '  sniff:',
+        '    HTTP:',
+        '      ports: [80, 8080-8880]',
+        '    TLS:',
+        '      ports: [443, 8443]',
+        '    QUIC:',
+        '      ports: [443, 8443]',
+        '  skip-domain:',
+        '    - "Mijia Cloud"',
+        '    - "+.push.apple.com"',
+        '',
+        'tun:',
+        '  enable: false',
+        '  stack: mixed',
+        '  auto-route: true',
+        '  auto-redirect: false',
+        '  auto-detect-interface: true',
+        '  strict-route: true',
+        '  dns-hijack:',
+        '    - any:53',
+        '    - tcp://any:53',
+        '',
+        'dns:',
+        '  enable: true',
+        '  listen: 0.0.0.0:1053',
+        '  ipv6: true',
+        '  respect-rules: true',
+        '  enhanced-mode: fake-ip',
+        '  fake-ip-range: 198.18.0.1/16',
+        '  fake-ip-filter:',
+        '    - "geosite:private"',
+        '    - "+.lan"',
+        '    - "+.local"',
+        '    - "+.msftconnecttest.com"',
+        '    - "+.msftncsi.com"',
+        '    - "localhost.ptlogin2.qq.com"',
+        '    - "+.stun.*.*"',
+        '    - "+.stun.*.*.*"',
+        '    - "time.*.com"',
+        '    - "ntp.*.com"',
+        '    - "+.market.xiaomi.com"',
+        '  default-nameserver:',
+        '    - 223.5.5.5',
+        '    - 119.29.29.29',
+        '  proxy-server-nameserver:',
+        '    - https://223.5.5.5/dns-query',
+        '    - https://1.12.12.12/dns-query',
+        '  nameserver-policy:',
+        '    "geosite:cn,private":',
+        '      - https://223.5.5.5/dns-query',
+        '      - https://1.12.12.12/dns-query',
+        '  nameserver:',
+        '    - https://1.1.1.1/dns-query',
+        '    - https://8.8.8.8/dns-query',
+        '',
+        'proxies:',
+        '\n\n'.join(proxy_blocks) if proxy_blocks else '  []',
+        '',
+        'proxy-groups:',
+        '  - name: 🚀 节点选择',
+        '    type: select',
+        '    proxies:',
+        *select_members,
+        '',
+        '  - name: ♻️ 自动选择',
+        '    type: url-test',
+        '    proxies:',
+        *auto_members,
+        '    url: https://www.gstatic.com/generate_204',
+        '    interval: 300',
+        '    tolerance: 50',
+        '',
+        'rules:',
+        '  - GEOSITE,private,DIRECT',
+        '  - GEOIP,private,DIRECT,no-resolve',
+        '  - GEOSITE,cn,DIRECT',
+        '  - GEOSITE,geolocation-!cn,🚀 节点选择',
+        '  - GEOIP,CN,DIRECT',
+        '  - MATCH,🚀 节点选择',
+        '',
+    ]
+    return '\n'.join(lines)
+
+
+def render_device_uri_file(dev_id, label, protocols, creds, meta, enabled=True, capped_flag=False, expired_flag=False):
+    """Render local-only 0600 URI file for a single device (never sent to Worker)."""
+    if expired_flag:
+        status = 'EXPIRED'
+    elif capped_flag:
+        status = 'CAPPED'
+    elif enabled:
+        status = 'ACTIVE'
+    else:
+        status = 'DISABLED'
+    lines = [
+        f'# LVT Edge Proxy Device: {label} ({dev_id})',
+        f'# Status: {status} | Updated: {iso()}',
+        '# Local-only credentials (mode 0600). Keep private.',
+        '',
+    ]
+    section_titles = {
+        'trojan': '[Trojan-WS-443]',
+        'xhttp': '[VLESS-XHTTP-443]',
+        'reality': '[VLESS-REALITY-8443]',
+        'hysteria2': '[Hysteria2-UDP-8443]',
+    }
+    for link in build_device_protocol_links(dev_id, protocols, creds, meta):
+        lines.append(section_titles.get(link['protocol'], f'[{link["label"]}]'))
+        lines.append(link['uri'])
+        if link.get('earlyDataUri'):
+            lines.append('# Optional 0-RTT early-data variant (?ed=2048 for Clash/Mihomo/v2rayN/Sing-box):')
+            lines.append(f'# {link["earlyDataUri"]}')
+        lines.append('')
     return '\n'.join(lines).rstrip('\n') + '\n'
 
 
-def write_device_uri_files(specs, secrets_map, xray_raw, hy2_text='', capped_ids=None, site_text=''):
+def build_device_export_payload(dev_id, state=None):
+    """Build direct-to-admin export payload (URIs + Mihomo YAML) strictly in-memory on VPS."""
+    if not isinstance(dev_id, str):
+        return None
+    dev_id = dev_id.strip()
+    if dev_id != 'default' and not _DEVICE_ID_RE.fullmatch(dev_id):
+        return None
+    xray_raw = XRAY.read_text(encoding='utf-8') if XRAY.exists() else ''
+    site_text = NGINX_SITE.read_text(encoding='utf-8') if NGINX_SITE.exists() else ''
+    hy2_text = HYSTERIA_CFG.read_text(encoding='utf-8') if HYSTERIA_CFG.exists() else ''
+    meta, default_creds = extract_server_uri_meta(xray_raw, site_text=site_text, hy2_text=hy2_text)
+    st = state if isinstance(state, dict) else {}
+    view = st.get('view') if isinstance(st.get('view'), dict) else {}
+
+    if dev_id == 'default':
+        protos = []
+        if default_creds.get('trojanPassword') and meta.get('wsPath'):
+            protos.append('trojan')
+        if default_creds.get('vlessUuid') and meta.get('xhttpPath'):
+            protos.append('xhttp')
+        if default_creds.get('vlessUuid') and meta.get('realityPbk'):
+            protos.append('reality')
+        if default_creds.get('hy2Password') and meta.get('hy2Port'):
+            protos.append('hysteria2')
+        if not protos:
+            return None
+        proxy_cfg = view.get('proxy') if isinstance(view.get('proxy'), dict) else {}
+        enabled = bool(proxy_cfg.get('enabled', True))
+        capped_flag = bool(st.get('suspended', False))
+        status = 'CAPPED' if capped_flag else ('ACTIVE' if enabled else 'DISABLED')
+        label = '默认主账号'
+        creds = default_creds
+        key_ver = 1
+        expired_flag = False
+    else:
+        secs = load_device_secrets()
+        creds = secs.get(dev_id)
+        if not isinstance(creds, dict) or not (
+            creds.get('trojanPassword') or creds.get('vlessUuid') or creds.get('hy2Password')
+        ):
+            return None
+        specs = [s for s in (view.get('proxyDevices') or []) if isinstance(s, dict)]
+        spec = next((s for s in specs if s.get('id') == dev_id), None)
+        label = (spec.get('label') if spec else None) or dev_id
+        protos = list(spec.get('protocols') or PROXY_PROTOCOLS) if spec else list(PROXY_PROTOCOLS)
+        enabled = bool(spec.get('enabled', True)) if spec else True
+        capped_flag = device_capped(st, spec) if spec else False
+        expired_flag = device_expired(spec) if spec else False
+        key_ver = int(creds.get('keyVersion') or (spec.get('keyVersion') if spec else 1) or 1)
+        if expired_flag:
+            status = 'EXPIRED'
+        elif capped_flag:
+            status = 'CAPPED'
+        elif enabled:
+            status = 'ACTIVE'
+        else:
+            status = 'DISABLED'
+
+    links = build_device_protocol_links(dev_id, protos, creds, meta)
+    if not links:
+        return None
+    clash_yaml = render_clash_mihomo_yaml(dev_id, label, protos, creds, meta)
+    raw_text = render_device_uri_file(
+        dev_id, label, protos, creds, meta,
+        enabled=enabled, capped_flag=capped_flag, expired_flag=expired_flag,
+    )
+    return dict(
+        deviceId=dev_id,
+        label=label,
+        isDefault=(dev_id == 'default'),
+        status=status,
+        updatedAt=iso(),
+        keyVersion=key_ver,
+        protocols=links,
+        clashYaml=clash_yaml,
+        rawText=raw_text,
+    )
+
+
+def write_device_uri_files(specs, secrets_map, xray_raw, hy2_text='', capped_ids=None, site_text='', expired_ids=None):
     """Write 0600 URI files exclusively under /var/lib/lvt-agent/devices/ (ProtectHome safe)."""
     capped_set = set(capped_ids or ())
+    expired_set = set(expired_ids or ())
     DEVICES_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.chmod(DEVICES_DIR, 0o700)
@@ -618,7 +1006,9 @@ def write_device_uri_files(specs, secrets_map, xray_raw, hy2_text='', capped_ids
         active_files.add(fname)
         content = render_device_uri_file(
             did, spec.get('label', did), spec.get('protocols', []), sec, meta,
-            enabled=bool(spec.get('enabled', True)), capped_flag=(did in capped_set),
+            enabled=bool(spec.get('enabled', True)),
+            capped_flag=(did in capped_set),
+            expired_flag=(did in expired_set),
         )
         atomic(DEVICES_DIR / fname, content, 0o600)
     for existing in DEVICES_DIR.glob('*.txt'):
@@ -799,7 +1189,7 @@ def set_hysteria(enable, changed=False):
         run('systemctl', 'stop', 'hysteria-server')
 
 
-def apply(v, lines, suspend, capped_ids=None):
+def apply(v, lines, suspend, capped_ids=None, expired_ids=None):
     files = nginx_files(v['edge'], v['blockedUserAgents'] if v['edge']['syncSiteBlocklist'] else [], v['proxy'])
     old = {p: p.read_text() for p in files}
     raw = XRAY.read_text()
@@ -815,12 +1205,13 @@ def apply(v, lines, suspend, capped_ids=None):
     hy2_new = hy2_old
     if specs is not None:
         capped_set = set(capped_ids or ())
+        expired_set = set(expired_ids or ())
         old_secs = load_device_secrets()
         sec_map, sec_changed = ensure_device_secrets(specs, old_secs)
         if sec_changed:
             save_device_secrets(sec_map)
         dev_entries = [
-            dict(d, active=bool(d.get('enabled')) and (d['id'] not in capped_set))
+            dict(d, active=bool(d.get('enabled')) and (d['id'] not in capped_set) and (d['id'] not in expired_set))
             for d in specs
         ]
         if hy2_exists:
@@ -854,7 +1245,10 @@ def apply(v, lines, suspend, capped_ids=None):
         guard(lines)
         if specs is not None:
             site_text = NGINX_SITE.read_text(encoding='utf-8') if NGINX_SITE.exists() else ''
-            write_device_uri_files(specs, sec_map, new, hy2_text=hy2_new, capped_ids=capped_ids, site_text=site_text)
+            write_device_uri_files(
+                specs, sec_map, new, hy2_text=hy2_new,
+                capped_ids=capped_ids, site_text=site_text, expired_ids=expired_ids,
+            )
     except Exception:
         write_files({XRAY: raw})
         if hy2_exists and hy2_new != hy2_old:
@@ -1557,7 +1951,10 @@ def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None, 
     v = view if isinstance(view, dict) else (state.get('view') if isinstance(state.get('view'), dict) else {})
     proxy_cfg = v.get('proxy') if isinstance(v.get('proxy'), dict) else {}
     specs = [s for s in (v.get('proxyDevices') or []) if isinstance(s, dict) and s.get('id')]
-    has_active_sub_devices = any(bool(s.get('enabled', True)) and not device_capped(state, s) for s in specs)
+    has_active_sub_devices = any(
+        bool(s.get('enabled', True)) and not device_capped(state, s) and not device_expired(s)
+        for s in specs
+    )
     only_default_usage = not any(k != 'default' for k in dev_stats.keys())
 
     default_protos = ['trojan', 'reality']
@@ -1566,7 +1963,8 @@ def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None, 
     if HYSTERIA_CFG.exists():
         default_protos.append('hysteria2')
 
-    def _entry(dev_id, label, is_default, enabled, is_capped, protos, cap_gb):
+    def _entry(dev_id, label, is_default, enabled, is_capped, protos, cap_gb,
+               expires_at=None, is_expired=False, key_ver=None):
         rec = dev_stats.get(dev_id) if isinstance(dev_stats.get(dev_id), dict) else {}
         monthly = rec.get('monthly', [0, 0])
         m_up = int(monthly[0]) if isinstance(monthly, list) and len(monthly) == 2 else 0
@@ -1587,7 +1985,7 @@ def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None, 
         conns = int(hy2_online.get(dev_id, 0))
         if is_default and not has_active_sub_devices:
             conns += max(0, int(xray_conns or 0))
-        return dict(
+        item = dict(
             id=dev_id,
             label=label,
             isDefault=is_default,
@@ -1603,6 +2001,13 @@ def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None, 
             monthlyCapGb=float(cap_gb or 0),
             infoPath=f'/root/xray-devices/{dev_id}.txt',
         )
+        if expires_at:
+            item['expiresAt'] = expires_at
+        if is_expired:
+            item['expired'] = True
+        if key_ver is not None:
+            item['keyVersion'] = int(key_ver)
+        return item
 
     out = [
         _entry(
@@ -1623,6 +2028,9 @@ def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None, 
             device_capped(state, spec),
             spec.get('protocols') or [],
             spec.get('monthlyCapGb', 0),
+            expires_at=spec.get('expiresAt'),
+            is_expired=device_expired(spec),
+            key_ver=int(spec.get('keyVersion') or 1),
         ))
     return out
 
@@ -2542,6 +2950,28 @@ def collect_ssh_audit():
     return sessions, logins
 
 
+class _NonceReplayGuard:
+    """In-memory single-use nonce guard for short-lived direct VPS tokens."""
+
+    def __init__(self, max_entries=2048):
+        self._lock = threading.Lock()
+        self._seen = {}
+        self._max_entries = max_entries
+
+    def consume(self, nonce, exp_ms, now_ms):
+        with self._lock:
+            expired = [k for k, v in self._seen.items() if v <= now_ms]
+            for k in expired:
+                self._seen.pop(k, None)
+            if nonce in self._seen:
+                return False
+            if len(self._seen) >= self._max_entries:
+                oldest = min(self._seen, key=self._seen.get)
+                self._seen.pop(oldest, None)
+            self._seen[nonce] = exp_ms
+            return True
+
+
 def verify_live_token(secret, auth_header, origin, now_ms=None):
     if not isinstance(secret, str) or not secret:
         return None
@@ -2562,6 +2992,61 @@ def verify_live_token(secret, auth_header, origin, now_ms=None):
     payload = 'vps-live-v1:' + str(exp_ms) + ':' + nonce_hex + ':' + origin
     expected = hmac.new(secret.encode('utf-8'), payload.encode('utf-8'), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig_hex.lower(), expected):
+        return None
+    return exp_ms
+
+
+def verify_device_export_token(secret, auth_header, origin, device_id, now_ms=None, replay_guard=None):
+    if not isinstance(secret, str) or not secret:
+        return None
+    if not isinstance(auth_header, str) or not isinstance(origin, str) or not isinstance(device_id, str):
+        return None
+    origin = origin.strip()
+    device_id = device_id.strip()
+    if origin not in LIVE_ALLOWED_ORIGINS:
+        return None
+    if device_id != 'default' and not _DEVICE_ID_RE.fullmatch(device_id):
+        return None
+    m = _DEV_EXPORT_AUTH_RE.fullmatch(auth_header.strip())
+    if not m:
+        return None
+    exp_ms = int(m.group(1))
+    nonce_hex = m.group(2).lower()
+    sig_hex = m.group(3)
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    if not (now < exp_ms <= now + 90_000):
+        return None
+    payload = f'vps-dev-export-v1:{exp_ms}:{nonce_hex}:{origin}:{device_id}'
+    expected = hmac.new(secret.encode('utf-8'), payload.encode('utf-8'), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig_hex.lower(), expected):
+        return None
+    if replay_guard is not None and not replay_guard.consume(f'dev:{nonce_hex}', exp_ms, now):
+        return None
+    return exp_ms
+
+
+def verify_sync_trigger_token(secret, auth_header, origin, now_ms=None, replay_guard=None):
+    if not isinstance(secret, str) or not secret:
+        return None
+    if not isinstance(auth_header, str) or not isinstance(origin, str):
+        return None
+    origin = origin.strip()
+    if origin not in LIVE_ALLOWED_ORIGINS:
+        return None
+    m = _SYNC_TRIGGER_AUTH_RE.fullmatch(auth_header.strip())
+    if not m:
+        return None
+    exp_ms = int(m.group(1))
+    nonce_hex = m.group(2).lower()
+    sig_hex = m.group(3)
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    if not (now < exp_ms <= now + 60_000):
+        return None
+    payload = f'vps-sync-v1:{exp_ms}:{nonce_hex}:{origin}'
+    expected = hmac.new(secret.encode('utf-8'), payload.encode('utf-8'), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig_hex.lower(), expected):
+        return None
+    if replay_guard is not None and not replay_guard.consume(f'sync:{nonce_hex}', exp_ms, now):
         return None
     return exp_ms
 
@@ -3135,6 +3620,29 @@ class _LiveRequestHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
 
+    def _send_json(self, status, obj, origin=None):
+        body = json.dumps(obj, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store, private')
+        self.send_header('Pragma', 'no-cache')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Connection', 'close')
+        if origin:
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Vary', 'Origin')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _resolve_effective_origin(self):
+        origin = (self.headers.get('Origin') or '').strip()
+        if origin:
+            return origin, origin
+        host_hdr = (self.headers.get('Host') or '').strip().split(':', 1)[0].lower()
+        candidate = f'https://{host_hdr}' if host_hdr else ''
+        return '', candidate if candidate in LIVE_ALLOWED_ORIGINS else ''
+
     def _write_sse(self, data):
         self.wfile.write(data)
         self.wfile.flush()
@@ -3188,31 +3696,72 @@ class _LiveRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         path = urllib.parse.urlsplit(self.path).path
-        if path != '/stream':
+        if path not in ('/stream', '/device'):
             self._send_empty(404)
             return
         origin = (self.headers.get('Origin') or '').strip()
         if origin not in LIVE_ALLOWED_ORIGINS:
             self._send_empty(403)
             return
+        methods = 'GET, POST, OPTIONS' if path == '/device' else 'GET, OPTIONS'
         self._send_empty(204, {
             'Access-Control-Allow-Origin': origin,
-            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Methods': methods,
             'Access-Control-Allow-Headers': 'Authorization, Cache-Control',
             'Access-Control-Max-Age': '600',
             'Vary': 'Origin',
         })
 
-    def do_GET(self):
+    def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
+        if path != '/device':
+            self._send_empty(404)
+            return
+        origin, effective_origin = self._resolve_effective_origin()
+        auth = self.headers.get('Authorization') or ''
+        secret = self.server.get_secret()
+        exp_ms = verify_sync_trigger_token(
+            secret, auth, effective_origin, replay_guard=self.server.replay_guard,
+        )
+        if exp_ms is None:
+            self._send_empty(403, {'Access-Control-Allow-Origin': origin or effective_origin, 'Vary': 'Origin'}
+                             if (origin or effective_origin) in LIVE_ALLOWED_ORIGINS else None)
+            return
+        triggered = False
+        agent = getattr(self.server, 'agent', None)
+        if agent is not None and hasattr(agent, 'request_immediate_sync'):
+            triggered = bool(agent.request_immediate_sync())
+        self._send_json(200, {'ok': True, 'triggered': triggered}, origin=origin or effective_origin)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if path == '/device':
+            origin, effective_origin = self._resolve_effective_origin()
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            dev_id = (qs.get('id') or [''])[0].strip()
+            auth = self.headers.get('Authorization') or ''
+            secret = self.server.get_secret()
+            exp_ms = verify_device_export_token(
+                secret, auth, effective_origin, dev_id, replay_guard=self.server.replay_guard,
+            )
+            if exp_ms is None:
+                self._send_empty(403, {'Access-Control-Allow-Origin': origin or effective_origin, 'Vary': 'Origin'}
+                                 if (origin or effective_origin) in LIVE_ALLOWED_ORIGINS else None)
+                return
+            state_snap = self.server.sampler._snapshot_agent_state()
+            payload = build_device_export_payload(dev_id, state=state_snap)
+            if payload is None:
+                self._send_json(
+                    404,
+                    {'error': '该设备凭据尚未在节点生成，请确认远程控制已开启并等待同步完成后重试'},
+                    origin=origin or effective_origin,
+                )
+                return
+            self._send_json(200, payload, origin=origin or effective_origin)
+            return
         if path == '/stream':
-            origin = (self.headers.get('Origin') or '').strip()
-            effective_origin = origin
-            if not effective_origin:
-                host_hdr = (self.headers.get('Host') or '').strip().split(':', 1)[0].lower()
-                candidate = f'https://{host_hdr}' if host_hdr else ''
-                if candidate in LIVE_ALLOWED_ORIGINS:
-                    effective_origin = candidate
+            origin, effective_origin = self._resolve_effective_origin()
             auth = self.headers.get('Authorization') or ''
             secret = self.server.get_secret()
             exp_ms = verify_live_token(secret, auth, effective_origin)
@@ -3261,9 +3810,12 @@ class LiveSseServer:
                  port=LIVE_BIND_PORT, max_clients=LIVE_MAX_CLIENTS, interval_sec=LIVE_INTERVAL_SEC):
         self.sampler = sampler or LiveSampler(agent=agent, interval_sec=interval_sec, max_clients=max_clients)
         self.stopping = threading.Event()
+        self.replay_guard = _NonceReplayGuard()
         self.httpd = _LiveHttpServer((host, port), _LiveRequestHandler)
         self.httpd.get_secret = get_secret
         self.httpd.sampler = self.sampler
+        self.httpd.agent = agent
+        self.httpd.replay_guard = self.replay_guard
         self.httpd.stopping = self.stopping
         self._thread = None
 
@@ -3320,6 +3872,8 @@ class Agent:
     def __init__(self, dry=False):
         self.dry = dry
         self.state_lock = threading.RLock()
+        self.wake_event = threading.Event()
+        self._last_wake_at = 0.0
         self.state = json.loads(STATE.read_text()) if STATE.exists() else {}
         self.window = Window()
         self.prev_client_bytes = {}
@@ -3331,6 +3885,15 @@ class Agent:
         self.load()
         if self.state.get('view'):
             validate(self.state['view'])
+
+    def request_immediate_sync(self, min_interval_sec=2.0):
+        now = time.monotonic()
+        if now - self._last_wake_at < min_interval_sec:
+            self.wake_event.set()
+            return False
+        self._last_wake_at = now
+        self.wake_event.set()
+        return True
 
     def load(self):
         check(CONFIG.stat().st_mode & 0o077 == 0 and CONFIG.stat().st_uid == 0)
@@ -3469,19 +4032,27 @@ class Agent:
         bans = next_bans(self.window, view['autoBan'], s.get('bans', {}), self.protect, time.time())
         suspend = capped(s, view['proxy'])
         capped_devs = sorted(d['id'] for d in (view.get('proxyDevices') or []) if device_capped(s, d))
+        expired_devs = sorted(d['id'] for d in (view.get('proxyDevices') or []) if device_expired(d))
         lines = rules_for(view, bans, self.protect)
         needs_apply = (
             not self.ready
             or view != s.get('view')
             or suspend != s.get('suspended')
             or capped_devs != s.get('cappedDevices', [])
+            or expired_devs != s.get('expiredDevices', [])
         )
         if needs_apply:
             if view.get('proxyDevices') is not None:
-                apply(view, lines, suspend, capped_ids=capped_devs)
+                if expired_devs:
+                    apply(view, lines, suspend, capped_ids=capped_devs, expired_ids=expired_devs)
+                else:
+                    apply(view, lines, suspend, capped_ids=capped_devs)
             else:
                 apply(view, lines, suspend)
-            s.update(view=view, hash=view['configHash'], at=iso(), suspended=suspend, cappedDevices=capped_devs)
+            s.update(
+                view=view, hash=view['configHash'], at=iso(),
+                suspended=suspend, cappedDevices=capped_devs, expiredDevices=expired_devs,
+            )
             self.ready = True
         elif bans != s.get('bans'):
             guard(lines)
@@ -3567,9 +4138,9 @@ class Agent:
         if due or (self.control and v and (v['proxy']['monthlyCapGb'] or v['proxy']['dailyCapGb'] or has_dev_cap)):
             self.probe(self.sample_now)
         if v and self.control and (not due or not self.ready):
-            old = (s.get('bans'), s.get('suspended'), s.get('at'), s.get('cappedDevices'))
+            old = (s.get('bans'), s.get('suspended'), s.get('at'), s.get('cappedDevices'), s.get('expiredDevices'))
             self.reconcile(v)
-            if old != (s.get('bans'), s.get('suspended'), s.get('at'), s.get('cappedDevices')):
+            if old != (s.get('bans'), s.get('suspended'), s.get('at'), s.get('cappedDevices'), s.get('expiredDevices')):
                 self.save()
         if not due:
             return
@@ -3671,7 +4242,10 @@ def main():
             if due:
                 deadline = now + backoff
                 backoff = min(backoff*2, 600)
-        time.sleep(max(1, 5-(time.monotonic()-now)))
+        sleep_sec = max(1.0, 5.0 - (time.monotonic() - now))
+        if agent.wake_event.wait(timeout=sleep_sec):
+            agent.wake_event.clear()
+            deadline = 0
 
 
 if __name__ == '__main__':

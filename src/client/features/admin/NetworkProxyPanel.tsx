@@ -1860,17 +1860,22 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     onError('');
     onStatus('');
     try {
-      const res = await apiJson<{ config: VpsAgentConfig }>('/api/admin/vps/config', {
-        method: 'PUT',
-        json: { ...body, adminPassword },
-      });
+      const res = await apiJson<{ config: VpsAgentConfig; syncTrigger?: { syncUrl: string; token: string } }>(
+        '/api/admin/vps/config',
+        {
+          method: 'PUT',
+          json: { ...body, adminPassword },
+        },
+      );
       setData((d) => (d ? { ...d, config: res.config } : d));
       if (opts?.preserveLocalDraft && configDirty.current) {
         setConfig((c) =>
           c
             ? {
                 ...c,
+                controlEnabled: res.config.controlEnabled,
                 edge: { ...c.edge, extraBlockedIps: res.config.edge.extraBlockedIps },
+                proxy: res.config.proxy,
                 proxyDevices: res.config.proxyDevices,
                 updatedAt: res.config.updatedAt,
               }
@@ -1880,9 +1885,27 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
         configDirty.current = false;
         setConfig(res.config);
       }
+      if (res.syncTrigger) {
+        void fetch(res.syncTrigger.syncUrl, {
+          method: 'POST',
+          mode: 'cors',
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${res.syncTrigger.token}` },
+        })
+          .then((r) => {
+            if (r.ok) {
+              window.setTimeout(() => {
+                if (mountedRef.current) void load(true);
+              }, 2600);
+            }
+          })
+          .catch(() => {
+            /* Graceful fallback to regular heartbeat */
+          });
+      }
       onStatus(
         opts?.successMessage ??
-          (body.controlEnabled ? '配置已保存，请通过节点回报确认是否生效。' : '配置已保存，远程控制已关闭。'),
+          (body.controlEnabled ? '配置已保存，已触发节点即时同步。' : '配置已保存，远程控制已关闭。'),
       );
     } catch (err) {
       onError(err instanceof Error ? err.message : '保存失败');
@@ -2013,6 +2036,52 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
         saveConfig(password, next, {
           preserveLocalDraft: true,
           successMessage: `已将 ${ip} 加入边缘封禁列表，等待节点同步生效。`,
+        }),
+    });
+  };
+
+  const handleEnableControlFromDevices = () => {
+    if (!data || writing || refreshing || loadError) return;
+    const next: VpsAgentConfig = {
+      ...data.config,
+      controlEnabled: true,
+    };
+    setConfirmation({
+      title: '开启后台远程控制开关',
+      detail:
+        '开启后节点将自动应用子设备凭据、月流量上限与防火墙策略（仍受 VPS 本机 allowControl 授权约束，随时可关闭）。',
+      apply: (password) =>
+        saveConfig(password, next, {
+          preserveLocalDraft: true,
+          successMessage: '已开启后台远程控制并触发节点即时同步，请等待几秒确认就绪状态。',
+        }),
+    });
+  };
+
+  const handleUpdateMainProxyQuota = (patch: {
+    monthlyCapGb: number;
+    dailyCapGb: number;
+    autoSuspendAtCap: boolean;
+  }) => {
+    if (!data || writing || refreshing || loadError) return;
+    const next: VpsAgentConfig = {
+      ...data.config,
+      proxy: {
+        ...data.config.proxy,
+        monthlyCapGb: patch.monthlyCapGb,
+        dailyCapGb: patch.dailyCapGb,
+        autoSuspendAtCap: patch.autoSuspendAtCap,
+      },
+    };
+    setConfirmation({
+      title: '更新主账号代理流量配额',
+      detail: `月上限：${patch.monthlyCapGb > 0 ? `${patch.monthlyCapGb} GB` : '不限'} · 日上限：${
+        patch.dailyCapGb > 0 ? `${patch.dailyCapGb} GB` : '不限'
+      } · 超额自动停用：${patch.autoSuspendAtCap ? '开启' : '关闭'}。`,
+      apply: (password) =>
+        saveConfig(password, next, {
+          preserveLocalDraft: true,
+          successMessage: '已更新主账号代理流量配额并触发节点同步。',
         }),
     });
   };
@@ -2843,12 +2912,21 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             now={now}
             isLive={Boolean(liveFrame && isLiveStreaming)}
             liveIntervalSec={liveIntervalSec}
+            online={online}
+            localControlAllowed={localAllowed}
+            appliedControlEnabled={report?.applied.controlEnabled === true}
             canControl={canControl}
             writing={writing}
             onAliasesChange={handleAliasesChange}
             onBlockIp={handleBlockDeviceIp}
             onRequestConfirm={handleRequestDeviceConfirm}
             onDeviceConfigUpdated={handleDeviceConfigUpdated}
+            onEnableControl={handleEnableControlFromDevices}
+            onUpdateMainProxyQuota={handleUpdateMainProxyQuota}
+            onOpenOpsTab={() => setActiveTab('ops-config')}
+            onRefreshAfterSync={() => {
+              void load(true);
+            }}
             onStatus={onStatus}
             onError={onError}
           />

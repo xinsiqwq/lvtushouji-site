@@ -21,6 +21,7 @@ import {
   updateDailyHistory,
   validateProxyDeviceInput,
   VPS_DAILY_MAX_DAYS,
+  VPS_LIVE_DEVICE_URL,
   VPS_LIVE_STREAM_URL,
 } from '../../src/server/lib/vps-agent';
 import type { AppBindings } from '../../src/server/types';
@@ -29,6 +30,8 @@ import type {
   VpsAgentReport,
   VpsDailyPoint,
   VpsDeviceAlias,
+  VpsDeviceExportTokenResponse,
+  VpsDirectSyncTrigger,
   VpsIpGeoSummary,
   VpsLiveTokenResponse,
   VpsProxyDeviceSpec,
@@ -1949,5 +1952,119 @@ describe('VPS v1.2 telemetry, device aliases, sub-device CRUD & IP geo', () => {
       '8.8.8.8': { label: 'US California Mountain View', isp: 'Google LLC', country: 'US' },
       '1.1.1.1': { label: 'AU Queensland Brisbane', isp: 'Cloudflare', country: 'AU' },
     });
+  });
+
+  it('supports sub-device expiry, key rotation, verifiable direct export tokens, and instant sync triggers', async () => {
+    const auth = await setupAdmin();
+    const PROD_ORIGIN = 'https://lvtushouji.xyz';
+    const prodHeaders = {
+      origin: PROD_ORIGIN,
+      cookie: auth.cookies,
+      'x-travel-csrf': auth.csrfToken,
+      'content-type': 'application/json',
+    };
+
+    // Enable remote control so mutations emit syncTrigger
+    const enableRes = await SELF.fetch(`${PROD_ORIGIN}/api/admin/vps/config`, {
+      method: 'PUT',
+      headers: prodHeaders,
+      body: JSON.stringify({ adminPassword, controlEnabled: true }),
+    });
+    expect(enableRes.status).toBe(200);
+    const enableJson = (await enableRes.json()) as { config: VpsAgentConfig; syncTrigger?: VpsDirectSyncTrigger };
+    expect(enableJson.syncTrigger?.syncUrl).toBe(VPS_LIVE_DEVICE_URL);
+
+    // Create sub-device with expiresAt
+    const expiryIso = '2027-06-01T12:00:00.000Z';
+    const createRes = await SELF.fetch(`${PROD_ORIGIN}/api/admin/vps/devices`, {
+      method: 'POST',
+      headers: prodHeaders,
+      body: JSON.stringify({
+        adminPassword,
+        id: 'friend-a',
+        label: '朋友 A',
+        protocols: ['reality', 'hysteria2'],
+        monthlyCapGb: 50,
+        note: '临时 7 天',
+        expiresAt: expiryIso,
+        updatedAt: enableJson.config.updatedAt,
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    const created = (await createRes.json()) as {
+      device: VpsProxyDeviceSpec;
+      config: VpsAgentConfig;
+      syncTrigger?: VpsDirectSyncTrigger;
+    };
+    expect(created.device.expiresAt).toBe(expiryIso);
+    expect(created.syncTrigger?.token).toMatch(/^sync1\.\d+\.[a-f0-9]{32}\.[a-f0-9]{64}$/);
+
+    // Rotate credentials on default is rejected (400), on friend-a succeeds and increments keyVersion -> 2
+    const rotDefault = await SELF.fetch(`${PROD_ORIGIN}/api/admin/vps/devices/default/rotate`, {
+      method: 'POST',
+      headers: prodHeaders,
+      body: JSON.stringify({ adminPassword }),
+    });
+    expect(rotDefault.status).toBe(400);
+
+    const rotRes = await SELF.fetch(`${PROD_ORIGIN}/api/admin/vps/devices/friend-a/rotate`, {
+      method: 'POST',
+      headers: prodHeaders,
+      body: JSON.stringify({ adminPassword, updatedAt: created.config.updatedAt }),
+    });
+    expect(rotRes.status).toBe(200);
+    const rotated = (await rotRes.json()) as {
+      device: VpsProxyDeviceSpec;
+      config: VpsAgentConfig;
+      syncTrigger?: VpsDirectSyncTrigger;
+    };
+    expect(rotated.device.keyVersion).toBe(2);
+    expect(rotated.device.expiresAt).toBe(expiryIso);
+    expect(rotated.syncTrigger?.token).toMatch(/^sync1\./);
+
+    // Direct export token: wrong password -> 403, missing sub-device -> 404, default & friend-a -> 200 verifiable HMAC
+    const badPw = await SELF.fetch(`${PROD_ORIGIN}/api/admin/vps/devices/default/export-token`, {
+      method: 'POST',
+      headers: prodHeaders,
+      body: JSON.stringify({ adminPassword: 'wrong-password' }),
+    });
+    expect(badPw.status).toBe(403);
+
+    const missingDev = await SELF.fetch(`${PROD_ORIGIN}/api/admin/vps/devices/nope-dev/export-token`, {
+      method: 'POST',
+      headers: prodHeaders,
+      body: JSON.stringify({ adminPassword }),
+    });
+    expect(missingDev.status).toBe(404);
+
+    const expRes = await SELF.fetch(`${PROD_ORIGIN}/api/admin/vps/devices/friend-a/export-token`, {
+      method: 'POST',
+      headers: prodHeaders,
+      body: JSON.stringify({ adminPassword }),
+    });
+    expect(expRes.status).toBe(200);
+    const expBody = (await expRes.json()) as VpsDeviceExportTokenResponse;
+    expect(expBody.deviceId).toBe('friend-a');
+    expect(expBody.exportUrl).toBe(`${VPS_LIVE_DEVICE_URL}?id=friend-a`);
+    const [prefix, expMsStr, nonce, sigHex] = expBody.token.split('.');
+    expect(prefix).toBe('dev1');
+    const expectedSig = await computeHmacSha256Hex(
+      AGENT_TOKEN,
+      `vps-dev-export-v1:${expMsStr}:${nonce}:${PROD_ORIGIN}:friend-a`,
+    );
+    expect(sigHex).toBe(expectedSig);
+
+    // Instant sync trigger endpoint returns verifiable sync1 token
+    const syncRes = await SELF.fetch(`${PROD_ORIGIN}/api/admin/vps/sync-now`, {
+      method: 'POST',
+      headers: prodHeaders,
+    });
+    expect(syncRes.status).toBe(200);
+    const syncBody = (await syncRes.json()) as VpsDirectSyncTrigger;
+    const [sp, sExp, sNonce, sSig] = syncBody.token.split('.');
+    expect(sp).toBe('sync1');
+    expect(sSig).toBe(
+      await computeHmacSha256Hex(AGENT_TOKEN, `vps-sync-v1:${sExp}:${sNonce}:${PROD_ORIGIN}`),
+    );
   });
 });

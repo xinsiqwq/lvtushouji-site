@@ -46,7 +46,10 @@ export const VPS_MAX_DEVICE_ALIASES = 60;
 export const VPS_PROXY_PROTOCOLS = ['trojan', 'xhttp', 'reality', 'hysteria2'] as const;
 export const VPS_AGENT_MAX_SKEW_MS = 5 * 60_000;
 export const VPS_LIVE_STREAM_URL = 'https://cn.lvtushouji.xyz/_lvt_live';
+export const VPS_LIVE_DEVICE_URL = 'https://cn.lvtushouji.xyz/_lvt_live_device';
 export const VPS_LIVE_TOKEN_TTL_SEC = 300;
+export const VPS_DEVICE_EXPORT_TOKEN_TTL_SEC = 60;
+export const VPS_SYNC_TRIGGER_TOKEN_TTL_SEC = 30;
 export const VPS_LIVE_ALLOWED_ORIGINS: readonly string[] = [
   'https://lvtushouji.xyz',
   'https://cn.lvtushouji.xyz',
@@ -367,6 +370,19 @@ export function validateProxyDeviceInput(
   const parsedCreated = typeof raw.createdAt === 'string' ? Date.parse(raw.createdAt) : NaN;
   const createdAt = Number.isFinite(parsedCreated) ? new Date(parsedCreated).toISOString() : new Date().toISOString();
 
+  let expiresAt: string | undefined;
+  if (raw.expiresAt !== undefined && raw.expiresAt !== null && raw.expiresAt !== '') {
+    if (typeof raw.expiresAt !== 'string') throw new ApiError('设备过期时间格式无效');
+    const parsedExp = Date.parse(raw.expiresAt.trim());
+    if (!Number.isFinite(parsedExp)) throw new ApiError('设备过期时间格式无效');
+    expiresAt = new Date(parsedExp).toISOString();
+  }
+
+  let keyVersion: number | undefined;
+  if (raw.keyVersion !== undefined && raw.keyVersion !== null) {
+    keyVersion = intIn(raw.keyVersion, '凭据版本号', 1, 10_000);
+  }
+
   // Strictly metadata-only: never preserve passwords, UUIDs, private keys, or URIs.
   return {
     id,
@@ -376,6 +392,8 @@ export function validateProxyDeviceInput(
     monthlyCapGb,
     note,
     createdAt,
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(keyVersion !== undefined && keyVersion > 1 ? { keyVersion } : {}),
   };
 }
 
@@ -565,6 +583,67 @@ export async function signVpsLiveToken(
   const sigHex = toHex(sigBuf);
   return {
     token: `v1.${expMs}.${nonce}.${sigHex}`,
+    expiresAt: new Date(expMs).toISOString(),
+    expMs,
+    nonce,
+  };
+}
+
+export async function signVpsDeviceExportToken(
+  secret: string,
+  origin: string,
+  deviceId: string,
+  nowMs = Date.now(),
+  ttlSec = VPS_DEVICE_EXPORT_TOKEN_TTL_SEC,
+): Promise<{ token: string; expiresAt: string; expMs: number; nonce: string }> {
+  const nonceBytes = new Uint8Array(16);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = toHex(nonceBytes.buffer);
+  const expMs = Math.floor(nowMs) + Math.floor(ttlSec * 1000);
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sigBuf = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    enc.encode(`vps-dev-export-v1:${expMs}:${nonce}:${origin}:${deviceId}`),
+  );
+  const sigHex = toHex(sigBuf);
+  return {
+    token: `dev1.${expMs}.${nonce}.${sigHex}`,
+    expiresAt: new Date(expMs).toISOString(),
+    expMs,
+    nonce,
+  };
+}
+
+export async function signVpsSyncTriggerToken(
+  secret: string,
+  origin: string,
+  nowMs = Date.now(),
+  ttlSec = VPS_SYNC_TRIGGER_TOKEN_TTL_SEC,
+): Promise<{ token: string; expiresAt: string; expMs: number; nonce: string }> {
+  const nonceBytes = new Uint8Array(16);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = toHex(nonceBytes.buffer);
+  const expMs = Math.floor(nowMs) + Math.floor(ttlSec * 1000);
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(`vps-sync-v1:${expMs}:${nonce}:${origin}`));
+  const sigHex = toHex(sigBuf);
+  return {
+    token: `sync1.${expMs}.${nonce}.${sigHex}`,
     expiresAt: new Date(expMs).toISOString(),
     expMs,
     nonce,
@@ -787,6 +866,12 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
           }
         }
       }
+      const rawExp = s(item.expiresAt, 40);
+      const parsedExp = rawExp ? Date.parse(rawExp) : NaN;
+      const keyVersion =
+        typeof item.keyVersion === 'number' && Number.isFinite(item.keyVersion) && item.keyVersion >= 1
+          ? Math.min(10_000, Math.trunc(item.keyVersion))
+          : undefined;
       devices.push({
         id,
         label,
@@ -802,6 +887,9 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
         monthDownGb: n(item.monthDownGb, 0, 1e7),
         monthlyCapGb: n(item.monthlyCapGb, 0, 1e7),
         infoPath: s(item.infoPath, 160),
+        ...(Number.isFinite(parsedExp) ? { expiresAt: new Date(parsedExp).toISOString() } : {}),
+        ...(item.expired === true ? { expired: true } : {}),
+        ...(keyVersion !== undefined ? { keyVersion } : {}),
       });
     }
   }

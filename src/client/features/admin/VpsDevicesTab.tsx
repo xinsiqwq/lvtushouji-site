@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Ban,
   Check,
+  Clock,
   Copy,
   Edit3,
   History,
@@ -12,9 +13,14 @@ import {
   MonitorSmartphone,
   Plus,
   Power,
+  QrCode,
   Radio,
+  RefreshCw,
+  RotateCw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
   Tag,
   Terminal,
   Trash2,
@@ -26,6 +32,9 @@ import type {
   VpsAgentReport,
   VpsClientChannel,
   VpsDeviceAlias,
+  VpsDeviceExportTokenResponse,
+  VpsDirectDeviceExportPayload,
+  VpsDirectSyncTrigger,
   VpsIpGeoSummary,
   VpsProxyDeviceSpec,
   VpsProxyDeviceStat,
@@ -33,6 +42,7 @@ import type {
   VpsProxyProtocol,
 } from '../../../shared/vps-types';
 import { apiJson } from '../../lib/api';
+import VpsDeviceExportModal from './VpsDeviceExportModal';
 
 export type VpsConfirmation = {
   title: string;
@@ -50,12 +60,23 @@ export type VpsDevicesTabProps = {
   now: number;
   isLive: boolean;
   liveIntervalSec?: number;
+  online: boolean;
+  localControlAllowed: boolean;
+  appliedControlEnabled: boolean;
   canControl: boolean;
   writing: boolean;
   onAliasesChange: (aliases: VpsDeviceAlias[]) => void;
   onBlockIp: (ip: string) => void;
   onRequestConfirm: (conf: VpsConfirmation) => void;
   onDeviceConfigUpdated: (nextConfig: VpsAgentConfig) => void;
+  onEnableControl: () => void;
+  onUpdateMainProxyQuota: (patch: {
+    monthlyCapGb: number;
+    dailyCapGb: number;
+    autoSuspendAtCap: boolean;
+  }) => void;
+  onOpenOpsTab: () => void;
+  onRefreshAfterSync: () => void;
   onStatus: (msg: string) => void;
   onError: (msg: string) => void;
 };
@@ -601,17 +622,110 @@ function ProtocolSelector({
 
 /* ------------------------------ merged device model ------------------------------ */
 
+type ExpiryPreset = 'never' | '24h' | '7d' | '30d' | '90d' | 'custom';
+
+const EXPIRY_PRESETS: ReadonlyArray<{ id: ExpiryPreset; label: string }> = [
+  { id: 'never', label: '永久有效' },
+  { id: '24h', label: '24 小时' },
+  { id: '7d', label: '7 天' },
+  { id: '30d', label: '30 天' },
+  { id: '90d', label: '90 天' },
+  { id: 'custom', label: '自定义日期' },
+];
+
+const DEVICE_CREATE_PRESETS: ReadonlyArray<{
+  id: string;
+  name: string;
+  hint: string;
+  label: string;
+  protocols: VpsProxyProtocol[];
+  capGb: number;
+  expiry: ExpiryPreset;
+  note: string;
+}> = [
+  {
+    id: 'self-phone',
+    name: '自用手机',
+    hint: '全协议 · 不限 · 永久',
+    label: '我的手机',
+    protocols: ['trojan', 'xhttp', 'reality', 'hysteria2'],
+    capGb: 0,
+    expiry: 'never',
+    note: '主力移动设备',
+  },
+  {
+    id: 'friend-7d',
+    name: '朋友临时 7 天',
+    hint: '全协议 · 50 GB · 7 天',
+    label: '朋友临时通道',
+    protocols: ['trojan', 'xhttp', 'reality', 'hysteria2'],
+    capGb: 50,
+    expiry: '7d',
+    note: '7 天到期自动停用',
+  },
+  {
+    id: 'fast-30d',
+    name: '高速双协议',
+    hint: 'Reality + Hy2 · 100 GB · 30 天',
+    label: '高速子设备',
+    protocols: ['reality', 'hysteria2'],
+    capGb: 100,
+    expiry: '30d',
+    note: '低延迟主力双协议',
+  },
+  {
+    id: 'guest-24h',
+    name: '24h 体验访客',
+    hint: 'Reality + Trojan · 10 GB · 24h',
+    label: '临时访客',
+    protocols: ['reality', 'trojan'],
+    capGb: 10,
+    expiry: '24h',
+    note: '24 小时临时使用',
+  },
+];
+
+const VPS_ENABLE_CONTROL_CMD =
+  'ssh vps \'python3 -c "import json;p=\\"/etc/lvt-agent/agent.json\\";d=json.load(open(p));d[\\"allowControl\\"]=True;open(p,\\"w\\").write(json.dumps(d,indent=2)+\\"\\n\\")" && systemctl restart lvt-agent\'';
+
+function resolveExpiryIso(preset: ExpiryPreset, customDate: string, nowMs: number): string | null {
+  if (preset === 'never') return null;
+  if (preset === '24h') return new Date(nowMs + 86_400_000).toISOString();
+  if (preset === '7d') return new Date(nowMs + 7 * 86_400_000).toISOString();
+  if (preset === '30d') return new Date(nowMs + 30 * 86_400_000).toISOString();
+  if (preset === '90d') return new Date(nowMs + 90 * 86_400_000).toISOString();
+  if (preset === 'custom' && customDate.trim()) {
+    const ms = Date.parse(`${customDate.trim()}T23:59:59`);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  return null;
+}
+
+function fmtExpiryRemain(expiresAt: string | null | undefined, nowMs: number): { text: string; expired: boolean; soon: boolean } | null {
+  if (!expiresAt) return null;
+  const ms = Date.parse(expiresAt);
+  if (!Number.isFinite(ms)) return null;
+  const diff = ms - nowMs;
+  if (diff <= 0) return { text: '已过期', expired: true, soon: false };
+  const hours = Math.ceil(diff / 3_600_000);
+  if (hours < 24) return { text: `剩余 ${hours} 小时`, expired: false, soon: true };
+  const days = Math.ceil(diff / 86_400_000);
+  return { text: `剩余 ${days} 天`, expired: false, soon: days <= 3 };
+}
+
 type MergedProxyDevice = {
   id: string;
   label: string;
   isDefault: boolean;
   spec: VpsProxyDeviceSpec | null;
   live: VpsProxyDeviceStat | null;
-  status: 'active' | 'disabled' | 'suspended' | 'pending-sync' | 'removing';
+  status: 'active' | 'disabled' | 'suspended' | 'expired' | 'pending-sync' | 'removing';
   statusLabel: string;
   protocols: VpsProxyProtocol[];
   monthlyCapGb: number;
   note: string;
+  expiresAt: string | null;
+  keyVersion: number;
   onlineConns: number;
   upBps: number;
   downBps: number;
@@ -639,6 +753,15 @@ type SubDeviceEditState = {
   protocols: VpsProxyProtocol[];
   monthlyCapGb: number;
   note: string;
+  expiryPreset: 'keep' | ExpiryPreset;
+  customExpiryDate: string;
+  originalExpiresAt: string | null;
+};
+
+type MainQuotaEditState = {
+  monthlyCapGb: number;
+  dailyCapGb: number;
+  autoSuspendAtCap: boolean;
 };
 
 /* ------------------------------ main component ------------------------------ */
@@ -653,12 +776,19 @@ export default function VpsDevicesTab({
   now,
   isLive,
   liveIntervalSec = 1,
+  online,
+  localControlAllowed,
+  appliedControlEnabled,
   canControl,
   writing,
   onAliasesChange,
   onBlockIp,
   onRequestConfirm,
   onDeviceConfigUpdated,
+  onEnableControl,
+  onUpdateMainProxyQuota,
+  onOpenOpsTab,
+  onRefreshAfterSync,
   onStatus,
   onError,
 }: VpsDevicesTabProps) {
@@ -669,7 +799,7 @@ export default function VpsDevicesTab({
   const [savingAlias, setSavingAlias] = useState(false);
   const [showAliasManager, setShowAliasManager] = useState(false);
 
-  /* ---- Section B & C state: Copy feedback & sub-device forms ---- */
+  /* ---- Section B & C state: Copy feedback, direct export modal & sub-device forms ---- */
   const [copiedKey, setCopiedKey] = useState('');
   const [showCreateDevice, setShowCreateDevice] = useState(false);
   const [newDevId, setNewDevId] = useState('');
@@ -682,17 +812,129 @@ export default function VpsDevicesTab({
   ]);
   const [newDevCapGb, setNewDevCapGb] = useState(0);
   const [newDevNote, setNewDevNote] = useState('');
+  const [newDevExpiryPreset, setNewDevExpiryPreset] = useState<ExpiryPreset>('never');
+  const [newDevCustomExpiry, setNewDevCustomExpiry] = useState('');
   const [createFormError, setCreateFormError] = useState('');
 
   const [editingDevice, setEditingDevice] = useState<SubDeviceEditState | null>(null);
   const [editFormError, setEditFormError] = useState('');
+  const [editingMainQuota, setEditingMainQuota] = useState<MainQuotaEditState | null>(null);
+
+  const [exportingDeviceId, setExportingDeviceId] = useState<string | null>(null);
+  const [exportModal, setExportModal] = useState<{
+    payload: VpsDirectDeviceExportPayload;
+    initialProtocol: VpsProxyProtocol | null;
+  } | null>(null);
+  const [syncingNow, setSyncingNow] = useState(false);
 
   const copyTimerRef = useRef<number | null>(null);
+  const syncRefreshTimerRef = useRef<number | null>(null);
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (syncRefreshTimerRef.current !== null) window.clearTimeout(syncRefreshTimerRef.current);
     };
   }, []);
+
+  const fireSyncTrigger = async (trigger?: VpsDirectSyncTrigger) => {
+    if (!trigger?.syncUrl || !trigger?.token) return false;
+    try {
+      const resp = await fetch(trigger.syncUrl, {
+        method: 'POST',
+        mode: 'cors',
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${trigger.token}`,
+        },
+      });
+      if (resp.ok) {
+        if (syncRefreshTimerRef.current !== null) window.clearTimeout(syncRefreshTimerRef.current);
+        syncRefreshTimerRef.current = window.setTimeout(() => {
+          syncRefreshTimerRef.current = null;
+          onRefreshAfterSync();
+        }, 2500);
+        return true;
+      }
+    } catch {
+      /* Fallback silently to regular heartbeat */
+    }
+    return false;
+  };
+
+  const handleSyncNow = async () => {
+    if (syncingNow || writing) return;
+    setSyncingNow(true);
+    onError('');
+    try {
+      const trigger = await apiJson<VpsDirectSyncTrigger>('/api/admin/vps/sync-now', {
+        method: 'POST',
+        cache: 'no-store',
+      });
+      const ok = await fireSyncTrigger(trigger);
+      if (ok) {
+        onStatus('已通知边缘节点立即同步，约 2～3 秒后自动刷新状态。');
+      } else {
+        onStatus('未能直连触发即时同步，节点将在下一次常规心跳自动完成同步。');
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '触发即时同步失败');
+    } finally {
+      setSyncingNow(false);
+    }
+  };
+
+  const handleOpenExport = (devId: string, devLabel: string, preferredProto?: VpsProxyProtocol) => {
+    if (writing || exportingDeviceId) return;
+    onRequestConfirm({
+      title: `导出连接配置：${devLabel}（${devId}）`,
+      detail:
+        '验证管理员密码后，系统仅签发 60 秒一次性直连票据，由你的浏览器直接向 VPS 本机内存读取二维码、单协议链接与 Clash/Mihomo YAML（绝不经 Cloudflare 或数据库存储）。',
+      apply: async (adminPassword) => {
+        setExportingDeviceId(devId);
+        onError('');
+        onStatus('');
+        try {
+          const tokenRes = await apiJson<VpsDeviceExportTokenResponse>(
+            `/api/admin/vps/devices/${encodeURIComponent(devId)}/export-token`,
+            {
+              method: 'POST',
+              cache: 'no-store',
+              json: { adminPassword },
+            },
+          );
+          const resp = await fetch(tokenRes.exportUrl, {
+            method: 'GET',
+            mode: 'cors',
+            cache: 'no-store',
+            headers: {
+              Authorization: `Bearer ${tokenRes.token}`,
+              Accept: 'application/json',
+            },
+          });
+          if (!resp.ok) {
+            let errMsg = `直连 VPS 导出失败（HTTP ${resp.status}）`;
+            try {
+              const errJson = (await resp.json()) as { error?: string };
+              if (errJson?.error) errMsg = errJson.error;
+            } catch {
+              /* non-JSON body */
+            }
+            throw new Error(errMsg);
+          }
+          const payload = (await resp.json()) as VpsDirectDeviceExportPayload;
+          if (!payload || !Array.isArray(payload.protocols) || payload.protocols.length === 0) {
+            throw new Error('节点返回了空的协议配置，请确认 VPS 服务运行正常。');
+          }
+          setExportModal({ payload, initialProtocol: preferredProto ?? null });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '直连 VPS 读取配置失败';
+          onError(`${msg}（也可点击「SSH 命令」在终端查看 /root/xray-devices/${devId}.txt）`);
+        } finally {
+          setExportingDeviceId(null);
+        }
+      },
+    });
+  };
 
   const handleCopyCommand = async (key: string, cmd: string) => {
     const ok = await copyToClipboard(cmd);
@@ -889,6 +1131,8 @@ export default function VpsDevicesTab({
       protocols: defaultProtocols,
       monthlyCapGb: defaultLive?.monthlyCapGb ?? config.proxy.monthlyCapGb,
       note: '原主账号凭据（永不自动改密或删除）',
+      expiresAt: null,
+      keyVersion: 1,
       onlineConns: defaultLive?.onlineConns ?? activeProxy?.established ?? 0,
       upBps: defaultLive?.upBps ?? 0,
       downBps: defaultLive?.downBps ?? 0,
@@ -903,17 +1147,27 @@ export default function VpsDevicesTab({
     for (const spec of configuredDevices) {
       configuredIds.add(spec.id);
       const live = liveById.get(spec.id) ?? null;
+      const specExpMs = spec.expiresAt ? Date.parse(spec.expiresAt) : NaN;
+      const isExpired = Boolean(live?.expired) || (Number.isFinite(specExpMs) && now >= specExpMs);
+      const wantKeyVer = spec.keyVersion ?? 1;
+      const liveKeyVer = live?.keyVersion ?? 1;
       let status: MergedProxyDevice['status'];
       let statusLabel: string;
       if (!live) {
         status = 'pending-sync';
         statusLabel = '等待节点同步';
+      } else if (isExpired) {
+        status = 'expired';
+        statusLabel = '已到期停用';
       } else if (live.suspendedByCap) {
         status = 'suspended';
         statusLabel = '超额自动停用';
-      } else if (spec.enabled !== live.enabled) {
+      } else if (spec.enabled !== live.enabled || (live.keyVersion !== undefined && wantKeyVer > liveKeyVer)) {
         status = 'pending-sync';
-        statusLabel = `等待节点同步（目标：${spec.enabled ? '启用' : '停用'}）`;
+        statusLabel =
+          wantKeyVer > liveKeyVer
+            ? `等待节点轮换至 v${wantKeyVer}`
+            : `等待节点同步（目标：${spec.enabled ? '启用' : '停用'}）`;
       } else if (!spec.enabled) {
         status = 'disabled';
         statusLabel = '已停用';
@@ -933,6 +1187,8 @@ export default function VpsDevicesTab({
         protocols: spec.protocols,
         monthlyCapGb: spec.monthlyCapGb,
         note: spec.note,
+        expiresAt: spec.expiresAt ?? live?.expiresAt ?? null,
+        keyVersion: wantKeyVer,
         onlineConns: live?.onlineConns ?? 0,
         upBps: live?.upBps ?? 0,
         downBps: live?.downBps ?? 0,
@@ -957,6 +1213,8 @@ export default function VpsDevicesTab({
         protocols: live.protocols,
         monthlyCapGb: live.monthlyCapGb,
         note: '已从配置中移除，节点下次同步将回收凭据',
+        expiresAt: live.expiresAt ?? null,
+        keyVersion: live.keyVersion ?? 1,
         onlineConns: live.onlineConns,
         upBps: live.upBps,
         downBps: live.downBps,
@@ -968,7 +1226,41 @@ export default function VpsDevicesTab({
     }
 
     return list;
-  }, [activeProxy, config.proxy.enabled, config.proxy.monthlyCapGb, configuredDevices]);
+  }, [activeProxy, config.proxy.enabled, config.proxy.monthlyCapGb, configuredDevices, now]);
+
+  const inboundActivityByProto = useMemo(() => {
+    const map: Partial<Record<VpsProxyProtocol, { conns: number; bps: number }>> = {};
+    for (const ib of activeProxy?.inbounds ?? []) {
+      const lower = `${ib.tag} ${ib.label}`.toLowerCase();
+      let proto: VpsProxyProtocol | null = null;
+      if (lower.includes('trojan')) proto = 'trojan';
+      else if (lower.includes('xhttp')) proto = 'xhttp';
+      else if (lower.includes('reality')) proto = 'reality';
+      else if (lower.includes('hysteria') || lower.includes('hy2')) proto = 'hysteria2';
+      if (!proto) continue;
+      const prev = map[proto] ?? { conns: 0, bps: 0 };
+      map[proto] = {
+        conns: prev.conns + ib.established,
+        bps: prev.bps + ib.upBps + ib.downBps,
+      };
+    }
+    return map;
+  }, [activeProxy?.inbounds]);
+
+  const hasPendingDeviceSync = useMemo(
+    () => mergedDevices.some((d) => d.status === 'pending-sync' || d.status === 'removing'),
+    [mergedDevices],
+  );
+
+  const hasActiveSubDevices = useMemo(
+    () => mergedDevices.some((d) => !d.isDefault && d.status === 'active'),
+    [mergedDevices],
+  );
+
+  const totalDeviceMonthGb = useMemo(
+    () => mergedDevices.reduce((acc, d) => acc + d.monthUpGb + d.monthDownGb, 0),
+    [mergedDevices],
+  );
 
   /* ---- Sub-Device Lifecycle Mutations (all require secondary password) ---- */
   const handleCreateDeviceSubmit = (e: React.FormEvent) => {
@@ -1007,11 +1299,23 @@ export default function VpsDevicesTab({
       setCreateFormError('说明最多 120 个字符');
       return;
     }
+    const expiresAt = resolveExpiryIso(newDevExpiryPreset, newDevCustomExpiry, Date.now());
+    if (newDevExpiryPreset === 'custom' && !expiresAt) {
+      setCreateFormError('请选择有效的自定义到期日期');
+      return;
+    }
+    if (expiresAt && Date.parse(expiresAt) <= Date.now() + 60_000) {
+      setCreateFormError('到期时间必须晚于当前时间');
+      return;
+    }
 
     const protocols = [...newDevProtocols];
+    const expirySummary = expiresAt
+      ? ` · 到期时间 ${new Date(expiresAt).toLocaleDateString('zh-CN')}`
+      : ' · 永久有效';
     onRequestConfirm({
       title: `新增子设备：${label}（${id}）`,
-      detail: `将启用 ${protocols.map((p) => PROTOCOL_LABEL_MAP[p]).join(' / ')}，月上限 ${monthlyCapGb > 0 ? `${monthlyCapGb} GB` : '不限'}。VPS 节点同步后会在本地生成独立随机凭据，不会存入 Cloudflare。`,
+      detail: `将启用 ${protocols.map((p) => PROTOCOL_LABEL_MAP[p]).join(' / ')}，月上限 ${monthlyCapGb > 0 ? `${monthlyCapGb} GB` : '不限'}${expirySummary}。VPS 节点同步后会在本地生成独立随机凭据，不会存入 Cloudflare。`,
       apply: async (adminPassword) => {
         onError('');
         onStatus('');
@@ -1020,6 +1324,7 @@ export default function VpsDevicesTab({
             device: VpsProxyDeviceSpec;
             devices: VpsProxyDeviceSpec[];
             config: VpsAgentConfig;
+            syncTrigger?: VpsDirectSyncTrigger;
           }>('/api/admin/vps/devices', {
             method: 'POST',
             json: {
@@ -1030,6 +1335,7 @@ export default function VpsDevicesTab({
               protocols,
               monthlyCapGb,
               note,
+              ...(expiresAt ? { expiresAt } : {}),
               updatedAt: config.updatedAt,
             },
           });
@@ -1039,10 +1345,15 @@ export default function VpsDevicesTab({
           setNewDevProtocols(['trojan', 'xhttp', 'reality', 'hysteria2']);
           setNewDevCapGb(0);
           setNewDevNote('');
+          setNewDevExpiryPreset('never');
+          setNewDevCustomExpiry('');
           setCreateFormError('');
           setShowCreateDevice(false);
+          const woken = await fireSyncTrigger(res.syncTrigger);
           onStatus(
-            `已新增子设备「${res.device.label}」（${res.device.id}），节点同步后可通过 ssh vps "cat /root/xray-devices/${res.device.id}.txt" 查看导入链接。`,
+            woken
+              ? `已新增子设备「${res.device.label}」（${res.device.id}）并触发节点即时同步，约 2～3 秒后即可点击「扫码 / 导出」。`
+              : `已新增子设备「${res.device.label}」（${res.device.id}），节点同步后即可点击「扫码 / 导出」或经 SSH 查看链接。`,
           );
         } catch (err) {
           onError(err instanceof Error ? err.message : '新增子设备失败');
@@ -1056,8 +1367,8 @@ export default function VpsDevicesTab({
     onRequestConfirm({
       title: `${nextEnabled ? '启用' : '停用'}子设备：${spec.label}（${spec.id}）`,
       detail: nextEnabled
-        ? '节点下次同步将重新下发该设备的各协议访问权限。'
-        : '节点下次同步将立即撤销该设备的代理访问权限并断开连接。',
+        ? '节点同步后将重新下发该设备的各协议访问权限。'
+        : '节点同步后将立即撤销该设备的代理访问权限并断开连接。',
       apply: async (adminPassword) => {
         onError('');
         onStatus('');
@@ -1066,6 +1377,7 @@ export default function VpsDevicesTab({
             device: VpsProxyDeviceSpec;
             devices: VpsProxyDeviceSpec[];
             config: VpsAgentConfig;
+            syncTrigger?: VpsDirectSyncTrigger;
           }>(`/api/admin/vps/devices/${encodeURIComponent(spec.id)}`, {
             method: 'PATCH',
             json: {
@@ -1075,9 +1387,47 @@ export default function VpsDevicesTab({
             },
           });
           onDeviceConfigUpdated(res.config);
-          onStatus(`已${nextEnabled ? '启用' : '停用'}子设备「${res.device.label}」，等待节点同步生效。`);
+          const woken = await fireSyncTrigger(res.syncTrigger);
+          onStatus(
+            `已${nextEnabled ? '启用' : '停用'}子设备「${res.device.label}」${woken ? '并触发即时同步' : '，等待节点同步生效'}。`,
+          );
         } catch (err) {
           onError(err instanceof Error ? err.message : '更新子设备状态失败');
+        }
+      },
+    });
+  };
+
+  const handleRotateDevice = (spec: VpsProxyDeviceSpec) => {
+    const nextVer = (spec.keyVersion ?? 1) + 1;
+    onRequestConfirm({
+      title: `轮换子设备凭据：${spec.label}（${spec.id}）`,
+      detail: `将把凭据版本号升至 v${nextVer}：VPS 本地会立即重新生成随机 UUID / Trojan / Hysteria2 密码并吊销旧链接，原已导出的旧配置将无法再连接。`,
+      apply: async (adminPassword) => {
+        onError('');
+        onStatus('');
+        try {
+          const res = await apiJson<{
+            device: VpsProxyDeviceSpec;
+            devices: VpsProxyDeviceSpec[];
+            config: VpsAgentConfig;
+            syncTrigger?: VpsDirectSyncTrigger;
+          }>(`/api/admin/vps/devices/${encodeURIComponent(spec.id)}/rotate`, {
+            method: 'POST',
+            json: {
+              adminPassword,
+              updatedAt: config.updatedAt,
+            },
+          });
+          onDeviceConfigUpdated(res.config);
+          const woken = await fireSyncTrigger(res.syncTrigger);
+          onStatus(
+            `已将子设备「${res.device.label}」凭据轮换至 v${res.device.keyVersion ?? nextVer}${
+              woken ? '并触发节点即时同步，约 2～3 秒后可点击「扫码 / 导出」获取新配置' : '，等待节点同步生效'
+            }。`,
+          );
+        } catch (err) {
+          onError(err instanceof Error ? err.message : '轮换子设备凭据失败');
         }
       },
     });
@@ -1104,12 +1454,34 @@ export default function VpsDevicesTab({
       setEditFormError('说明最多 120 个字符');
       return;
     }
+    let nextExpiresAt: string | null | undefined = undefined;
+    if (editingDevice.expiryPreset !== 'keep') {
+      nextExpiresAt = resolveExpiryIso(
+        editingDevice.expiryPreset,
+        editingDevice.customExpiryDate,
+        Date.now(),
+      );
+      if (editingDevice.expiryPreset === 'custom' && !nextExpiresAt) {
+        setEditFormError('请选择有效的自定义到期日期');
+        return;
+      }
+      if (nextExpiresAt && Date.parse(nextExpiresAt) <= Date.now() + 60_000) {
+        setEditFormError('到期时间必须晚于当前时间');
+        return;
+      }
+    }
 
     const targetId = editingDevice.id;
     const protocols = [...editingDevice.protocols];
+    const expiryText =
+      nextExpiresAt === undefined
+        ? ''
+        : nextExpiresAt === null
+          ? ' · 有效期：永久'
+          : ` · 到期：${new Date(nextExpiresAt).toLocaleDateString('zh-CN')}`;
     onRequestConfirm({
       title: `更新子设备配置：${label}（${targetId}）`,
-      detail: `协议：${protocols.map((p) => PROTOCOL_LABEL_MAP[p]).join(' / ')} · 月上限：${monthlyCapGb > 0 ? `${monthlyCapGb} GB` : '不限'}。节点下次同步后自动应用。`,
+      detail: `协议：${protocols.map((p) => PROTOCOL_LABEL_MAP[p]).join(' / ')} · 月上限：${monthlyCapGb > 0 ? `${monthlyCapGb} GB` : '不限'}${expiryText}。节点同步后自动应用。`,
       apply: async (adminPassword) => {
         onError('');
         onStatus('');
@@ -1118,6 +1490,7 @@ export default function VpsDevicesTab({
             device: VpsProxyDeviceSpec;
             devices: VpsProxyDeviceSpec[];
             config: VpsAgentConfig;
+            syncTrigger?: VpsDirectSyncTrigger;
           }>(`/api/admin/vps/devices/${encodeURIComponent(targetId)}`, {
             method: 'PATCH',
             json: {
@@ -1126,13 +1499,15 @@ export default function VpsDevicesTab({
               protocols,
               monthlyCapGb,
               note,
+              ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
               updatedAt: config.updatedAt,
             },
           });
           onDeviceConfigUpdated(res.config);
           setEditingDevice(null);
           setEditFormError('');
-          onStatus(`已更新子设备「${res.device.label}」配置，等待节点同步。`);
+          const woken = await fireSyncTrigger(res.syncTrigger);
+          onStatus(`已更新子设备「${res.device.label}」配置${woken ? '并触发即时同步' : '，等待节点同步'}。`);
         } catch (err) {
           onError(err instanceof Error ? err.message : '保存子设备配置失败');
         }
@@ -1144,7 +1519,7 @@ export default function VpsDevicesTab({
     onRequestConfirm({
       title: `删除子设备：${spec.label}（${spec.id}）`,
       detail:
-        '删除后节点将在下次同步时吊销该设备的 Xray / Hysteria2 凭据并移除 VPS 本地链接文件，不可恢复。',
+        '删除后节点将在同步时吊销该设备的 Xray / Hysteria2 凭据并移除 VPS 本地链接文件，不可恢复。',
       apply: async (adminPassword) => {
         onError('');
         onStatus('');
@@ -1154,6 +1529,7 @@ export default function VpsDevicesTab({
             id: string;
             devices: VpsProxyDeviceSpec[];
             config: VpsAgentConfig;
+            syncTrigger?: VpsDirectSyncTrigger;
           }>(`/api/admin/vps/devices/${encodeURIComponent(spec.id)}`, {
             method: 'DELETE',
             json: {
@@ -1163,7 +1539,10 @@ export default function VpsDevicesTab({
           });
           onDeviceConfigUpdated(res.config);
           if (editingDevice?.id === spec.id) setEditingDevice(null);
-          onStatus(`已删除子设备「${spec.label}」（${res.id}），节点同步后将彻底回收凭据。`);
+          const woken = await fireSyncTrigger(res.syncTrigger);
+          onStatus(
+            `已删除子设备「${spec.label}」（${res.id}）${woken ? '并触发节点即时回收凭据' : '，节点同步后将彻底回收凭据'}。`,
+          );
         } catch (err) {
           onError(err instanceof Error ? err.message : '删除子设备失败');
         }
@@ -1802,37 +2181,119 @@ export default function VpsDevicesTab({
             <KeyRound className="h-4 w-4 text-accent" aria-hidden="true" />
             <h2 className="m-0 text-[17px] font-medium text-ink">Xray / Hysteria2 多设备凭证管理</h2>
             <span className="tabular-nums-mono rounded-full bg-page px-2.5 py-0.5 text-[11.5px] text-ink-muted">
-              {mergedDevices.length} 台设备（子设备 {configuredDevices.length}/{MAX_PROXY_DEVICES}）
+              {mergedDevices.length} 台设备 · 子设备 {configuredDevices.length}/{MAX_PROXY_DEVICES}
             </span>
           </div>
-          <button
-            type="button"
-            disabled={writing || configuredDevices.length >= MAX_PROXY_DEVICES}
-            onClick={() => {
-              setCreateFormError('');
-              setShowCreateDevice((v) => !v);
-            }}
-            className="pill-cta-primary inline-flex min-h-[34px] items-center gap-1.5 px-4 text-[12.5px]"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            {showCreateDevice ? '收起表单' : '新增子设备'}
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {canControl && hasPendingDeviceSync && (
+              <button
+                type="button"
+                disabled={syncingNow || writing}
+                onClick={() => void handleSyncNow()}
+                className={ghostBtn}
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-sky-500 ${syncingNow ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {syncingNow ? '同步中…' : '立即同步节点'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={writing || configuredDevices.length >= MAX_PROXY_DEVICES}
+              onClick={() => {
+                setCreateFormError('');
+                setShowCreateDevice((v) => !v);
+              }}
+              className="pill-cta-primary inline-flex min-h-[34px] items-center gap-1.5 px-4 text-[12.5px]"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              {showCreateDevice ? '收起表单' : '新增子设备'}
+            </button>
+          </div>
         </div>
 
-        {/* Zero-secret security pill */}
-        <div className="mt-3 inline-flex flex-wrap items-center gap-2 rounded-[14px] border border-emerald-500/30 bg-emerald-500/[0.06] px-3.5 py-2 text-[12.5px] text-emerald-600 dark:text-emerald-400">
-          <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>
-            零凭据落库：设备密码与导入链接仅生成在 VPS 本地{' '}
-            <code className="font-mono">/root/xray-devices/</code>，绝不经 Cloudflare 或数据库存储
-          </span>
-        </div>
+        {/* Compact zero-secret disclosure + precise control-readiness strip */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-hairline bg-paper px-3.5 py-2 text-[12px]">
+          <details className="min-w-0 flex-1">
+            <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>零凭据落库 · 点击「扫码 / 导出」直连 VPS 内存拉取</span>
+              <span className="text-[11px] text-ink-muted underline decoration-dotted">说明</span>
+            </summary>
+            <p className="mt-1.5 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
+              设备密码、UUID 与导入链接仅生成并保存在 VPS 本地{' '}
+              <code className="font-mono text-ink">/root/xray-devices/</code>（权限 0600），绝不经 Cloudflare Workers
+              或 D1 存储。点击任意设备或协议胶囊上的导出入口，验证管理员密码后将签发 60 秒一次性直连票据，由浏览器直取二维码与完整{' '}
+              <code className="font-mono text-ink">mihomo.yaml</code>，关闭窗口即清空内存。
+            </p>
+          </details>
 
-        {!canControl && (
-          <p className="mt-2.5 mb-0 text-[12px] text-amber-500">
-            提示：当前远程控制未就绪（或节点离线）。你可以提前新增/修改子设备元数据，待开启远程控制且节点在线后将自动同步下发凭据。
-          </p>
-        )}
+          {canControl ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              远程控制已就绪 · 支持即时下发
+            </span>
+          ) : !online ? (
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] text-amber-500">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              节点当前离线（子设备改动将暂存，上线后自动下发）
+            </span>
+          ) : !localControlAllowed ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-amber-500">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>VPS 本机未授权控制（allowControl=false）</span>
+              <button
+                type="button"
+                onClick={() => void handleCopyCommand('vps-allow-control', VPS_ENABLE_CONTROL_CMD)}
+                className={compactBtn}
+              >
+                {copiedKey === 'vps-allow-control' ? (
+                  <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3 w-3" aria-hidden="true" />
+                )}
+                {copiedKey === 'vps-allow-control' ? '已复制授权命令' : '复制 VPS 授权命令'}
+              </button>
+              <button type="button" onClick={onOpenOpsTab} className={compactBtn}>
+                运维配置
+              </button>
+            </div>
+          ) : !config.controlEnabled ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-amber-500">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>后台远程控制开关未开启（子设备变更暂不下发）</span>
+              <button
+                type="button"
+                disabled={writing}
+                onClick={onEnableControl}
+                className="inline-flex min-h-[26px] items-center gap-1 rounded-full bg-amber-500/15 px-2.5 text-[11.5px] font-medium text-amber-600 hover:bg-amber-500/25 dark:text-amber-400 disabled:opacity-40"
+              >
+                <Power className="h-3 w-3" aria-hidden="true" />
+                一键开启远程控制
+              </button>
+              <button type="button" onClick={onOpenOpsTab} className={compactBtn}>
+                运维配置
+              </button>
+            </div>
+          ) : !appliedControlEnabled ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-sky-500">
+              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+              <span>已开启远程控制，正在等待节点首次确认…</span>
+              <button
+                type="button"
+                disabled={syncingNow || writing}
+                onClick={() => void handleSyncNow()}
+                className={compactBtn}
+              >
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                立即同步
+              </button>
+            </div>
+          ) : null}
+        </div>
 
         {/* Create Sub-Device Form */}
         {showCreateDevice && (
@@ -1851,6 +2312,33 @@ export default function VpsDevicesTab({
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
+
+            {/* Quick Presets */}
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[11.5px] text-ink-muted">
+                <Sparkles className="h-3 w-3 text-accent" aria-hidden="true" />
+                快速模板：
+              </span>
+              {DEVICE_CREATE_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => {
+                    if (!newDevLabel.trim()) setNewDevLabel(preset.label);
+                    setNewDevProtocols([...preset.protocols]);
+                    setNewDevCapGb(preset.capGb);
+                    setNewDevExpiryPreset(preset.expiry);
+                    setNewDevNote(preset.note);
+                  }}
+                  title={preset.hint}
+                  className="inline-flex items-center gap-1 rounded-full border border-hairline bg-page px-2.5 py-0.5 text-[11.5px] text-ink hover:border-accent/50 hover:text-accent"
+                >
+                  {preset.name}
+                  <span className="text-[10.5px] text-ink-muted">{preset.hint}</span>
+                </button>
+              ))}
+            </div>
+
             <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <label className="text-[12px] text-ink-muted">
                 设备 ID（唯一标识）
@@ -1903,6 +2391,40 @@ export default function VpsDevicesTab({
               </label>
             </div>
 
+            {/* Expiry selector */}
+            <div className="mt-3">
+              <div className="text-[12px] text-ink-muted">有效期（到期后 VPS 自动停用并吊销凭据）</div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                {EXPIRY_PRESETS.map((opt) => {
+                  const active = newDevExpiryPreset === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setNewDevExpiryPreset(opt.id)}
+                      className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
+                        active
+                          ? 'border-accent/50 bg-accent/15 text-accent'
+                          : 'border-hairline bg-page text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+                {newDevExpiryPreset === 'custom' && (
+                  <input
+                    type="date"
+                    value={newDevCustomExpiry}
+                    min={new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)}
+                    onChange={(e) => setNewDevCustomExpiry(e.target.value)}
+                    aria-label="自定义到期日期"
+                    className="tabular-nums-mono rounded-[10px] border border-hairline bg-page px-2.5 py-1 text-[12px] text-ink"
+                  />
+                )}
+              </div>
+            </div>
+
             <div className="mt-3">
               <div className="text-[12px] text-ink-muted">启用协议（至少选 1 项）</div>
               <ProtocolSelector
@@ -1937,20 +2459,64 @@ export default function VpsDevicesTab({
           </form>
         )}
 
+        {/* Multi-device monthly traffic distribution summary (when > 1 device) */}
+        {mergedDevices.length > 1 && totalDeviceMonthGb > 0 && (
+          <div className="mt-3.5 rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+              <span className="text-ink-muted">多设备本月流量占比</span>
+              <span className="tabular-nums-mono font-medium text-ink">
+                合计 {totalDeviceMonthGb.toFixed(2)} GB
+              </span>
+            </div>
+            <div className="mt-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-page">
+              {mergedDevices.map((dev, idx) => {
+                const used = dev.monthUpGb + dev.monthDownGb;
+                const pct = totalDeviceMonthGb > 0 ? (used / totalDeviceMonthGb) * 100 : 0;
+                if (pct <= 0) return null;
+                const colors = ['bg-accent', 'bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-violet-500'];
+                return (
+                  <div
+                    key={dev.id}
+                    title={`${dev.label}：${used.toFixed(2)} GB (${pct.toFixed(1)}%)`}
+                    className={colors[idx % colors.length]}
+                    style={{ width: `${Math.max(1, pct)}%` }}
+                  />
+                );
+              })}
+            </div>
+            <div className="tabular-nums-mono mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-ink-muted">
+              {mergedDevices.map((dev) => {
+                const used = dev.monthUpGb + dev.monthDownGb;
+                const pct = totalDeviceMonthGb > 0 ? (used / totalDeviceMonthGb) * 100 : 0;
+                return (
+                  <span key={dev.id}>
+                    {dev.label} {used.toFixed(2)} GB ({pct.toFixed(0)}%)
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Merged Devices List */}
-        <div className="mt-4 space-y-3">
+        <div className="mt-3.5 space-y-3">
           {mergedDevices.map((dev) => {
             const monthUsed = dev.monthUpGb + dev.monthDownGb;
             const capPct = dev.monthlyCapGb > 0 ? (monthUsed / dev.monthlyCapGb) * 100 : 0;
             const isEditing = editingDevice?.id === dev.id;
+            const isExporting = exportingDeviceId === dev.id;
+            const expiryInfo = fmtExpiryRemain(dev.expiresAt, now);
+            const canDirectExport = dev.isDefault || (dev.status !== 'pending-sync' && dev.status !== 'removing');
             const statusCls =
               dev.status === 'active'
                 ? 'bg-emerald-500/15 text-emerald-500'
-                : dev.status === 'suspended'
-                  ? 'bg-amber-500/15 text-amber-500'
-                  : dev.status === 'pending-sync' || dev.status === 'removing'
-                    ? 'bg-sky-500/15 text-sky-500'
-                    : 'bg-page text-ink-muted';
+                : dev.status === 'expired'
+                  ? 'bg-red-500/15 text-postmark'
+                  : dev.status === 'suspended'
+                    ? 'bg-amber-500/15 text-amber-500'
+                    : dev.status === 'pending-sync' || dev.status === 'removing'
+                      ? 'bg-sky-500/15 text-sky-500'
+                      : 'bg-page text-ink-muted';
 
             return (
               <div
@@ -1971,22 +2537,64 @@ export default function VpsDevicesTab({
                           主设备 · 不可删除
                         </span>
                       )}
+                      {!dev.isDefault && dev.keyVersion > 1 && (
+                        <span className="tabular-nums-mono rounded-full bg-page px-2 py-0.5 text-[11px] text-ink-muted">
+                          v{dev.keyVersion}
+                        </span>
+                      )}
                       <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${statusCls}`}>
                         {dev.statusLabel}
                       </span>
+                      {expiryInfo && (
+                        <span
+                          title={dev.expiresAt ? `到期时间：${new Date(dev.expiresAt).toLocaleString('zh-CN')}` : undefined}
+                          className={`tabular-nums-mono inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                            expiryInfo.expired
+                              ? 'bg-red-500/15 text-postmark'
+                              : expiryInfo.soon
+                                ? 'bg-amber-500/15 text-amber-500'
+                                : 'bg-page text-ink-muted'
+                          }`}
+                        >
+                          <Clock className="h-3 w-3" aria-hidden="true" />
+                          {expiryInfo.text}
+                        </span>
+                      )}
                     </div>
 
                     {dev.note && <div className="text-[12px] text-ink-muted">{dev.note}</div>}
 
+                    {/* Interactive protocol pills: show live activity on default & click to open QR */}
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {dev.protocols.map((proto) => (
-                        <span
-                          key={proto}
-                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${CHANNEL_META[proto].cls}`}
-                        >
-                          {PROTOCOL_LABEL_MAP[proto]}
-                        </span>
-                      ))}
+                      {dev.protocols.map((proto) => {
+                        const act = dev.isDefault && !hasActiveSubDevices ? inboundActivityByProto[proto] : undefined;
+                        const isActiveProto = Boolean(act && (act.conns > 0 || act.bps > 0));
+                        return (
+                          <button
+                            key={proto}
+                            type="button"
+                            disabled={!canDirectExport || writing || Boolean(exportingDeviceId)}
+                            onClick={() => handleOpenExport(dev.id, dev.label, proto)}
+                            title={
+                              canDirectExport
+                                ? `点击查看 ${PROTOCOL_LABEL_MAP[proto]} 二维码与导入链接`
+                                : '等待节点同步生成凭据后可导出'
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition hover:brightness-110 disabled:cursor-default disabled:opacity-65 ${CHANNEL_META[proto].cls}`}
+                          >
+                            {isActiveProto && (
+                              <span
+                                className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"
+                                aria-hidden="true"
+                              />
+                            )}
+                            {PROTOCOL_LABEL_MAP[proto]}
+                            {act && act.conns > 0 && (
+                              <span className="tabular-nums-mono text-[10px] opacity-85">· {act.conns}</span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -1994,17 +2602,58 @@ export default function VpsDevicesTab({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
+                      disabled={!canDirectExport || writing || Boolean(exportingDeviceId)}
+                      onClick={() => handleOpenExport(dev.id, dev.label)}
+                      title={
+                        canDirectExport
+                          ? '直连 VPS 内存展示二维码与 Clash / Mihomo YAML'
+                          : '等待节点同步生成凭据后可扫码导出'
+                      }
+                      className="inline-flex min-h-[28px] items-center gap-1.5 rounded-full bg-accent/15 px-3 text-[11.5px] font-medium text-accent hover:bg-accent/25 disabled:opacity-40"
+                    >
+                      {isExporting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {isExporting ? '直连读取中…' : '扫码 / 导出'}
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => void handleCopyCommand(`dev-${dev.id}`, dev.sshCmd)}
                       className={compactBtn}
                       title={dev.sshCmd}
                     >
                       {copiedKey === `dev-${dev.id}` ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                        <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
                       ) : (
-                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <Terminal className="h-3 w-3" aria-hidden="true" />
                       )}
-                      {copiedKey === `dev-${dev.id}` ? '已复制命令' : '复制 SSH 查看链接命令'}
+                      {copiedKey === `dev-${dev.id}` ? '已复制' : 'SSH 命令'}
                     </button>
+
+                    {dev.isDefault && (
+                      <button
+                        type="button"
+                        disabled={writing}
+                        onClick={() =>
+                          setEditingMainQuota((prev) =>
+                            prev
+                              ? null
+                              : {
+                                  monthlyCapGb: config.proxy.monthlyCapGb,
+                                  dailyCapGb: config.proxy.dailyCapGb,
+                                  autoSuspendAtCap: config.proxy.autoSuspendAtCap,
+                                },
+                          )
+                        }
+                        className={compactBtn}
+                      >
+                        <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
+                        调整额度
+                      </button>
+                    )}
 
                     {!dev.isDefault && dev.spec && (
                       <>
@@ -2020,6 +2669,16 @@ export default function VpsDevicesTab({
                         <button
                           type="button"
                           disabled={writing}
+                          onClick={() => handleRotateDevice(dev.spec!)}
+                          title="在 VPS 本地重新生成随机密码/UUID 并立即吊销旧链接"
+                          className={compactBtn}
+                        >
+                          <RotateCw className="h-3 w-3" aria-hidden="true" />
+                          轮换密码
+                        </button>
+                        <button
+                          type="button"
+                          disabled={writing}
                           onClick={() => {
                             setEditFormError('');
                             setEditingDevice(
@@ -2031,13 +2690,18 @@ export default function VpsDevicesTab({
                                     protocols: [...dev.spec!.protocols],
                                     monthlyCapGb: dev.spec!.monthlyCapGb,
                                     note: dev.spec!.note,
+                                    expiryPreset: 'keep',
+                                    customExpiryDate: dev.spec!.expiresAt
+                                      ? dev.spec!.expiresAt.slice(0, 10)
+                                      : '',
+                                    originalExpiresAt: dev.spec!.expiresAt ?? null,
                                   },
                             );
                           }}
                           className={compactBtn}
                         >
                           <Edit3 className="h-3 w-3" aria-hidden="true" />
-                          调整上限 / 协议
+                          编辑
                         </button>
                         <button
                           type="button"
@@ -2046,7 +2710,7 @@ export default function VpsDevicesTab({
                           className={`${compactBtn} text-postmark`}
                         >
                           <Trash2 className="h-3 w-3" aria-hidden="true" />
-                          删除设备
+                          删除
                         </button>
                       </>
                     )}
@@ -2071,6 +2735,11 @@ export default function VpsDevicesTab({
                   <div className="rounded-[12px] bg-page/70 px-3 py-2 text-[12px]">
                     <span className="block text-[10.5px] text-ink-muted">今日流量</span>
                     <span className="font-medium text-ink">{dev.todayGb.toFixed(2)} GB</span>
+                    {dev.isDefault && config.proxy.dailyCapGb > 0 && (
+                      <span className="ml-1.5 text-[11px] text-ink-muted">
+                        / {config.proxy.dailyCapGb} GB
+                      </span>
+                    )}
                   </div>
                   <div className="rounded-[12px] bg-page/70 px-3 py-2 text-[12px]">
                     <div className="flex items-baseline justify-between gap-2">
@@ -2086,11 +2755,110 @@ export default function VpsDevicesTab({
                       </div>
                     ) : (
                       <div className="mt-0.5 text-[10.5px] text-ink-muted">
-                        上传 {dev.monthUpGb.toFixed(2)} · 下载 {dev.monthDownGb.toFixed(2)} GB
+                        上传 {dev.monthUpGb.toFixed(2)} GB · 下载 {dev.monthDownGb.toFixed(2)} GB
                       </div>
                     )}
                   </div>
                 </div>
+
+                {/* Inline Main Device Quota Editor */}
+                {dev.isDefault && editingMainQuota && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const mCap = Number.isFinite(editingMainQuota.monthlyCapGb)
+                        ? Math.max(0, Math.min(100_000, editingMainQuota.monthlyCapGb))
+                        : 0;
+                      const dCap = Number.isFinite(editingMainQuota.dailyCapGb)
+                        ? Math.max(0, Math.min(100_000, editingMainQuota.dailyCapGb))
+                        : 0;
+                      onUpdateMainProxyQuota({
+                        monthlyCapGb: mCap,
+                        dailyCapGb: dCap,
+                        autoSuspendAtCap: editingMainQuota.autoSuspendAtCap,
+                      });
+                      setEditingMainQuota(null);
+                    }}
+                    className="mt-3 rounded-[14px] border border-accent/35 bg-page p-3.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12.5px] font-medium text-ink">
+                        调整主账号（全代理）流量上限
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingMainQuota(null)}
+                        aria-label="关闭主账号配额编辑"
+                        className="rounded-full p-1 text-ink-muted hover:text-ink"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <div className="mt-2.5 grid gap-2.5 sm:grid-cols-3 sm:items-end">
+                      <label className="text-[12px] text-ink-muted">
+                        月上限（GB，0 = 不限）
+                        <input
+                          type="number"
+                          min={0}
+                          max={100000}
+                          step={1}
+                          value={editingMainQuota.monthlyCapGb}
+                          onChange={(e) =>
+                            setEditingMainQuota((prev) =>
+                              prev ? { ...prev, monthlyCapGb: Number(e.target.value) } : prev,
+                            )
+                          }
+                          className={inputCls}
+                        />
+                      </label>
+                      <label className="text-[12px] text-ink-muted">
+                        日上限（GB，0 = 不限）
+                        <input
+                          type="number"
+                          min={0}
+                          max={100000}
+                          step={1}
+                          value={editingMainQuota.dailyCapGb}
+                          onChange={(e) =>
+                            setEditingMainQuota((prev) =>
+                              prev ? { ...prev, dailyCapGb: Number(e.target.value) } : prev,
+                            )
+                          }
+                          className={inputCls}
+                        />
+                      </label>
+                      <label className="inline-flex min-h-[34px] cursor-pointer items-center gap-2 text-[12px] text-ink">
+                        <input
+                          type="checkbox"
+                          checked={editingMainQuota.autoSuspendAtCap}
+                          onChange={(e) =>
+                            setEditingMainQuota((prev) =>
+                              prev ? { ...prev, autoSuspendAtCap: e.target.checked } : prev,
+                            )
+                          }
+                          className="accent-accent"
+                        />
+                        达到上限后自动暂停代理
+                      </label>
+                    </div>
+                    <div className="mt-3 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingMainQuota(null)}
+                        className={compactBtn}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={writing}
+                        className="pill-cta-primary inline-flex min-h-[28px] items-center gap-1 px-3.5 text-[12px]"
+                      >
+                        验证密码并保存
+                      </button>
+                    </div>
+                  </form>
+                )}
 
                 {/* Inline Sub-Device Editor */}
                 {isEditing && editingDevice && (
@@ -2100,7 +2868,7 @@ export default function VpsDevicesTab({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[12.5px] font-medium text-ink">
-                        调整子设备「{dev.id}」的配额与协议
+                        编辑子设备「{dev.id}」的配额、有效期与协议
                       </span>
                       <button
                         type="button"
@@ -2157,6 +2925,66 @@ export default function VpsDevicesTab({
                       </label>
                     </div>
                     <div className="mt-2.5">
+                      <div className="text-[12px] text-ink-muted">
+                        调整有效期
+                        {editingDevice.originalExpiresAt && (
+                          <span className="ml-1.5 text-[11px] opacity-80">
+                            （当前到期：{new Date(editingDevice.originalExpiresAt).toLocaleDateString('zh-CN')}）
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingDevice((prev) => (prev ? { ...prev, expiryPreset: 'keep' } : prev))
+                          }
+                          className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
+                            editingDevice.expiryPreset === 'keep'
+                              ? 'border-accent/50 bg-accent/15 text-accent'
+                              : 'border-hairline bg-paper text-ink-muted hover:text-ink'
+                          }`}
+                        >
+                          保持当前
+                        </button>
+                        {EXPIRY_PRESETS.map((opt) => {
+                          const active = editingDevice.expiryPreset === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() =>
+                                setEditingDevice((prev) =>
+                                  prev ? { ...prev, expiryPreset: opt.id } : prev,
+                                )
+                              }
+                              className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
+                                active
+                                  ? 'border-accent/50 bg-accent/15 text-accent'
+                                  : 'border-hairline bg-paper text-ink-muted hover:text-ink'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                        {editingDevice.expiryPreset === 'custom' && (
+                          <input
+                            type="date"
+                            value={editingDevice.customExpiryDate}
+                            min={new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)}
+                            onChange={(e) =>
+                              setEditingDevice((prev) =>
+                                prev ? { ...prev, customExpiryDate: e.target.value } : prev,
+                              )
+                            }
+                            aria-label="自定义到期日期"
+                            className="tabular-nums-mono rounded-[10px] border border-hairline bg-paper px-2.5 py-1 text-[12px] text-ink"
+                          />
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-2.5">
                       <div className="text-[12px] text-ink-muted">启用协议</div>
                       <ProtocolSelector
                         selected={editingDevice.protocols}
@@ -2194,6 +3022,14 @@ export default function VpsDevicesTab({
           })}
         </div>
       </section>
+
+      <VpsDeviceExportModal
+        payload={exportModal?.payload ?? null}
+        initialProtocol={exportModal?.initialProtocol ?? null}
+        onClose={() => setExportModal(null)}
+        onStatus={onStatus}
+        onError={onError}
+      />
     </div>
   );
 }

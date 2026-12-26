@@ -6,6 +6,8 @@ import type {
   VpsAgentConfig,
   VpsAgentReport,
   VpsCommandRecord,
+  VpsDeviceExportTokenResponse,
+  VpsDirectSyncTrigger,
   VpsIpGeoSummary,
   VpsLiveTokenResponse,
   VpsStatusResponse,
@@ -29,14 +31,19 @@ import {
   sanitizeDeviceAliases,
   sanitizeSiteLimits,
   sanitizeVpsConfig,
+  signVpsDeviceExportToken,
   signVpsLiveToken,
+  signVpsSyncTriggerToken,
   SITE_LIMITS_SETTING,
   updateDailyHistory,
   validateProxyDeviceInput,
   VPS_COMMANDS_MAX,
+  VPS_DEVICE_EXPORT_TOKEN_TTL_SEC,
+  VPS_LIVE_DEVICE_URL,
   VPS_LIVE_STREAM_URL,
   VPS_LIVE_TOKEN_TTL_SEC,
   VPS_MAX_PROXY_DEVICES,
+  VPS_SYNC_TRIGGER_TOKEN_TTL_SEC,
   VPS_SETTING_ALIASES,
   VPS_SETTING_COMMANDS,
   VPS_SETTING_CONFIG,
@@ -535,6 +542,36 @@ vpsRoutes.post('/api/admin/vps/ip-geo', async (c) => {
   return c.json({ geo });
 });
 
+function parseLiveRequestOrigin(req: Request): string {
+  const rawOrigin = req.headers.get('origin')?.trim() || new URL(req.url).origin;
+  try {
+    const parsed = new URL(rawOrigin);
+    const isHttps = parsed.protocol === 'https:';
+    const isLoopback =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]');
+    if ((isHttps || isLoopback) && parsed.origin === rawOrigin.toLowerCase()) {
+      return parsed.origin;
+    }
+  } catch {
+    /* Invalid origin */
+  }
+  return '';
+}
+
+async function maybeBuildSyncTrigger(env: AppBindings, req: Request): Promise<VpsDirectSyncTrigger | undefined> {
+  const secret = env.VPS_AGENT_TOKEN?.trim() || '';
+  if (secret.length < 32) return undefined;
+  const origin = parseLiveRequestOrigin(req);
+  if (!origin) return undefined;
+  const signed = await signVpsSyncTriggerToken(secret, origin, Date.now(), VPS_SYNC_TRIGGER_TOKEN_TTL_SEC);
+  return {
+    syncUrl: VPS_LIVE_DEVICE_URL,
+    token: signed.token,
+    expiresAt: signed.expiresAt,
+  };
+}
+
 vpsRoutes.post('/api/admin/vps/devices', async (c) => {
   const ctx = c.get('cloudCtx');
   requireCloudAdmin(ctx);
@@ -567,7 +604,8 @@ vpsRoutes.post('/api/admin/vps/devices', async (c) => {
     'policy',
     `操作人 ${operator} 新增代理子设备 ${device.id}（${device.label}，协议：${device.protocols.join('/')}）`,
   );
-  return c.json({ device, devices, config: next });
+  const syncTrigger = next.controlEnabled ? await maybeBuildSyncTrigger(env, c.req.raw) : undefined;
+  return c.json({ device, devices, config: next, ...(syncTrigger ? { syncTrigger } : {}) });
 });
 
 vpsRoutes.patch('/api/admin/vps/devices/:id', async (c) => {
@@ -603,6 +641,8 @@ vpsRoutes.patch('/api/admin/vps/devices/:id', async (c) => {
     monthlyCapGb: body.monthlyCapGb !== undefined ? body.monthlyCapGb : prev.monthlyCapGb,
     note: body.note !== undefined ? body.note : prev.note,
     createdAt: prev.createdAt,
+    expiresAt: body.expiresAt !== undefined ? body.expiresAt : prev.expiresAt,
+    keyVersion: prev.keyVersion,
   });
   const devices = existing.map((d, i) => (i === idx ? device : d));
   const next: VpsAgentConfig = {
@@ -616,7 +656,115 @@ vpsRoutes.patch('/api/admin/vps/devices/:id', async (c) => {
     'policy',
     `操作人 ${operator} 更新代理子设备 ${device.id}（${device.enabled ? '启用' : '停用'}，上限 ${device.monthlyCapGb} GB）`,
   );
-  return c.json({ device, devices, config: next });
+  const syncTrigger = next.controlEnabled ? await maybeBuildSyncTrigger(env, c.req.raw) : undefined;
+  return c.json({ device, devices, config: next, ...(syncTrigger ? { syncTrigger } : {}) });
+});
+
+vpsRoutes.post('/api/admin/vps/devices/:id/rotate', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const env = c.get('costEnv');
+  const db = env.DB;
+  const id = (c.req.param('id') || '').trim();
+  const idLower = id.toLowerCase();
+  if (idLower === 'default' || idLower === 'api') {
+    throw new ApiError('主账号或保留设备不支持自动轮换密码', 400);
+  }
+  if (!PROXY_DEVICE_PARAM_RE.test(id)) {
+    throw new ApiError('无效的设备 ID', 400);
+  }
+  const body = await readBoundedJson(c.req.raw, 4_096);
+  const operator = await confirmOperator(env, ctx, body.adminPassword);
+  const current = parseStoredVpsConfig(await readAdminSetting(db, VPS_SETTING_CONFIG));
+  if (body.updatedAt !== undefined && current.updatedAt !== body.updatedAt) {
+    throw new ApiError('配置已变更，请刷新后再试', 409);
+  }
+  const existing = current.proxyDevices ?? [];
+  const idx = existing.findIndex((d) => d.id === id);
+  if (idx < 0) {
+    throw new ApiError('未找到该代理子设备', 404);
+  }
+  const prev = existing[idx]!;
+  const nextVer = (prev.keyVersion ?? 1) + 1;
+  if (nextVer > 10_000) {
+    throw new ApiError('该设备凭据轮换次数已达上限，请重建设备', 400);
+  }
+  const device = validateProxyDeviceInput({ ...prev, keyVersion: nextVer });
+  const devices = existing.map((d, i) => (i === idx ? device : d));
+  const next: VpsAgentConfig = {
+    ...current,
+    proxyDevices: devices,
+    updatedAt: new Date().toISOString(),
+  };
+  await upsertAdminSetting(db, VPS_SETTING_CONFIG, JSON.stringify(next)).run();
+  noteSecurityEvent(ctx, 'policy', `操作人 ${operator} 轮换代理子设备 ${device.id} 凭据至 v${nextVer}`);
+  const syncTrigger = next.controlEnabled ? await maybeBuildSyncTrigger(env, c.req.raw) : undefined;
+  return c.json({ device, devices, config: next, ...(syncTrigger ? { syncTrigger } : {}) });
+});
+
+vpsRoutes.post('/api/admin/vps/devices/:id/export-token', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const env = c.get('costEnv');
+  const db = env.DB;
+  const id = (c.req.param('id') || '').trim();
+  const idLower = id.toLowerCase();
+  if (idLower === 'api' || (idLower !== 'default' && !PROXY_DEVICE_PARAM_RE.test(id))) {
+    throw new ApiError('无效的设备 ID', 400);
+  }
+  const limitKey = `vps:dev-export:${ctx.visitorId || ctx.address}`;
+  if (await countRateLimit(env, limitKey, 900_000, 15)) {
+    throw new ApiError('凭据导出申请过于频繁，请稍后再试', 429);
+  }
+  const expected = env.VPS_AGENT_TOKEN?.trim() || '';
+  if (expected.length < 32) {
+    throw new ApiError('边缘节点同步密钥未配置，无法签发直连导出票据', 503);
+  }
+  const origin = parseLiveRequestOrigin(c.req.raw);
+  if (!origin) {
+    throw new ApiError('无效的请求来源', 400);
+  }
+  const body = await readBoundedJson(c.req.raw, 4_096);
+  const operator = await confirmOperator(env, ctx, body.adminPassword);
+  const current = parseStoredVpsConfig(await readAdminSetting(db, VPS_SETTING_CONFIG));
+  if (idLower !== 'default') {
+    const exists = (current.proxyDevices ?? []).some((d) => d.id === id);
+    if (!exists) {
+      throw new ApiError('未找到该代理子设备', 404);
+    }
+  }
+  const signed = await signVpsDeviceExportToken(expected, origin, id, Date.now(), VPS_DEVICE_EXPORT_TOKEN_TTL_SEC);
+  noteSecurityEvent(ctx, 'policy', `操作人 ${operator} 申请设备 ${id} 直连扫码/配置导出票据（60 秒一次性）`);
+  return c.json({
+    exportUrl: `${VPS_LIVE_DEVICE_URL}?id=${encodeURIComponent(id)}`,
+    deviceId: id,
+    token: signed.token,
+    expiresAt: signed.expiresAt,
+  } satisfies VpsDeviceExportTokenResponse);
+});
+
+vpsRoutes.post('/api/admin/vps/sync-now', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const env = c.get('costEnv');
+  const limitKey = `vps:sync-now:${ctx.visitorId || ctx.address}`;
+  if (await countRateLimit(env, limitKey, 900_000, 20)) {
+    throw new ApiError('即时同步触发过于频繁，请稍后再试', 429);
+  }
+  const expected = env.VPS_AGENT_TOKEN?.trim() || '';
+  if (expected.length < 32) {
+    throw new ApiError('边缘节点同步密钥未配置', 503);
+  }
+  const origin = parseLiveRequestOrigin(c.req.raw);
+  if (!origin) {
+    throw new ApiError('无效的请求来源', 400);
+  }
+  const signed = await signVpsSyncTriggerToken(expected, origin, Date.now(), VPS_SYNC_TRIGGER_TOKEN_TTL_SEC);
+  return c.json({
+    syncUrl: VPS_LIVE_DEVICE_URL,
+    token: signed.token,
+    expiresAt: signed.expiresAt,
+  } satisfies VpsDirectSyncTrigger);
 });
 
 vpsRoutes.delete('/api/admin/vps/devices/:id', async (c) => {
@@ -651,7 +799,8 @@ vpsRoutes.delete('/api/admin/vps/devices/:id', async (c) => {
   };
   await upsertAdminSetting(db, VPS_SETTING_CONFIG, JSON.stringify(next)).run();
   noteSecurityEvent(ctx, 'policy', `操作人 ${operator} 删除代理子设备 ${removed.id}（${removed.label}）`);
-  return c.json({ ok: true, id: removed.id, devices, config: next });
+  const syncTrigger = next.controlEnabled ? await maybeBuildSyncTrigger(env, c.req.raw) : undefined;
+  return c.json({ ok: true, id: removed.id, devices, config: next, ...(syncTrigger ? { syncTrigger } : {}) });
 });
 
 vpsRoutes.post('/api/admin/vps/live-token', async (c) => {
@@ -666,20 +815,7 @@ vpsRoutes.post('/api/admin/vps/live-token', async (c) => {
   if (expected.length < 32) {
     throw new ApiError('边缘节点同步密钥未配置，无法开启实时流', 503);
   }
-  const rawOrigin = c.req.header('origin')?.trim() || new URL(c.req.url).origin;
-  let origin = '';
-  try {
-    const parsed = new URL(rawOrigin);
-    const isHttps = parsed.protocol === 'https:';
-    const isLoopback =
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]');
-    if ((isHttps || isLoopback) && parsed.origin === rawOrigin.toLowerCase()) {
-      origin = parsed.origin;
-    }
-  } catch {
-    /* Invalid origin */
-  }
+  const origin = parseLiveRequestOrigin(c.req.raw);
   if (!origin) {
     throw new ApiError('无效的请求来源', 400);
   }
@@ -695,9 +831,10 @@ vpsRoutes.post('/api/admin/vps/live-token', async (c) => {
 vpsRoutes.put('/api/admin/vps/config', async (c) => {
   const ctx = c.get('cloudCtx');
   requireCloudAdmin(ctx);
-  const db = c.get('costEnv').DB;
+  const env = c.get('costEnv');
+  const db = env.DB;
   const body = await readBoundedJson(c.req.raw, 32_768);
-  const operator = await confirmOperator(c.get('costEnv'), ctx, body.adminPassword);
+  const operator = await confirmOperator(env, ctx, body.adminPassword);
   const current = parseStoredVpsConfig(await readAdminSetting(db, VPS_SETTING_CONFIG));
   const next: VpsAgentConfig = sanitizeVpsConfig(body, current);
   if (ipInCidrs(ctx.address, next.edge.extraBlockedIps)) throw new ApiError('边缘封禁列表包含当前管理 IP', 400);
@@ -710,7 +847,8 @@ vpsRoutes.put('/api/admin/vps/config', async (c) => {
     'policy',
     `操作人 ${operator} 更新节点配置，控制${next.controlEnabled ? '开启' : '关闭'}，代理${next.proxy.enabled ? '开启' : '关闭'}`,
   );
-  return c.json({ config: next });
+  const syncTrigger = await maybeBuildSyncTrigger(env, c.req.raw);
+  return c.json({ config: next, ...(syncTrigger ? { syncTrigger } : {}) });
 });
 
 vpsRoutes.put('/api/admin/vps/site-limits', async (c) => {

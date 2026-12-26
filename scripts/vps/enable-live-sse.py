@@ -33,6 +33,24 @@ LIVE_SSE_BLOCK = """    # BEGIN LVT_LIVE_SSE
         proxy_read_timeout 320s;
         proxy_send_timeout 320s;
     }
+    location = /_lvt_live_device {
+        access_log off;
+        limit_req zone=api_req burst=8 nodelay;
+        set $lvt_dev_gate "${request_method}:${http_authorization}";
+        if ($lvt_dev_gate !~ "^(OPTIONS:|GET:Bearer dev1\\.|POST:Bearer sync1\\.)") { return 444; }
+        proxy_pass http://127.0.0.1:18088/device;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Lvt-Via-Nginx "1";
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        brotli off;
+        proxy_read_timeout 20s;
+        proxy_send_timeout 20s;
+    }
     # END LVT_LIVE_SSE"""
 
 _ANCHOR_RE = re.compile(r'^([ \t]*include /etc/nginx/snippets/lvt-guard\.conf;[ \t]*)(?:\r?\n|$)', re.MULTILINE)
@@ -73,12 +91,12 @@ def _check(*args):
 
 def _verify_live_endpoints(timeout_sec=6.0, poll_sec=0.4):
     # systemctl reload nginx is asynchronous: give the master a moment to spawn new workers
-    # and poll until the reloaded worker drops unauthenticated /_lvt_live.
+    # and poll until the reloaded worker drops unauthenticated /_lvt_live and /_lvt_live_device.
     time.sleep(0.5)
     deadline = time.monotonic() + timeout_sec
     last_code = ''
     while True:
-        probe = subprocess.run(
+        probe_live = subprocess.run(
             [
                 'curl', '-sS', '--max-time', '8',
                 '--resolve', 'cn.lvtushouji.xyz:443:127.0.0.1',
@@ -88,12 +106,25 @@ def _verify_live_endpoints(timeout_sec=6.0, poll_sec=0.4):
             capture_output=True,
             text=True,
         )
-        last_code = (probe.stdout or '').strip()
-        # Nginx drops unauthenticated GET with return 444 (curl exits 52 with code 000) or 403/444.
-        if probe.returncode != 0 or last_code in ('403', '444', '000'):
+        live_code = (probe_live.stdout or '').strip()
+        live_dropped = probe_live.returncode != 0 or live_code in ('403', '444', '000')
+        probe_dev = subprocess.run(
+            [
+                'curl', '-sS', '--max-time', '8',
+                '--resolve', 'cn.lvtushouji.xyz:443:127.0.0.1',
+                '-o', '/dev/null', '-w', '%{http_code}',
+                'https://cn.lvtushouji.xyz/_lvt_live_device?id=default',
+            ],
+            capture_output=True,
+            text=True,
+        )
+        dev_code = (probe_dev.stdout or '').strip()
+        dev_dropped = probe_dev.returncode != 0 or dev_code in ('403', '444', '000')
+        if live_dropped and dev_dropped:
             break
+        last_code = f'live={live_code},device={dev_code}'
         if time.monotonic() >= deadline:
-            raise RuntimeError(f'Unauthenticated /_lvt_live returned unexpected HTTP {last_code}')
+            raise RuntimeError(f'Unauthenticated /_lvt_live endpoints returned unexpected HTTP {last_code}')
         time.sleep(poll_sec)
     _check(
         'curl', '-fsS', '--retry', '3', '--retry-connrefused', '--max-time', '12',

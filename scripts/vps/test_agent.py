@@ -735,17 +735,21 @@ server {
         old_worker_resp = Mock(returncode=0, stdout='200')
         new_worker_drop = Mock(returncode=52, stdout='000')
         with patch.object(sse_mod.time, 'sleep'), \
-                patch.object(sse_mod.subprocess, 'run', side_effect=[old_worker_resp, new_worker_drop]) as run_mock, \
+                patch.object(
+                    sse_mod.subprocess,
+                    'run',
+                    side_effect=[new_worker_drop, old_worker_resp, new_worker_drop, new_worker_drop],
+                ) as run_mock, \
                 patch.object(sse_mod, '_check') as check_mock:
             sse_mod._verify_live_endpoints(timeout_sec=2.0, poll_sec=0.01)
-            self.assertEqual(run_mock.call_count, 2)
+            self.assertEqual(run_mock.call_count, 4)
             check_mock.assert_called_once()
 
         # Persisting HTTP 200 beyond timeout must raise to trigger rollback
         with patch.object(sse_mod.time, 'sleep'), \
                 patch.object(sse_mod.subprocess, 'run', return_value=old_worker_resp), \
                 patch.object(sse_mod, '_check') as check_mock:
-            with self.assertRaisesRegex(RuntimeError, 'unexpected HTTP 200'):
+            with self.assertRaisesRegex(RuntimeError, 'unexpected HTTP .*200'):
                 sse_mod._verify_live_endpoints(timeout_sec=0.0, poll_sec=0.0)
             check_mock.assert_not_called()
 
@@ -1787,6 +1791,180 @@ log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$
         hy_new = v12_mod.ensure_hysteria_quic_timeout(hy_old, '20s')
         self.assertIn('maxIdleTimeout: 20s', hy_new)
         self.assertEqual(v12_mod.ensure_hysteria_quic_timeout(hy_new, '20s'), hy_new)
+
+    def test_v12_device_rotation_expiry_direct_export_and_instant_sync(self):
+        # 1. Key rotation via keyVersion increment
+        spec_v1 = {
+            'id': 'phone', 'label': 'My iPhone', 'enabled': True,
+            'protocols': ['reality', 'hysteria2'], 'monthlyCapGb': 50,
+            'note': 'daily', 'keyVersion': 1,
+        }
+        secs1, ch1 = a.ensure_device_secrets([spec_v1], {})
+        self.assertTrue(ch1)
+        self.assertEqual(secs1['phone']['keyVersion'], 1)
+        # Re-running at same keyVersion keeps credentials stable
+        secs1b, ch1b = a.ensure_device_secrets([spec_v1], secs1)
+        self.assertFalse(ch1b)
+        self.assertEqual(secs1b['phone'], secs1['phone'])
+        # Incrementing keyVersion rotates all 3 credentials
+        spec_v2 = dict(spec_v1, keyVersion=2)
+        secs2, ch2 = a.ensure_device_secrets([spec_v2], secs1)
+        self.assertTrue(ch2)
+        self.assertEqual(secs2['phone']['keyVersion'], 2)
+        self.assertNotEqual(secs2['phone']['trojanPassword'], secs1['phone']['trojanPassword'])
+        self.assertNotEqual(secs2['phone']['vlessUuid'], secs1['phone']['vlessUuid'])
+        self.assertNotEqual(secs2['phone']['hy2Password'], secs1['phone']['hy2Password'])
+
+        # 2. Expiration helper + validate() acceptance + build_proxy_devices fields
+        past_iso = '2025-01-01T00:00:00Z'
+        future_iso = '2099-01-01T00:00:00Z'
+        self.assertTrue(a.device_expired({'expiresAt': past_iso}, now=1_750_000_000.0))
+        self.assertFalse(a.device_expired({'expiresAt': future_iso}, now=1_750_000_000.0))
+        self.assertFalse(a.device_expired({}, now=1_750_000_000.0))
+
+        v = view()
+        v['proxyDevices'] = [dict(spec_v2, expiresAt=past_iso)]
+        a.validate(v)
+        with patch.object(a, '_xray_has_tag', return_value=False), \
+                patch.object(a, 'HYSTERIA_CFG', Path('/nonexistent/hy2.yaml')):
+            devs = a.build_proxy_devices({'view': v}, view=v)
+        self.assertEqual(devs[1]['keyVersion'], 2)
+        self.assertEqual(devs[1]['expiresAt'], past_iso)
+        self.assertTrue(devs[1]['expired'])
+
+        # 3. Direct VPS /device export (GET dev1.) + replay rejection + instant sync trigger (POST sync1.)
+        secret = 'k' * 48
+        origin = 'https://lvtushouji.xyz'
+        priv_b64 = a.base64.urlsafe_b64encode(bytes(range(1, 33))).rstrip(b'=').decode('ascii')
+        sample_xray = json.dumps({
+            'inbounds': [
+                {
+                    'tag': 'trojan-ws-443',
+                    'settings': {'clients': [{'password': 'main-trojan-pw', 'email': 'default'}]},
+                    'streamSettings': {'wsSettings': {'path': '/ws/testpath'}},
+                },
+                {
+                    'tag': 'vless-xhttp-443',
+                    'settings': {'clients': [{'id': '11111111-1111-4111-8111-111111111111', 'email': 'default'}]},
+                    'streamSettings': {'xhttpSettings': {'path': '/xhttp/testpath'}},
+                },
+                {
+                    'tag': 'vless-reality-8443',
+                    'port': 8443,
+                    'settings': {'clients': [{'id': '11111111-1111-4111-8111-111111111111', 'flow': 'xtls-rprx-vision', 'email': 'default'}]},
+                    'streamSettings': {'realitySettings': {
+                        'serverNames': ['www.usc.edu'], 'shortIds': ['abcdef0123456789'], 'privateKey': priv_b64,
+                    }},
+                },
+            ],
+        })
+        sample_hy2 = 'listen: :8443\nauth:\n  type: userpass\n  userpass:\n    default: "main-hy2-pw"\n'
+
+        class DummyAgent:
+            def __init__(self):
+                self.state_lock = a.threading.RLock()
+                self.state = {'view': v}
+                self.woken = 0
+
+            def request_immediate_sync(self):
+                self.woken += 1
+                return True
+
+        dummy_agent = DummyAgent()
+        srv = a.LiveSseServer(lambda: secret, agent=dummy_agent, host='127.0.0.1', port=0).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                xp = Path(td) / 'xray.json'
+                hp = Path(td) / 'hy2.yaml'
+                sp = Path(td) / 'secrets.json'
+                xp.write_text(sample_xray, encoding='utf-8')
+                hp.write_text(sample_hy2, encoding='utf-8')
+                sp.write_text(json.dumps(secs2), encoding='utf-8')
+                with (patch.object(a, 'XRAY', xp),
+                      patch.object(a, 'HYSTERIA_CFG', hp),
+                      patch.object(a, 'NGINX_SITE', Path(td) / 'missing-site'),
+                      patch.object(a, 'DEVICE_SECRETS', sp)):
+                    # CORS preflight
+                    c = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+                    c.request('OPTIONS', '/device?id=default', headers={'Origin': origin})
+                    r_opt = c.getresponse()
+                    r_opt.read()
+                    self.assertEqual(r_opt.status, 204)
+                    self.assertIn('POST', r_opt.getheader('Access-Control-Allow-Methods', ''))
+                    c.close()
+
+                    # Build valid dev1 token for default
+                    exp_ms = int(time.time() * 1000) + 45_000
+                    nonce = 'a' * 32
+                    sig = hmac.new(
+                        secret.encode('utf-8'),
+                        f'vps-dev-export-v1:{exp_ms}:{nonce}:{origin}:default'.encode('utf-8'),
+                        hashlib.sha256,
+                    ).hexdigest()
+                    dev_tok = f'dev1.{exp_ms}.{nonce}.{sig}'
+
+                    # Wrong deviceId with default token -> 403
+                    c = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+                    c.request('GET', '/device?id=phone', headers={'Origin': origin, 'Authorization': 'Bearer ' + dev_tok})
+                    r_wrong = c.getresponse()
+                    r_wrong.read()
+                    self.assertEqual(r_wrong.status, 403)
+                    c.close()
+
+                    # Valid first fetch -> 200 with 4 protocols & Clash YAML
+                    c = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+                    c.request('GET', '/device?id=default', headers={'Origin': origin, 'Authorization': 'Bearer ' + dev_tok})
+                    r_ok = c.getresponse()
+                    body = json.loads(r_ok.read().decode('utf-8'))
+                    self.assertEqual(r_ok.status, 200)
+                    self.assertEqual(r_ok.getheader('Cache-Control'), 'no-store, private')
+                    self.assertEqual([p['protocol'] for p in body['protocols']], ['trojan', 'xhttp', 'reality', 'hysteria2'])
+                    self.assertIn('servername: "www.usc.edu"', body['clashYaml'])
+                    self.assertIn('support-x25519mlkem768: true', body['clashYaml'])
+                    self.assertIn('LVT-Reality', body['clashYaml'])
+                    c.close()
+
+                    # Replay of same single-use token -> 403
+                    c = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+                    c.request('GET', '/device?id=default', headers={'Origin': origin, 'Authorization': 'Bearer ' + dev_tok})
+                    r_rep = c.getresponse()
+                    r_rep.read()
+                    self.assertEqual(r_rep.status, 403)
+                    c.close()
+
+                    # Valid POST sync trigger -> 200 & wakes agent once; replay -> 403
+                    s_nonce = 'b' * 32
+                    s_exp = int(time.time() * 1000) + 25_000
+                    s_sig = hmac.new(
+                        secret.encode('utf-8'),
+                        f'vps-sync-v1:{s_exp}:{s_nonce}:{origin}'.encode('utf-8'),
+                        hashlib.sha256,
+                    ).hexdigest()
+                    sync_tok = f'sync1.{s_exp}.{s_nonce}.{s_sig}'
+                    c = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+                    c.request('POST', '/device', headers={'Origin': origin, 'Authorization': 'Bearer ' + sync_tok})
+                    r_sync = c.getresponse()
+                    sync_body = json.loads(r_sync.read().decode('utf-8'))
+                    self.assertEqual(r_sync.status, 200)
+                    self.assertTrue(sync_body['triggered'])
+                    self.assertEqual(dummy_agent.woken, 1)
+                    c.close()
+
+                    c = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+                    c.request('POST', '/device', headers={'Origin': origin, 'Authorization': 'Bearer ' + sync_tok})
+                    r_sync_rep = c.getresponse()
+                    r_sync_rep.read()
+                    self.assertEqual(r_sync_rep.status, 403)
+                    c.close()
+        finally:
+            srv.close()
+
+        # 4. Nginx enable-live-sse.py injects /_lvt_live_device on --update
+        site_before = 'server {\n    include /etc/nginx/snippets/lvt-guard.conf;\n}\n'
+        site_after = sse_mod.render_site_with_live_sse(site_before, update=False)
+        self.assertIn('location = /_lvt_live', site_after)
+        self.assertIn('location = /_lvt_live_device', site_after)
+        self.assertIn('GET:Bearer dev1\\.|POST:Bearer sync1\\.', site_after)
 
 
 if __name__ == '__main__':
