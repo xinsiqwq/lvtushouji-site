@@ -1075,7 +1075,7 @@ describe('Plan C telemetry sanitization, daily rollups, live token & Admin CSP',
     expect(hit429).toBe(true);
   });
 
-  it('appends https://cn.lvtushouji.xyz to connect-src CSP on /admin HTML only, keeping / clean', async () => {
+  it('appends https://cn.lvtushouji.xyz to connect-src CSP on SPA HTML routes when configured, keeping media-src, sub-apps, and static assets clean', async () => {
     const mockAssets = {
       fetch: async (req: Request) => {
         const pathname = new URL(req.url).pathname;
@@ -1098,31 +1098,56 @@ describe('Plan C telemetry sanitization, daily rollups, live token & Admin CSP',
       DOWNLOAD_ACCEL_ORIGINS: '',
     };
 
-    const getConnectSrc = (csp: string) =>
+    const getDirective = (csp: string, name: string) =>
       csp
         .split(';')
         .map((d) => d.trim())
-        .find((d) => d.startsWith('connect-src ')) || '';
+        .find((d) => d.startsWith(`${name} `)) || '';
 
     const adminRes = await app.fetch(new Request('https://lvtushouji.xyz/admin'), testEnv);
     expect(adminRes.status).toBe(200);
     const adminCsp = adminRes.headers.get('Content-Security-Policy') || '';
-    expect(getConnectSrc(adminCsp)).toContain('https://cn.lvtushouji.xyz');
+    expect(getDirective(adminCsp, 'connect-src')).toContain('https://cn.lvtushouji.xyz');
+    expect(getDirective(adminCsp, 'media-src')).not.toContain('https://cn.lvtushouji.xyz');
 
     const adminSubRes = await app.fetch(new Request('https://lvtushouji.xyz/admin/network'), testEnv);
     expect(adminSubRes.status).toBe(200);
     const adminSubCsp = adminSubRes.headers.get('Content-Security-Policy') || '';
-    expect(getConnectSrc(adminSubCsp)).toContain('https://cn.lvtushouji.xyz');
+    expect(getDirective(adminSubCsp, 'connect-src')).toContain('https://cn.lvtushouji.xyz');
 
+    // SPA shell `/` must also include cn.lvtushouji.xyz in connect-src when VPS_AGENT_TOKEN is active,
+    // so client-side navigation from `/` -> `/admin` (or SW cached `/` shell) is never blocked by CSP.
     const homeRes = await app.fetch(new Request('https://lvtushouji.xyz/'), testEnv);
     expect(homeRes.status).toBe(200);
     const homeCsp = homeRes.headers.get('Content-Security-Policy') || '';
-    expect(getConnectSrc(homeCsp)).not.toContain('https://cn.lvtushouji.xyz');
+    expect(getDirective(homeCsp, 'connect-src')).toContain('https://cn.lvtushouji.xyz');
+    expect(getDirective(homeCsp, 'media-src')).not.toContain('https://cn.lvtushouji.xyz');
+
+    // Standalone sub-apps (/sandstorm/, /stellarium/) and static JS assets stay clean.
+    const sandstormRes = await app.fetch(new Request('https://lvtushouji.xyz/sandstorm/'), testEnv);
+    expect(sandstormRes.status).toBe(200);
+    expect(
+      getDirective(sandstormRes.headers.get('Content-Security-Policy') || '', 'connect-src'),
+    ).not.toContain('https://cn.lvtushouji.xyz');
 
     const jsRes = await app.fetch(new Request('https://lvtushouji.xyz/assets/main.js'), testEnv);
     expect(jsRes.status).toBe(200);
     const jsCsp = jsRes.headers.get('Content-Security-Policy') || '';
-    expect(getConnectSrc(jsCsp)).not.toContain('https://cn.lvtushouji.xyz');
+    expect(getDirective(jsCsp, 'connect-src')).not.toContain('https://cn.lvtushouji.xyz');
+
+    // When VPS_AGENT_TOKEN is unset, `/` stays clean while `/admin` still permits live SSE.
+    const noTokenEnv: AppBindings = { ...testEnv, VPS_AGENT_TOKEN: '' };
+    const homeNoTokenRes = await app.fetch(new Request('https://lvtushouji.xyz/'), noTokenEnv);
+    expect(homeNoTokenRes.status).toBe(200);
+    expect(
+      getDirective(homeNoTokenRes.headers.get('Content-Security-Policy') || '', 'connect-src'),
+    ).not.toContain('https://cn.lvtushouji.xyz');
+
+    const adminNoTokenRes = await app.fetch(new Request('https://lvtushouji.xyz/admin'), noTokenEnv);
+    expect(adminNoTokenRes.status).toBe(200);
+    expect(
+      getDirective(adminNoTokenRes.headers.get('Content-Security-Policy') || '', 'connect-src'),
+    ).toContain('https://cn.lvtushouji.xyz');
   });
 });
 

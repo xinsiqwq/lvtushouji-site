@@ -24,6 +24,7 @@ import {
   isTrustedDownloadCorsOrigin,
   resolveTrustedMirrorOrigin,
 } from './lib/download-accel';
+import { VPS_LIVE_STREAM_URL } from './lib/vps-agent';
 import { accountRoutes } from './routes/account';
 import { adminRoutes, readSiteSettings } from './routes/admin';
 import { arcadeRoutes } from './routes/arcade';
@@ -139,15 +140,24 @@ const BASE_CSP_DIRECTIVES = [
   "font-src 'self'",
 ];
 
+const VPS_LIVE_STREAM_ORIGIN = new URL(VPS_LIVE_STREAM_URL).origin;
+
 function buildCspPolicy(
   env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>,
   extraConnectOrigins: readonly string[] = [],
   allowLocalWs = false,
+  extraConnectOnlyOrigins: readonly string[] = [],
 ): string {
   const hasTurnstile = Boolean(env?.TURNSTILE_SITE_KEY?.trim());
-  const extraSuffix = extraConnectOrigins.length > 0 ? ` ${extraConnectOrigins.join(' ')}` : '';
-  const baseDirectives = extraSuffix
-    ? BASE_CSP_DIRECTIVES.map((d) => (d.startsWith('media-src ') ? `${d}${extraSuffix}` : d))
+  const mediaSuffix = extraConnectOrigins.length > 0 ? ` ${extraConnectOrigins.join(' ')}` : '';
+  const mergedConnectOrigins =
+    extraConnectOnlyOrigins.length > 0
+      ? [...new Set([...extraConnectOrigins, ...extraConnectOnlyOrigins])]
+      : extraConnectOrigins;
+  const connectSuffix =
+    mergedConnectOrigins.length > 0 ? ` ${mergedConnectOrigins.join(' ')}` : '';
+  const baseDirectives = mediaSuffix
+    ? BASE_CSP_DIRECTIVES.map((d) => (d.startsWith('media-src ') ? `${d}${mediaSuffix}` : d))
     : BASE_CSP_DIRECTIVES;
   // Explicitly allow wss: (and ws: on loopback dev) so Safari/WebKit never blocks Sandstorm WS upgrades,
   // placed after challenges.cloudflare.com to preserve V5.1 CSP directive prefix contracts.
@@ -160,7 +170,7 @@ function buildCspPolicy(
     hasTurnstile
       ? "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4=' https://challenges.cloudflare.com"
       : "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='",
-    `${connectBase}${extraSuffix}`,
+    `${connectBase}${connectSuffix}`,
   ];
   if (hasTurnstile) {
     directives.push("frame-src 'self' https://challenges.cloudflare.com");
@@ -174,6 +184,7 @@ function applySecurityHeaders(
   env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>,
   extraConnectOrigins: readonly string[] = [],
   corsAllowedOrigin: string | null = null,
+  extraConnectOnlyOrigins: readonly string[] = [],
 ): Response {
   if (response.status === 101) {
     return response;
@@ -203,7 +214,10 @@ function applySecurityHeaders(
   );
   const isHtmlDoc = (headers.get('content-type') || '').toLowerCase().includes('text/html');
   if (!headers.has('Content-Security-Policy') || isHtmlDoc) {
-    headers.set('Content-Security-Policy', buildCspPolicy(env, extraConnectOrigins, allowLocalWs));
+    headers.set(
+      'Content-Security-Policy',
+      buildCspPolicy(env, extraConnectOrigins, allowLocalWs, extraConnectOnlyOrigins),
+    );
   }
   if (isHttpsRequest(request)) {
     headers.set('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
@@ -403,17 +417,31 @@ app.use('*', async (c, next) => {
   if (!isApiOrSetup) {
     if (c.env.ASSETS) {
       const assetRes = await c.env.ASSETS.fetch(c.req.raw);
+      let extraConnectOnlyOrigins: readonly string[] = [];
       if (assetRes.headers.get('content-type')?.toLowerCase().includes('text/html')) {
         const config = await getDownloadAccelConfig(c.env.DB, c.env);
         activeAccelOrigins = config.enabled ? config.origins : [];
-        if (
-          (path === '/admin' || path.startsWith('/admin/')) &&
-          !activeAccelOrigins.includes('https://cn.lvtushouji.xyz')
-        ) {
-          activeAccelOrigins = [...activeAccelOrigins, 'https://cn.lvtushouji.xyz'];
+        const hasVpsLiveToken = (c.env.VPS_AGENT_TOKEN?.trim().length ?? 0) >= 32;
+        const isAdminHtml = path === '/admin' || path.startsWith('/admin/');
+        const isStandaloneSubApp =
+          path === '/sandstorm' ||
+          path.startsWith('/sandstorm/') ||
+          path === '/stellarium' ||
+          path.startsWith('/stellarium/');
+        // React Router SPA navigation (and the SW-cached `/` shell) retains the initial document CSP
+        // when navigating to `/admin`, so allow VPS live SSE in connect-src on SPA HTML routes.
+        if (isAdminHtml || (hasVpsLiveToken && !isStandaloneSubApp)) {
+          extraConnectOnlyOrigins = [VPS_LIVE_STREAM_ORIGIN];
         }
       }
-      const res = applySecurityHeaders(assetRes, c.req.raw, c.env, activeAccelOrigins);
+      const res = applySecurityHeaders(
+        assetRes,
+        c.req.raw,
+        c.env,
+        activeAccelOrigins,
+        null,
+        extraConnectOnlyOrigins,
+      );
       const isAccelOrMirrorHost =
         activeAccelOrigins.includes(url.origin.toLowerCase()) ||
         Boolean(await resolveTrustedMirrorOrigin(c.req.raw, c.env));

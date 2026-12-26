@@ -74,6 +74,10 @@ const LIVE_NOTICE_HIDDEN = '标签页切入后台已暂停实时推流，切回�
 const LIVE_NOTICE_FALLBACK = '无法直连 cn.lvtushouji.xyz 实时流，已自动保持 Cloudflare 60 秒轮询';
 const LIVE_NOTICE_AUTO_FALLBACK =
   '暂未直连 cn.lvtushouji.xyz 实时流，已自动保持常规心跳轮询（可点「实时 1s」重试）';
+const LIVE_NOTICE_CSP_BLOCKED =
+  '当前页面安全策略拦截了 cn.lvtushouji.xyz 实时流（旧页面或缓存外壳），请按 Ctrl+Shift+R 刷新页面后再试';
+const LIVE_NOTICE_TIMEOUT =
+  '直连 cn.lvtushouji.xyz 实时流超时（12 秒），已自动保持 Cloudflare 60 秒轮询';
 
 type LivePhase = 'idle' | 'connecting' | 'live' | 'renewing';
 type TrendView = 'live' | '24h' | '30d';
@@ -1359,6 +1363,9 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
 
       let handshakeTimedOut = false;
       let receivedFrame = false;
+      let cspBlocked = false;
+      let tokenStageFailed = false;
+      let liveHttpStatus: number | null = null;
       const silentFallback = Boolean(opts?.silentFallback);
       const scheduleAutoReconnect = (delayMs: number) => {
         if (!mountedRef.current || liveUserStoppedRef.current || document.hidden) return;
@@ -1371,21 +1378,29 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
         }, delayMs);
       };
       try {
-        const tokenRes = await apiJson<VpsLiveTokenResponse>('/api/admin/vps/live-token', {
-          method: 'POST',
-          cache: 'no-store',
-          signal: controller.signal,
-        });
+        let tokenRes: VpsLiveTokenResponse;
+        try {
+          tokenRes = await apiJson<VpsLiveTokenResponse>('/api/admin/vps/live-token', {
+            method: 'POST',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+        } catch (tokenErr) {
+          tokenStageFailed = true;
+          throw tokenErr;
+        }
         if (!mountedRef.current || liveSessionRef.current !== sessionId || controller.signal.aborted) return;
         if (!tokenRes.streamUrl || !tokenRes.token) {
-          throw new Error('live-token payload missing fields');
+          tokenStageFailed = true;
+          throw new Error('实时流令牌响应缺少必要字段');
         }
         const parsedUrl = new URL(tokenRes.streamUrl, window.location.origin);
         if (
           (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
           parsedUrl.searchParams.has('token')
         ) {
-          throw new Error('invalid live stream url');
+          tokenStageFailed = true;
+          throw new Error('实时流地址格式无效');
         }
 
         const parsedExp = Date.parse(tokenRes.expiresAt);
@@ -1401,6 +1416,16 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           controller.abort('connect-timeout');
         }, LIVE_CONNECT_TIMEOUT_MS);
 
+        const targetHost = parsedUrl.host.toLowerCase();
+        const onCspViolation = (ev: SecurityPolicyViolationEvent) => {
+          const directive = (ev.effectiveDirective || ev.violatedDirective || '').toLowerCase();
+          const blocked = (ev.blockedURI || '').toLowerCase();
+          if (directive.startsWith('connect-src') && (!blocked || blocked.includes(targetHost))) {
+            cspBlocked = true;
+          }
+        };
+        window.addEventListener('securitypolicyviolation', onCspViolation);
+
         let response: Response;
         try {
           response = await fetch(tokenRes.streamUrl, {
@@ -1413,13 +1438,21 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
               Accept: 'text/event-stream',
             },
           });
+        } catch (fetchErr) {
+          // SecurityPolicyViolationEvent is queued on the DOM task queue; allow one tick before unsubscribing.
+          if (!cspBlocked && !handshakeTimedOut && !controller.signal.aborted) {
+            await new Promise((resolve) => window.setTimeout(resolve, 25));
+          }
+          throw fetchErr;
         } finally {
           window.clearTimeout(connectTimer);
+          window.removeEventListener('securitypolicyviolation', onCspViolation);
         }
 
         if (!mountedRef.current || liveSessionRef.current !== sessionId || controller.signal.aborted) return;
         const contentType = (response.headers.get('content-type') || '').toLowerCase();
         if (!response.ok || !response.body || (contentType && !contentType.includes('text/event-stream'))) {
+          liveHttpStatus = response.status;
           throw new Error(`live stream HTTP ${response.status}`);
         }
 
@@ -1538,14 +1571,27 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           );
           if (receivedFrame) scheduleAutoReconnect(6_000);
         }
-      } catch {
+      } catch (err) {
         if (!mountedRef.current || liveSessionRef.current !== sessionId) return;
         if (controller.signal.aborted && !handshakeTimedOut) return;
         const useCalmFallback = silentFallback && !receivedFrame;
-        stopLive(
-          useCalmFallback ? LIVE_NOTICE_AUTO_FALLBACK : LIVE_NOTICE_FALLBACK,
-          useCalmFallback ? 'info' : 'warn',
-        );
+        let notice = useCalmFallback ? LIVE_NOTICE_AUTO_FALLBACK : LIVE_NOTICE_FALLBACK;
+        let tone: 'info' | 'warn' = useCalmFallback ? 'info' : 'warn';
+        if (cspBlocked) {
+          notice = LIVE_NOTICE_CSP_BLOCKED;
+          tone = 'warn';
+        } else if (handshakeTimedOut) {
+          notice = LIVE_NOTICE_TIMEOUT;
+          tone = useCalmFallback ? 'info' : 'warn';
+        } else if (liveHttpStatus !== null) {
+          notice = `cn.lvtushouji.xyz 实时流返回 HTTP ${liveHttpStatus}，已自动保持 Cloudflare 60 秒轮询`;
+          tone = 'warn';
+        } else if (tokenStageFailed) {
+          const msg = err instanceof Error && err.message ? err.message : '请求失败';
+          notice = `实时流令牌申请失败（${msg}），已自动保持 Cloudflare 60 秒轮询`;
+          tone = 'warn';
+        }
+        stopLive(notice, tone);
         if (receivedFrame) scheduleAutoReconnect(6_000);
       }
     },
