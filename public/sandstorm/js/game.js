@@ -6826,7 +6826,7 @@ class Game {
 
   // 本机生涯统计持久化（幂等：已登录用户同步更新带属主的本地缓存；未登录访客额外记录 guestDelta 待登录后迁移）
   recordCareerLocal(forcedWinner) {
-    if (this._careerSaved || this.spectatorOnly || this.isTestFire) return;
+    if (this.spectatorOnly || this.isTestFire) return;
     if (typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats(this)) {
       return;
     }
@@ -6834,11 +6834,189 @@ class Game {
     if (!md || md.id === 'range' || md.id === 'parkour') return;
     const me = this.actors.find((a) => a.isPlayer);
     if (!me) return;
-    this._careerSaved = true;
+
+    // V6/V7/V8 #15: 若本局此前因游客增量或本机生涯持久化失败留有待重试状态，
+    // 再次调用真实归档入口时严格按单局凭据 _careerMatchToken 协调恢复与重试幂等性：
+    //  1) 若该单局凭据已被账户恢复路径（flushDeferredGuestDelta / applyAuthState / 后续新局合并）消费，
+    //     绝不因“账户待刷盘队列已空”而重放 recordGuestDelta（杜绝账户恢复与同局显式重试交错重复计账）；
+    //  2) 若该单局仍未消费且仍处于待刷盘状态，安全尝试刷盘或落盘（绝不跳过真正尚未落盘的统计）；
+    //  3) 本机 career 快照补写严格校验属主与迁移状态，绝不覆盖已登录账号缓存或复活已结算无主缓存。
+    if (this._careerSaved || this._pendingGuestDeltaRetry || this._pendingCareerCacheSnapshot) {
+      let tokenConsumed = false;
+      if (this._pendingGuestDeltaRetry && !this.net && typeof SandstormAccount !== 'undefined') {
+        const token = this._careerMatchToken || '';
+        const alreadyConsumed = Boolean(
+          token &&
+          typeof SandstormAccount.isGuestMatchConsumed === 'function' &&
+          SandstormAccount.isGuestMatchConsumed(token),
+        );
+        if (alreadyConsumed) {
+          tokenConsumed = true;
+          this._pendingGuestDeltaRetry = null;
+          this._guestDeltaPersisted = true;
+          this._careerSaved = true;
+        } else {
+          const isDeferred = Boolean(
+            token &&
+            typeof SandstormAccount._isGuestMatchDeferred === 'function' &&
+            SandstormAccount._isGuestMatchDeferred(token),
+          );
+          const retried = (isDeferred || (SandstormAccount.hasPendingUnpersistedGuestDelta && SandstormAccount.hasPendingUnpersistedGuestDelta()))
+            ? SandstormAccount.flushDeferredGuestDelta()
+            : SandstormAccount.recordGuestDelta(this._pendingGuestDeltaRetry, {
+                isTraining: false,
+                mode: md.id,
+                modeId: md.id,
+                opts: this.opts,
+                _deferOnFailure: true,
+                matchToken: token,
+              });
+          if (retried) {
+            tokenConsumed = true;
+            this._pendingGuestDeltaRetry = null;
+            this._guestDeltaPersisted = true;
+            this._careerSaved = true;
+          }
+        }
+      }
+      if (this._pendingCareerCacheSnapshot) {
+        try {
+          let snap = null;
+          try {
+            snap = JSON.parse(JSON.stringify(this._pendingCareerCacheSnapshot));
+          } catch (e) {
+            snap = Object.assign({}, this._pendingCareerCacheSnapshot);
+          }
+          const hasAcct = typeof SandstormAccount !== 'undefined';
+          const isAuthNow = hasAcct && SandstormAccount.isAuthenticated();
+          const curUid = hasAcct ? SandstormAccount.getUserId() : '';
+          const metaNow = hasAcct && typeof SandstormAccount.getSyncMeta === 'function' ? SandstormAccount.getSyncMeta() : null;
+          const existingCache = hasAcct && typeof SandstormAccount.readCareerCache === 'function' ? SandstormAccount.readCareerCache() : null;
+          const memCache = hasAcct && SandstormAccount._unpersistedCareerCache && typeof SandstormAccount._unpersistedCareerCache === 'object'
+            ? SandstormAccount._unpersistedCareerCache
+            : null;
+          const hasStillPending = hasAcct && SandstormAccount.hasPendingUnpersistedGuestDelta();
+          const isSnapBatchAbsorbed = (obj) => {
+            if (!obj || typeof obj !== 'object') return false;
+            if (hasAcct && typeof SandstormAccount._isUnownedCareerMarkerAbsorbed === 'function') {
+              return Boolean(SandstormAccount._isUnownedCareerMarkerAbsorbed(obj));
+            }
+            const unp = obj._unpersistedGuestDelta;
+            const bid = unp && typeof unp.batchId === 'string' ? unp.batchId.trim() : '';
+            return Boolean(
+              hasAcct &&
+              bid &&
+              typeof SandstormAccount._isPendingBatchAbsorbed === 'function' &&
+              SandstormAccount._isPendingBatchAbsorbed(bid),
+            );
+          };
+          let shouldDiscardSnap = false;
+          let upgradedFromMem = false;
+          let snapCarriesActivePending = false;
+          if (snap._ownerUserId) {
+            if (!isAuthNow || String(snap._ownerUserId) !== String(curUid || '')) {
+              shouldDiscardSnap = true;
+            }
+          } else {
+            if (memCache && !memCache._ownerUserId && Number(memCache.matches || 0) > Number(snap.matches || 0)) {
+              // 若同页后续对局已产生更新的无主内存生涯快照，补写最新完整快照而非回退到旧快照
+              snap = JSON.parse(JSON.stringify(memCache));
+              upgradedFromMem = true;
+            }
+            const snapMarkerAbsorbed = isSnapBatchAbsorbed(snap);
+            const activeDeferredBatchId = (
+              hasAcct &&
+              typeof SandstormAccount.getDeferredPendingBatchId === 'function'
+            ) ? SandstormAccount.getDeferredPendingBatchId() : '';
+            const snapBatchId = (snap._unpersistedGuestDelta && typeof snap._unpersistedGuestDelta.batchId === 'string')
+              ? snap._unpersistedGuestDelta.batchId.trim()
+              : '';
+            snapCarriesActivePending = Boolean(
+              snap._unpersistedGuestDelta &&
+              !snapMarkerAbsorbed &&
+              hasStillPending &&
+              (upgradedFromMem || !tokenConsumed || (activeDeferredBatchId && snapBatchId === activeDeferredBatchId)),
+            );
+            const existingHasActiveUnpersisted = Boolean(
+              existingCache &&
+              !existingCache._ownerUserId &&
+              existingCache._unpersistedGuestDelta &&
+              !isSnapBatchAbsorbed(existingCache),
+            );
+            if (
+              isAuthNow ||
+              (!hasStillPending && metaNow && metaNow.legacyMigrated) ||
+              (existingCache && existingCache._ownerUserId) ||
+              (existingCache && Number(existingCache.matches || 0) >= Number(snap.matches || 0) && (!snapCarriesActivePending || existingHasActiveUnpersisted)) ||
+              (existingHasActiveUnpersisted && !snapCarriesActivePending)
+            ) {
+              shouldDiscardSnap = true;
+            }
+          }
+          if (shouldDiscardSnap) {
+            this._pendingCareerCacheSnapshot = null;
+            this._careerSaved = true;
+          } else {
+            const shouldStripMarker = Boolean(
+              isSnapBatchAbsorbed(snap) ||
+              (hasAcct && !hasStillPending) ||
+              (hasAcct && tokenConsumed && !snapCarriesActivePending),
+            );
+            if (shouldStripMarker) {
+              delete snap._unpersistedGuestDelta;
+              delete snap._unpersistedGuestMatches;
+            }
+            localStorage.setItem('sandstorm_career_v1', JSON.stringify(snap));
+            if (hasAcct && typeof SandstormAccount._clearUnpersistedCareerCache === 'function') {
+              if (!memCache || Number(memCache.matches || 0) <= Number(snap.matches || 0)) {
+                SandstormAccount._clearUnpersistedCareerCache();
+              }
+            }
+            this._pendingCareerCacheSnapshot = null;
+            this._careerSaved = true;
+          }
+        } catch (e) { /* keep pending career snapshot for next retry */ }
+      }
+      return;
+    }
+
     try {
       const CAREER_KEY = 'sandstorm_career_v1';
+      const isAuthStart = typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated();
+      const curUidStart = isAuthStart ? String(SandstormAccount.getUserId() || '') : '';
       const raw = localStorage.getItem(CAREER_KEY);
-      const career = raw ? JSON.parse(raw) : {};
+      const diskCareer = raw ? JSON.parse(raw) : {};
+      // V9 #15: 若同页上一局因配额满导致 sandstorm_career_v1 落盘失败，优先从同属主的内存未落盘生涯快照继续累加，
+      // 避免释放空间后的下一局从陈旧磁盘旧档起算而丢失上一局的本地展示统计（同时保护全部 10 类统计字段）。
+      const effectiveCareer = (
+        typeof SandstormAccount !== 'undefined' &&
+        typeof SandstormAccount.getEffectiveCareerCache === 'function'
+      ) ? SandstormAccount.getEffectiveCareerCache(isAuthStart ? curUidStart : '') : null;
+      const career = (effectiveCareer && typeof effectiveCareer === 'object') ? effectiveCareer : diskCareer;
+      // V7/V9 #15: 识别尚未纳入迁移的 pre-guestDelta 遗留无主旧生涯（必须同时排除已被吸收进内存待恢复队列/已持久化/已结算状态），
+      // 确保一份无主旧档在一次完整迁移过程中严格只纳入一次，杜绝双键写入失败后后续新局重复合并旧档！
+      const legacyAlreadyAbsorbed = Boolean(
+        typeof SandstormAccount !== 'undefined' &&
+        typeof SandstormAccount.hasAbsorbedLegacyCareer === 'function' &&
+        SandstormAccount.hasAbsorbedLegacyCareer(),
+      );
+      const hadPreExistingUnmigratedLegacy = Boolean(
+        typeof SandstormAccount !== 'undefined' &&
+        !isAuthStart &&
+        !this.net &&
+        !legacyAlreadyAbsorbed &&
+        career &&
+        !career._ownerUserId &&
+        !career._unpersistedGuestDelta &&
+        Number(career._unpersistedGuestMatches || 0) === 0 &&
+        typeof SandstormAccount._hasGuestDeltaStats === 'function' &&
+        SandstormAccount._hasGuestDeltaStats(career) &&
+        !SandstormAccount.getGuestDelta() &&
+        !SandstormAccount.getSyncMeta().legacyMigrated,
+      );
+      const preExistingLegacySnapshot = hadPreExistingUnmigratedLegacy
+        ? SandstormAccount._stripGuestDeltaMeta(career)
+        : null;
       const mapId = (this.map && this.map.id) || (this.opts && this.opts.map) || 'dust';
       const scCT = (md.score && md.score.CT) || 0;
       const scT = (md.score && md.score.T) || 0;
@@ -6892,13 +7070,20 @@ class Game {
       career.maps[mapId] = ms;
       career.updatedAt = new Date().toISOString();
 
+      let guestDeltaPersisted = true;
+      let guestDeltaPayload = null;
       const isAuth = typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated();
       if (isAuth) {
         career._ownerUserId = SandstormAccount.getUserId();
       } else {
         delete career._ownerUserId;
         if (!this.net && typeof SandstormAccount !== 'undefined') {
-          SandstormAccount.recordGuestDelta({
+          if (!this._careerMatchToken) {
+            this._careerMatchToken = typeof SandstormAccount.createGuestMatchToken === 'function'
+              ? SandstormAccount.createGuestMatchToken()
+              : ('gmt_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8));
+          }
+          const singleMatchDelta = {
             matches: 1,
             wins: won ? 1 : 0,
             kills: kAdd,
@@ -6911,10 +7096,113 @@ class Game {
             maps: { [mapId]: { played: 1, wins: won ? 1 : 0 } },
             modeId: md.id,
             isTraining: false,
-          }, this);
+          };
+          guestDeltaPayload = preExistingLegacySnapshot && typeof SandstormAccount._mergeGuestDeltaStats === 'function'
+            ? SandstormAccount._mergeGuestDeltaStats(preExistingLegacySnapshot, singleMatchDelta)
+            : singleMatchDelta;
+          guestDeltaPersisted = Boolean(SandstormAccount.recordGuestDelta(guestDeltaPayload, {
+            isTraining: false,
+            mode: md.id,
+            modeId: md.id,
+            opts: this.opts,
+            _deferOnFailure: true,
+            matchToken: this._careerMatchToken,
+            includesLegacyCareer: hadPreExistingUnmigratedLegacy,
+          }));
         }
       }
-      localStorage.setItem(CAREER_KEY, JSON.stringify(career));
+
+      if (!guestDeltaPersisted && guestDeltaPayload) {
+        // V7/V9/V10 #15: 以账户侧单一权威待恢复增量（_deferredGuestDelta）同步持久化 _unpersistedGuestDelta，
+        // 并绑定稳定批次身份 batchId（与 includesLegacyCareer），确保跨键写入失败或中途崩溃后刷新绝不重复合并！
+        const deferredAuthoritative = (
+          typeof SandstormAccount !== 'undefined' &&
+          SandstormAccount._deferredGuestDelta &&
+          typeof SandstormAccount._hasGuestDeltaStats === 'function' &&
+          SandstormAccount._hasGuestDeltaStats(SandstormAccount._deferredGuestDelta) &&
+          typeof SandstormAccount._stripGuestDeltaMeta === 'function'
+        ) ? SandstormAccount._stripGuestDeltaMeta(SandstormAccount._deferredGuestDelta) : null;
+        if (deferredAuthoritative) {
+          const pendingBatchId = typeof SandstormAccount.getDeferredPendingBatchId === 'function'
+            ? SandstormAccount.getDeferredPendingBatchId()
+            : '';
+          if (pendingBatchId) deferredAuthoritative.batchId = pendingBatchId;
+          if (SandstormAccount._deferredIncludesLegacyCareer || hadPreExistingUnmigratedLegacy) {
+            deferredAuthoritative.includesLegacyCareer = true;
+          }
+          career._unpersistedGuestDelta = deferredAuthoritative;
+        } else {
+          const rawPrevUnp = (career._unpersistedGuestDelta && typeof career._unpersistedGuestDelta === 'object')
+            ? career._unpersistedGuestDelta
+            : null;
+          const prevBatchId = (rawPrevUnp && typeof rawPrevUnp.batchId === 'string' && rawPrevUnp.batchId.trim())
+            ? rawPrevUnp.batchId.trim()
+            : (rawPrevUnp ? 'ub_legacy_unbatched' : '');
+          const prevUnpAbsorbed = Boolean(
+            prevBatchId &&
+            typeof SandstormAccount !== 'undefined' &&
+            typeof SandstormAccount._isPendingBatchAbsorbed === 'function' &&
+            SandstormAccount._isPendingBatchAbsorbed(prevBatchId),
+          );
+          const prevUnp = (rawPrevUnp && !prevUnpAbsorbed) ? rawPrevUnp : null;
+          const mergedFallback = (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount._mergeGuestDeltaStats === 'function')
+            ? SandstormAccount._mergeGuestDeltaStats(prevUnp, guestDeltaPayload)
+            : Object.assign({}, guestDeltaPayload);
+          const fallbackBatchId = (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.createPendingBatchId === 'function')
+            ? SandstormAccount.createPendingBatchId()
+            : '';
+          if (fallbackBatchId) mergedFallback.batchId = fallbackBatchId;
+          if (hadPreExistingUnmigratedLegacy || (prevUnp && prevUnp.includesLegacyCareer)) {
+            mergedFallback.includesLegacyCareer = true;
+          }
+          career._unpersistedGuestDelta = mergedFallback;
+        }
+        career._unpersistedGuestMatches = Number(career._unpersistedGuestDelta.matches || 0) || (Number(career._unpersistedGuestMatches || 0) + 1);
+      } else {
+        delete career._unpersistedGuestDelta;
+        delete career._unpersistedGuestMatches;
+      }
+
+      let careerCachePersisted = false;
+      try {
+        localStorage.setItem(CAREER_KEY, JSON.stringify(career));
+        careerCachePersisted = true;
+      } catch (e) {
+        careerCachePersisted = false;
+      }
+
+      if (typeof SandstormAccount !== 'undefined') {
+        if (careerCachePersisted) {
+          if (typeof SandstormAccount._clearUnpersistedCareerCache === 'function') {
+            SandstormAccount._clearUnpersistedCareerCache();
+          }
+        } else if (typeof SandstormAccount._setUnpersistedCareerCache === 'function') {
+          SandstormAccount._setUnpersistedCareerCache(career);
+        }
+      }
+
+      if (!guestDeltaPersisted && guestDeltaPayload) {
+        this._pendingGuestDeltaRetry = (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount._stripGuestDeltaMeta === 'function')
+          ? SandstormAccount._stripGuestDeltaMeta(guestDeltaPayload)
+          : Object.assign({}, guestDeltaPayload);
+        this._guestDeltaPersisted = false;
+      } else {
+        this._pendingGuestDeltaRetry = null;
+        this._guestDeltaPersisted = true;
+      }
+      if (careerCachePersisted) {
+        this._pendingCareerCacheSnapshot = null;
+      } else {
+        try {
+          this._pendingCareerCacheSnapshot = JSON.parse(JSON.stringify(career));
+        } catch (e) {
+          this._pendingCareerCacheSnapshot = Object.assign({}, career);
+        }
+      }
+      // 仅当至少本地 career 缓存写入成功或游客增量写入成功时置 _careerSaved；全存储写满时依靠 _pendingGuestDeltaRetry/_pendingCareerCacheSnapshot 走幂等重试分支
+      if (careerCachePersisted || guestDeltaPersisted) {
+        this._careerSaved = true;
+      }
     } catch (e) { /* Ignore localStorage errors */ }
   }
 
